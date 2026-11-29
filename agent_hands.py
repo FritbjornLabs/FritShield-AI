@@ -1,7 +1,11 @@
 import io
+import json
 import os
+import re
 import subprocess
+import sys
 import time
+from typing import Optional
 import pyautogui
 from PIL import Image, ImageChops, ImageStat
 from google import genai
@@ -17,10 +21,65 @@ ROI_Y = int(os.getenv("ROI_Y", "0"))
 ROI_W = int(os.getenv("ROI_W", "1920"))
 ROI_H = int(os.getenv("ROI_H", "1080"))
 
-MODEL_ID = os.getenv("AGENT_MODEL", "gemini-3.1-flash-lite")
+# Locked to gemini-3.1-flash-lite per workspace policy
+MODEL_ID = "gemini-3.1-flash-lite"
 MAX_HISTORY_TURNS = 12  # Keeps recent turns so payloads stay fast and light
+DEFAULT_MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "30"))
+AUTO_APPROVE_BASH = os.getenv("AGENT_AUTO_APPROVE_BASH", "0").strip().lower() in ("1", "true", "yes")
+AUDIT_LOG_PATH = os.path.expanduser(
+    os.getenv("AGENT_AUDIT_LOG", "~/.local/state/sentinel-hands/audit.jsonl")
+)
 
-client = genai.Client()
+_BLOCKED_BASH_PATTERNS = (
+    re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(\s|$|\*)"),
+    re.compile(r"\bmkfs(\.\w+)?\b"),
+    re.compile(r"\bdd\s+.*of=/dev/(sd|nvme|vd|hd)"),
+    re.compile(r":\(\)\s*\{"),
+    re.compile(r"\b(curl|wget)\b.*\|\s*(ba)?sh\b", re.IGNORECASE),
+    re.compile(r"\b(shutdown|reboot|poweroff)\b"),
+)
+
+_client: Optional[genai.Client] = None
+
+
+def _get_client() -> genai.Client:
+    global _client
+    if _client is None:
+        _client = genai.Client()
+    return _client
+
+
+def _log_audit(action: str, args: dict, result: str) -> None:
+    try:
+        parent = os.path.dirname(os.path.abspath(AUDIT_LOG_PATH))
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        entry = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "model": MODEL_ID,
+            "action": action,
+            "args": args,
+            "result": result[:400],
+        }
+        existed = os.path.exists(AUDIT_LOG_PATH)
+        with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, default=str) + "\n")
+        if not existed:
+            try:
+                os.chmod(AUDIT_LOG_PATH, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def is_bash_command_allowed(command: str) -> tuple[bool, str]:
+    """Blocks blatantly catastrophic shell patterns before execution."""
+    if not command or not command.strip():
+        return False, "Empty command."
+    for pat in _BLOCKED_BASH_PATTERNS:
+        if pat.search(command):
+            return False, f"Blocked dangerous shell pattern in command: {command}"
+    return True, "OK"
 
 
 def grab_roi_pil() -> Image.Image:
@@ -101,7 +160,21 @@ def scroll_screen(clicks: int, x: int = 500, y: int = 500) -> str:
 
 
 def run_bash(command: str, timeout: int = 20) -> str:
-    """Run a Linux shell command directly with a timeout."""
+    """Run a Linux shell command directly with safety checks and operator approval."""
+    allowed, reason = is_bash_command_allowed(command)
+    if not allowed:
+        return f"BLOCKED: {reason}"
+
+    if not AUTO_APPROVE_BASH:
+        if not sys.stdin.isatty():
+            return "BLOCKED: Non-interactive session without AGENT_AUTO_APPROVE_BASH=1."
+        try:
+            reply = input(f"[APPROVE BASH?] Run: {command} [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return "BLOCKED: Operator cancelled shell command."
+        if reply not in ("y", "yes"):
+            return "BLOCKED: Operator declined shell command."
+
     try:
         res = subprocess.run(
             command,
@@ -145,7 +218,8 @@ def _trim_history(
     return [initial_turn] + trimmed
 
 
-def run_mission(mission_prompt: str, max_steps: int = 100000) -> None:
+def run_mission(mission_prompt: str, max_steps: int = DEFAULT_MAX_STEPS) -> None:
+    client = _get_client()
     system_instruction = (
         "You are an autonomous Ubuntu desktop agent operating on a single ROI display. "
         "Each turn shows a screenshot of that ROI. Use normalized coordinates 0..1000 for both "
@@ -171,7 +245,7 @@ def run_mission(mission_prompt: str, max_steps: int = 100000) -> None:
     )
 
     for step in range(1, max_steps + 1):
-        print(f"\n--- Step {step} ---")
+        print(f"\n--- Step {step}/{max_steps} ---")
         t0 = time.perf_counter()
         response = client.models.generate_content(
             model=MODEL_ID,
@@ -199,7 +273,9 @@ def run_mission(mission_prompt: str, max_steps: int = 100000) -> None:
             print(f"Executing: {call.name}({args})")
 
             if call.name == "finish_mission":
-                print(f"\n✅ Done: {args.get('summary', '')}")
+                summary = args.get("summary", "")
+                _log_audit("finish_mission", args, summary)
+                print(f"\nDone: {summary}")
                 return
 
             handler = tools_map.get(call.name)
@@ -211,6 +287,7 @@ def run_mission(mission_prompt: str, max_steps: int = 100000) -> None:
                 except Exception as exc:
                     result = f"Tool error ({call.name}): {exc}"
 
+            _log_audit(call.name, args, result)
             settled_frame = capture_settled_roi()
             turns.append(
                 types.Content(
@@ -223,6 +300,8 @@ def run_mission(mission_prompt: str, max_steps: int = 100000) -> None:
                     ],
                 )
             )
+    else:
+        print(f"\nReached step limit ({max_steps}). Set AGENT_MAX_STEPS to increase.")
 
 
 if __name__ == "__main__":

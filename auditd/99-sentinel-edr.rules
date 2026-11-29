@@ -1,0 +1,41 @@
+# Sentinel Stack Kernel-Level EDR Audit Rules
+# Deployed to /etc/audit/rules.d/99-sentinel-edr.rules and loaded via `augenrules --load`.
+# Captures short-lived process execution, persistence tampering, identity changes,
+# kernel module loading, and process injection at the Linux kernel syscall level.
+
+# Remove any existing rules before loading (handled cleanly by augenrules)
+# Buffer & backlog sizing for burst resilience
+-b 8192
+--backlog_wait_time 60000
+
+# 1. Process execution telemetry (catches short-lived /tmp, /dev/shm, memfd & pipe-to-shell scripts)
+-a always,exit -F arch=b64 -S execve,execveat -k sentinel_exec
+-a always,exit -F arch=b32 -S execve,execveat -k sentinel_exec
+
+# 2. Persistence & privilege escalation paths
+-w /etc/ssh/sshd_config -p wa -k sentinel_persistence
+-w /etc/ssh/sshd_config.d/ -p wa -k sentinel_persistence
+-w /etc/sudoers -p wa -k sentinel_persistence
+-w /etc/sudoers.d/ -p wa -k sentinel_persistence
+-w /etc/crontab -p wa -k sentinel_persistence
+-w /etc/cron.d/ -p wa -k sentinel_persistence
+-w /var/spool/cron/crontabs/ -p wa -k sentinel_persistence
+-w /etc/systemd/system/ -p wa -k sentinel_persistence
+-w /etc/ld.so.preload -p wa -k sentinel_persistence
+-w /etc/pam.d/ -p wa -k sentinel_persistence
+-w /root/.ssh/ -p wa -k sentinel_persistence
+
+# 3. Identity & credential databases
+-w /etc/passwd -p wa -k sentinel_identity
+-w /etc/shadow -p wa -k sentinel_identity
+-w /etc/group -p wa -k sentinel_identity
+-w /etc/gshadow -p wa -k sentinel_identity
+
+# 4. Kernel module loading / unloading (rootkit defense)
+-a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k sentinel_kmod
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k sentinel_kmod
+
+# 5. Process injection / memory tampering
+-a always,exit -F arch=b64 -S ptrace -F a0=4 -k sentinel_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=5 -k sentinel_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=16 -k sentinel_inject

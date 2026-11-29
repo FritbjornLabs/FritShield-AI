@@ -7,6 +7,7 @@
     "vault_dir": "/var/lib/sentinel-healer/vault",
     "state_file": "/var/lib/sentinel-healer/state.json",
     "baseline_storage_path": "/var/lib/sentinel-healer/sentinel_baseline.json",
+    "forensic_ledger_path": "/var/lib/sentinel-healer/forensic_ledger.jsonl",
     "require_interactive_confirmation": true
   },
   "local_sentinel": {
@@ -15,13 +16,15 @@
       "ssh.service",
       "ufw.service",
       "clamav-daemon.service",
-      "clamav-freshclam.service"
+      "clamav-freshclam.service",
+      "auditd.service"
     ],
     "monitored_services": [
       "ssh.service",
       "ufw.service",
       "clamav-daemon.service",
-      "clamav-freshclam.service"
+      "clamav-freshclam.service",
+      "auditd.service"
     ],
     "malware_protection": {
       "auto_update_signatures": true,
@@ -34,6 +37,7 @@
     },
     "file_integrity": {
       "auto_revert_unauthorized_changes": true,
+      "detect_new_persistence_files": true,
       "watched_files": [
         "/etc/ssh/sshd_config",
         "/etc/crontab",
@@ -46,6 +50,16 @@
         "/etc/sudoers",
         "/etc/hosts"
       ],
+      "watched_globs": [
+        "/etc/ssh/sshd_config.d/*.conf",
+        "/etc/sudoers.d/*",
+        "/etc/cron.d/*",
+        "/var/spool/cron/crontabs/*",
+        "/etc/ld.so.preload",
+        "/root/.ssh/authorized_keys",
+        "/home/*/.ssh/authorized_keys",
+        "/etc/systemd/system/*.service"
+      ],
       "file_service_map": {
         "/etc/ssh/sshd_config": "ssh.service"
       }
@@ -53,6 +67,9 @@
     "process_guard": {
       "max_cpu_percent": 90.0,
       "max_memory_percent": 80.0,
+      "high_resource_consecutive_cycles": 3,
+      "auto_kill_high_resource_processes": false,
+      "allowed_temp_exec_patterns": [],
       "allow_loopback_ports": true,
       "allow_local_subnet_ports": true,
       "allowed_subnets": [
@@ -66,6 +83,7 @@
         "fc00::/7"
       ],
       "allowed_processes": [
+        "auditd",
         "avahi-daemon",
         "clamd",
         "clamscan",
@@ -108,6 +126,21 @@
         41641
       ]
     },
+    "auth_guard": {
+      "enabled": true,
+      "window_minutes": 15,
+      "max_failed_attempts": 10,
+      "trusted_cidrs": [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fe80::/10",
+        "fc00::/7"
+      ]
+    },
     "system_health": {
       "max_disk_percent": 85.0
     },
@@ -134,9 +167,62 @@
         "ufw.service",
         "clamav-daemon.service",
         "clamav-freshclam.service",
+        "auditd.service",
         "usbguard.service"
       ],
       "enable_ufw_auto_block": false
+    }
+  },
+  "kernel_edr": {
+    "enabled": true,
+    "realtime_inotify": true,
+    "audit_log_path": "/var/log/audit/audit.log",
+    "rules_file": "/etc/audit/rules.d/99-sentinel-edr.rules",
+    "max_audit_lines_per_cycle": 5000,
+    "watched_persistence_paths": [
+      "/etc/ssh",
+      "/etc/ssh/sshd_config.d",
+      "/etc/sudoers.d",
+      "/etc/cron.d",
+      "/var/spool/cron/crontabs",
+      "/etc/systemd/system",
+      "/etc/pam.d",
+      "/root/.ssh"
+    ],
+    "watched_temp_paths": [
+      "/tmp",
+      "/var/tmp",
+      "/dev/shm"
+    ],
+    "allowed_temp_exec_patterns": []
+  },
+  "alerting": {
+    "enabled": true,
+    "min_severity": "high",
+    "cooldown_seconds": 900,
+    "timeout_seconds": 10,
+    "telegram": {
+      "enabled": true,
+      "bot_token": "",
+      "chat_id": ""
+    },
+    "webhook": {
+      "enabled": true,
+      "url": "",
+      "secret": "",
+      "format": "generic"
+    },
+    "ntfy": {
+      "enabled": true,
+      "url": "",
+      "token": ""
+    },
+    "remote_syslog": {
+      "enabled": false,
+      "host": "",
+      "port": 514,
+      "protocol": "udp",
+      "verify_tls": true
     }
   },
   "website_sentinel": {

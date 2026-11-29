@@ -64,7 +64,8 @@ Hardware sizing depends primarily on **ClamAV's resident signature database** (~
 - `python3` (**Python 3.10+**, verified on **Python 3.12.3**)
 - `python3-venv` (creates isolated `/opt/sentinel-healer/venv`)
 - `python3-pydantic` (system Pydantic fallback)
-- `ufw` (Uncomplicated Firewall — default-deny enforcement and optional port blocking)
+- `auditd` (Linux kernel syscall auditing — deployed with `/etc/audit/rules.d/99-sentinel-edr.rules` for real-time `execve`, persistence, identity, kernel-module, and `ptrace` EDR telemetry)
+- `ufw` (Uncomplicated Firewall — default-deny enforcement and optional port/IP blocking)
 - `clamav`, `clamav-daemon`, `clamav-freshclam` (`clamdscan` high-speed daemon scanning, `clamscan` fallback, automated signature updates)
 - `iproute2` (`ip -j link`, `ss -tulnp` for interface and listening-port audits)
 - `usbutils` (`lsusb` for USB VID:PID auditing)
@@ -146,49 +147,50 @@ Installed automatically by `install.sh`:
 
 ### What Sentinel Stack Does Today
 
-1. **Self-Healing Systemd Service Watchdog & Circuit Breaker**
-   - Continuously verifies critical services (`ssh.service`, `ufw.service`, `clamav-daemon.service`, `clamav-freshclam.service`, and any user-configured units).
+1. **Kernel-Level EDR (`KernelEDREngine`: `auditd` + Real-Time `inotify`)**
+   - `install.sh` deploys `/etc/audit/rules.d/99-sentinel-edr.rules` and loads kernel syscall rules monitoring `execve`/`execveat`, persistence paths (`/etc/ssh/sshd_config.d`, `/etc/sudoers.d`, `/etc/cron.d`, `/etc/systemd/system`, `/etc/ld.so.preload`, `/etc/pam.d`, `/root/.ssh`), identity files (`/etc/passwd`, `/etc/shadow`), kernel module loading (`init_module`/`finit_module`), and `ptrace` injection.
+   - Runs a zero-dependency pure-Python Linux `inotify` watcher thread (`ctypes` `libc.so.6`) for sub-second detection of persistence modifications or ELF/script drops in `/tmp`, `/var/tmp`, and `/dev/shm` — waking the daemon immediately and firing off-box alerts in real time.
+   - Incrementally parses `/var/log/audit/audit.log` (inode + offset tracking with log-rotation handling) to catch even millisecond-lived scripts, `memfd:` fileless executions, and `curl|sh` / reverse-shell cradles between sweep cycles.
+
+2. **Off-Box Alerting & Cryptographic Forensic Ledger**
+   - **Multi-channel off-box alerts (`OffBoxAlertDispatcher`)**: Native stdlib delivery to **Telegram Bot API**, **HMAC-SHA256 signed JSON Webhooks** (generic / Discord / Slack / SIEM), **ntfy.sh / self-hosted ntfy**, and **RFC 5424 Remote Syslog (UDP/TCP/TLS)** with severity gating and anti-flood deduplication. Verify anytime with `sudo sentinel-healer test-alert`.
+   - **Tamper-evident forensic ledger (`ForensicLedger`)**: Appends every detected event and remediation result to `/var/lib/sentinel-healer/forensic_ledger.jsonl` with SHA-256 hash chaining (`prev_hash` -> `entry_hash`). Verify integrity anytime with `sudo sentinel-healer verify-ledger`.
+
+3. **Self-Healing Systemd Service Watchdog & Circuit Breaker**
+   - Continuously verifies critical services (`ssh.service`, `ufw.service`, `clamav-daemon.service`, `clamav-freshclam.service`, `auditd.service`, and any user-configured units).
    - Tracks restart history in `/var/lib/sentinel-healer/state.json` with a **3-restarts-per-15-minute circuit breaker** to prevent restart storms.
    - If a restarted unit still fails, automatically restores its mapped configuration file from the Golden-Master Vault (`file_service_map`) and retries once.
 
-2. **Golden-Master Config Vault & SHA-256 File Integrity Monitoring**
-   - Snapshots verified configurations (`/etc/ssh/sshd_config`, `/etc/crontab`, `/etc/sudoers`, `/etc/hosts`, etc.) into `/var/lib/sentinel-healer/vault/` with strict `0600` permissions and records SHA-256 baselines.
-   - On tampering or deletion, isolates the modified file into `/var/lib/sentinel-healer/quarantine/` with a timestamp, restores the clean vaulted copy, and restarts the mapped service.
+4. **Expanded Golden-Master Config Vault & SHA-256 File Integrity Monitoring**
+   - Snapshots verified configurations AND expanded persistence globs (`/etc/ssh/sshd_config.d/*.conf`, `/etc/sudoers.d/*`, `/etc/cron.d/*`, `/var/spool/cron/crontabs/*`, `/etc/ld.so.preload`, `/root/.ssh/authorized_keys`, `/home/*/.ssh/authorized_keys`, `/etc/systemd/system/*.service`) into `/var/lib/sentinel-healer/vault/` (`0600`).
+   - Detects both tampering/deletion of baselined files AND newly dropped unbaselined persistence files (`UNAUTHORIZED_PERSISTENCE_FILE_CREATED`).
 
-3. **Active Malware Defense (ClamAV)**
+5. **Active Malware Defense (ClamAV) & Hardened Quarantine**
    - Uses high-speed daemon scanning (`clamdscan --fdpass --multiscan --infected`) with automatic fallback to `clamscan` only if `clamd` is unreachable.
    - Monitors ClamAV signature freshness (`stale_db_threshold_days`, default `7`) and runs `freshclam` updates when stale or missing.
-   - Scans high-risk execution directories (`/tmp`, `/var/tmp`, `/dev/shm`) and quarantines detected malware.
+   - Scans high-risk execution directories (`/tmp`, `/var/tmp`, `/dev/shm`), quarantines infected files, and strips all permissions (`chmod 000`).
 
-4. **Process & Listening-Port Guard**
-   - Audits `/proc/<pid>/exe` for rogue binaries executing out of `/tmp`, `/dev/shm`, or `/var/tmp` (even unlinked `'(deleted)'` binaries), hashes them for forensics, terminates them (`SIGTERM`), and quarantines the executable.
-   - Detects sustained high-CPU (`>= 90%`) or high-memory (`>= 80%`) processes outside `allowed_processes`.
-   - Parses `ss -tulnp` with process attribution, honoring loopback (`allow_loopback_ports`), private/mesh subnets (`allow_local_subnet_ports` / `allowed_subnets`, including RFC1918 and Tailscale CGNAT `100.64.0.0/10`), ephemeral UDP ports for allowed processes, and `allowed_listening_ports`. Optionally auto-blocks unauthorized ports via UFW when `remediation.enable_ufw_auto_block` is `true`.
+6. **Process, Fileless Execution, SSH Brute-Force & Listening-Port Guard**
+   - Audits `/proc/<pid>/exe` and `/proc/<pid>/cmdline` for compiled binaries AND interpreted scripts (`python3 /tmp/x.py`, `bash /dev/shm/drop.sh`) running out of temp paths, plus fileless `memfd:` processes. Captures a `/proc` forensic snapshot (`forensics_dir`), terminates with `SIGTERM` escalating to `SIGKILL` (`-9`) if stubborn, and quarantines temp payloads with `chmod 000`.
+   - Uses a **sustained consecutive-cycle streak** (`high_resource_consecutive_cycles: 3`, `auto_kill_high_resource_processes: false` by default) to avoid false-positive kills during legitimate builds or CPU spikes.
+   - **SSH Brute-Force Guard (`auth_guard`)**: Audits `sshd` journal entries over a sliding 15-minute window, flags external IPs exceeding `max_failed_attempts` (respecting RFC1918, Tailscale CGNAT, and `trusted_cidrs`), and optionally inserts UFW deny rules.
+   - Parses `ss -tulnp` with process attribution, honoring loopback, private/mesh subnets, ephemeral UDP ports, and `allowed_listening_ports`.
 
-5. **Network Perimeter & Kernel Hardening**
-   - Ensures `ufw` is active and default incoming policy is `deny`.
-   - Audits active network interfaces via `ip -j link show` against `network_perimeter.allowed_interfaces`, flagging unauthorized interfaces (and escalating suspicious prefixes like `usb*`, `enx*`, `bnep*`, `tun*`, `tap*` to `CRITICAL`).
-   - Enforces live kernel hardening `sysctl` parameters (`net.ipv4.conf.all.rp_filter=1`, `net.ipv4.tcp_syncookies=1`, `net.ipv4.conf.all.accept_redirects=0`, extensible via config).
+7. **Network Perimeter, Peripheral & Network Share Sentinel**
+   - Enforces `ufw` default-deny, audits active network interfaces via `ip -j link show`, enforces kernel hardening `sysctl` parameters, audits USB devices / `usbguard`, and automates root disk hygiene (`max_disk_percent: 85%`).
+   - **Network & NAS Share Sentinel (`NetworkSentinelEngine`)**: Non-blocking bounded `stat` checks for mounted SMB/NFS shares, fast mtime/size baselines + periodic SHA-256 deep hashing (catches timestomped tampering), suspicious extension/permission audits, and ClamAV scanning of new or modified files.
 
-6. **Peripheral & USBGuard Auditing**
-   - Audits attached USB hardware (`lsusb`) against `allowed_usb_ids` (VID:PID).
-   - When `peripherals.audit_usbguard` is enabled, monitors `usbguard.service` and reports blocked devices (`usbguard list-devices --blocked`).
-
-7. **Preventive Disk & System Hygiene**
-   - Monitors root `/` filesystem utilization; when exceeding `max_disk_percent` (default `85%`), runs `journalctl --vacuum-time=7d` and `apt-get clean`.
-
-8. **Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
+8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
    - Invoked **only** when deterministic remediation leaves unresolved anomalies (zero tokens spent on healthy or auto-healed cycles).
-   - Fetches targeted `journalctl` context (capped at 4,000 chars) and queries local Ollama (`gemma4-smart`) at **$0.00** using strict Pydantic JSON schema enforcement.
-   - Supports optional, severity-gated, confidence-gated, daily-capped cloud fallback to Google Gemini (`gemini-3.1-flash-lite`) with desktop alerts (`notify-send`) and 6-hour per-anomaly cooldowns.
-   - Queues structured diagnoses, diagnostic commands, remediation commands, and config rule suggestions in `pending_advice.json` for explicit operator review.
+   - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-smart`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`).
+   - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or auto-execution to reject shell pipes, command chaining, and dangerous binaries, and supports dot-path nested configuration updates.
 
 9. **Remote Website Sentinel Bridge (`WebsiteSentinelBridge`)**
    - Orchestrates an external Website Sentinel agent (`--scan`, `--hunt`, `--audit-file`) via subprocess with pre-flight path/permission/DNS checks, redacted `.env` credential injection, timeouts, and exponential backoff retries.
 
 10. **Autonomous Desktop Hands (`agent-hands`) & OpenCode Console**
-    - `agent_hands.py` provides vision-guided GUI + bash automation locked to `gemini-3.1-flash-lite`, with ROI cropping, frame-settle detection, rolling history trimming, and PyAutoGUI corner failsafe.
-    - `opencode/opencode.json` configures local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled and `AGENTS.md` workspace guardrails.
+    - `agent_hands.py` provides vision-guided GUI + bash automation locked to `gemini-3.1-flash-lite`, with ROI cropping, frame-settle detection, rolling history trimming, a default 30-step safety cap (`AGENT_MAX_STEPS`), bash safety denylist + approval prompt, local JSONL audit logging, and PyAutoGUI corner failsafe.
+    - `opencode/opencode.json` configures local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside optional `cloudbrain` support and `AGENTS.md` workspace guardrails.
 
 ---
 
@@ -199,9 +201,17 @@ sentinel-stack/
 ├── README.md                           # Architecture, system requirements & operations guide
 ├── AGENTS.md                           # AI agent safety & governance rules
 ├── bootstrap.sh                        # Installs Ollama, OpenCode CLI, Gemma 4 models & custom profiles
-├── install.sh                          # Installs system deps, systemd service, venv, CLI wrappers & configs
-├── self_healer.py                      # Unified Local/Remote Sentinel Daemon & AI Advisor CLI
+├── install.sh                          # Installs system deps, auditd rules, modules, systemd service & configs
+├── self_healer.py                      # Unified Local/EDR/Remote Sentinel Daemon & AI Advisor CLI
 ├── agent_hands.py                      # Vision-guided autonomous desktop hands (gemini-3.1-flash-lite)
+├── sentinel_modules/                   # Modular core security engines
+│   ├── kernel_edr.py                   # Real-time pure-Python inotify + kernel auditd syscall parser
+│   ├── alerting.py                     # Off-box alerting (Telegram, HMAC Webhook, ntfy, RFC 5424 Syslog)
+│   ├── ledger.py                       # Cryptographic SHA-256 hash-chained forensic ledger
+│   ├── network_sentinel.py             # Mounted SMB/NFS share integrity, permissions & malware scanner
+│   └── security_utils.py               # Command validator, prompt-injection framing & nested config helper
+├── auditd/
+│   └── 99-sentinel-edr.rules           # Kernel-level execve, persistence, identity, kmod & ptrace rules
 ├── config/
 │   └── sentinel_config.example.json    # Portable reference configuration (no secrets)
 ├── ollama/
@@ -209,8 +219,10 @@ sentinel-stack/
 │   └── Modelfile.gemma4-smart          # Local deep advisor profile (gemma4:e4b, 16k ctx)
 ├── opencode/
 │   └── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
-└── systemd/
-    └── sentinel-healer.service         # Systemd daemon unit file
+├── systemd/
+│   └── sentinel-healer.service         # Hardened systemd daemon unit file
+└── tests/
+    └── test_sentinel_stack.py          # Automated unit & integration test suite (pytest)
 ```
 
 ---
@@ -271,11 +283,13 @@ Live configuration lives at `/etc/sentinel-healer/sentinel_config.json` (templat
 
 | Section | Key Settings | Description |
 |---|---|---|
-| `global` | `interval_seconds`, `vault_dir`, `quarantine_dir`, `state_file`, `baseline_storage_path` | Daemon scan cadence (default `300s`) and protected `/var/lib/sentinel-healer` paths. |
-| `local_sentinel` | `enabled`, `critical_services`, `malware_protection`, `file_integrity`, `process_guard`, `system_health`, `network_perimeter`, `peripherals`, `remediation` | Full local host defense policy, thresholds, allowlists, and remediation toggles (`enable_ufw_auto_block` defaults to `false` for safety). |
+| `global` | `interval_seconds`, `vault_dir`, `quarantine_dir`, `forensics_dir`, `state_file`, `baseline_storage_path`, `forensic_ledger_path` | Daemon scan cadence (default `300s`) and protected `/var/lib/sentinel-healer` paths including the hash-chained forensic ledger. |
+| `local_sentinel` | `enabled`, `critical_services`, `malware_protection`, `file_integrity` (`watched_globs`), `process_guard` (`high_resource_consecutive_cycles`, `auto_kill_high_resource_processes`), `auth_guard`, `system_health`, `network_perimeter`, `peripherals`, `remediation` | Full local host defense policy, SSH brute-force thresholds, expanded FIM globs, allowlists, and remediation toggles (`enable_ufw_auto_block` defaults to `false`). |
+| `kernel_edr` | `enabled`, `realtime_inotify`, `audit_log_path`, `rules_file`, `watched_persistence_paths`, `watched_temp_paths` | Out-of-the-box kernel-level `auditd` syscall parser + real-time pure-Python Linux `inotify` watcher. Enabled (`true`) by default. |
+| `alerting` | `enabled`, `min_severity`, `cooldown_seconds`, `telegram`, `webhook` (with HMAC-SHA256), `ntfy`, `remote_syslog` | Off-box real-time alerting. Credentials can be supplied via `/etc/sentinel-healer/.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `NTFY_URL`, `SYSLOG_HOST`). |
 | `website_sentinel` | `enabled`, `working_dir`, `python_bin`, `script_path`, `env_file`, `args`, `timeout_seconds`, `max_retries` | Optional subprocess bridge to a standalone remote Website Sentinel installation. Disabled (`false`) by default. |
-| `network_sentinel` | `enabled`, `targets`, `suspicious_extensions`, `deep_hash_interval_cycles` | Configuration schema reserved for SMB/NFS network-drive & NAS monitoring expansion. Disabled (`false`) by default. |
-| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `cloud_fallback_enabled`, `model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_low_risk_advice` | Hybrid AI triage routing, local confidence floor (`0.65`), severity threshold (`high`), 6-hour cooldown, and hard daily cloud call cap (`10`). |
+| `network_sentinel` | `enabled`, `targets`, `suspicious_extensions`, `deep_hash_interval_cycles`, `malware_scan_new_or_modified` | Mounted SMB/NFS network-drive & NAS integrity, timestomp, permission, and ClamAV guard. Disabled (`false`) by default until target mounts are configured. |
+| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `cloud_fallback_enabled`, `model`, `fallback_model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_low_risk_advice` | Hardened hybrid AI triage routing with prompt-injection delimiters, command validation, local confidence floor (`0.65`), severity threshold (`high`), 6-hour cooldown, and hard daily cloud call cap (`10`). |
 
 > **Low-RAM Hosts (< 14 GB RAM):** Set `"ollama_model": "gemma4-fast"` under `ai_advisor` in `/etc/sentinel-healer/sentinel_config.json`.
 >
@@ -309,9 +323,21 @@ sudo sentinel-healer vault-backup /etc/ssh/sshd_config
 # Rebuild SHA-256 baseline & Golden-Master Vault after authorized system config changes
 sudo sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline
 
+# Test off-box alerting across all configured channels (Telegram / Webhook / ntfy / Syslog)
+sudo sentinel-healer test-alert
+
+# Verify cryptographic SHA-256 integrity of the forensic event ledger
+sudo sentinel-healer verify-ledger
+
 # Human-approved cloud escalation or advice application (always review 'advice' first!)
 sudo sentinel-healer escalate <index>
 sudo sentinel-healer apply-advice <index>
+```
+
+### Automated Test Suite
+
+```bash
+python3 -m unittest discover -s tests -v
 ```
 
 ### Live Telemetry & Logs

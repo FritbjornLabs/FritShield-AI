@@ -30,6 +30,7 @@ pending_advice.json
 sentinel_config.json
 sentinel_baseline.json
 netdrive_baseline.json
+forensic_ledger.jsonl
 
 # Python & OS artifacts
 __pycache__/

@@ -1,7 +1,7 @@
 [Unit]
-Description=Unified Local & Remote Self-Curing Sentinel Agent
-After=network-online.target ollama.service
-Wants=network-online.target
+Description=Unified Local, Kernel EDR & Remote Self-Curing Sentinel Agent
+After=network-online.target ollama.service auditd.service
+Wants=network-online.target auditd.service
 
 [Service]
 Type=simple
@@ -9,6 +9,11 @@ EnvironmentFile=-/etc/sentinel-healer/.env
 ExecStart=/opt/sentinel-healer/venv/bin/python /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --mode daemon --enforce --yes
 Restart=always
 RestartSec=10
+UMask=0077
+MemoryMax=512M
+CPUQuota=50%
+TasksMax=128
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target

@@ -3,7 +3,6 @@
   "model": "ollama/gemma4-fast",
   "small_model": "ollama/gemma4-fast",
   "disabled_providers": [
-    "google",
     "openai",
     "anthropic",
     "opencode"
