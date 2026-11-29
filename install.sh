@@ -63,6 +63,59 @@ with open(p, "w", encoding="utf-8") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
 PY
+else
+    # Non-destructive upgrade migration: preserve all existing user customizations while adding missing v2 defaults
+    cp /etc/sentinel-healer/sentinel_config.json /etc/sentinel-healer/sentinel_config.json.pre-upgrade.bak
+    python3 - "${SCRIPT_DIR}/config/sentinel_config.example.json" /etc/sentinel-healer/sentinel_config.json << 'PY'
+import json, os, sys
+
+example_path, live_path = sys.argv[1], sys.argv[2]
+with open(example_path, "r", encoding="utf-8") as f:
+    ex = json.load(f)
+with open(live_path, "r", encoding="utf-8") as f:
+    live = json.load(f)
+
+def deep_fill(dst, src):
+    changed = False
+    for k, v in src.items():
+        if k not in dst:
+            dst[k] = v
+            changed = True
+        elif isinstance(v, dict) and isinstance(dst[k], dict):
+            if deep_fill(dst[k], v):
+                changed = True
+    return changed
+
+changed = deep_fill(live, ex)
+
+ls = live.setdefault("local_sentinel", {})
+for list_key in ("critical_services", "monitored_services"):
+    if isinstance(ls.get(list_key), list) and "auditd.service" not in ls[list_key]:
+        ls[list_key].append("auditd.service")
+        changed = True
+remed = ls.setdefault("remediation", {})
+if isinstance(remed.get("allowed_service_restarts"), list) and "auditd.service" not in remed["allowed_service_restarts"]:
+    remed["allowed_service_restarts"].append("auditd.service")
+    changed = True
+pg = ls.setdefault("process_guard", {})
+if isinstance(pg.get("allowed_processes"), list) and "auditd" not in pg["allowed_processes"]:
+    pg["allowed_processes"].append("auditd")
+    changed = True
+
+# Prevent false stale-mount alerts if network_sentinel only points to the unmounted example placeholder
+ns = live.get("network_sentinel", {})
+targets = ns.get("targets", [])
+if ns.get("enabled") and len(targets) == 1 and targets[0].get("mount_point") == "/mnt/nas_primary" and not os.path.isdir("/mnt/nas_primary"):
+    ns["enabled"] = False
+    changed = True
+    print("Note: Disabled network_sentinel (example mount /mnt/nas_primary does not exist). Re-enable after mounting a real share.")
+
+if changed:
+    with open(live_path, "w", encoding="utf-8") as f:
+        json.dump(live, f, indent=2)
+        f.write("\n")
+    print("Merged missing v2.0 defaults into /etc/sentinel-healer/sentinel_config.json (backup saved to .pre-upgrade.bak).")
+PY
 fi
 
 if [ ! -f /etc/sentinel-healer/.env ]; then
@@ -117,9 +170,8 @@ alias hands='agent-hands'
 ALIASES
 fi
 
-if [ ! -f /var/lib/sentinel-healer/sentinel_baseline.json ]; then
-    /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline || true
-fi
+# Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly watched persistence globs are vaulted cleanly
+/usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline || true
 
 cp "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 systemctl daemon-reload
