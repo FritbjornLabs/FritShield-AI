@@ -1,0 +1,42 @@
+# Secrets, environment & credentials
+.env
+*.env*
+!.env.example
+*.creds
+*.key
+*.pem
+
+# Build outputs, dependencies & AI Studio exports
+dist/
+build/
+node_modules/
+.aistudio/
+*aistudio*
+
+# Personal / local modifications & overrides
+*.local
+*.local.*
+local/
+personal/
+mods/
+*.mod
+*.personal.*
+
+# Runtime state, configs, logs & backups
+*.bak*
+*.log
+state.json
+pending_advice.json
+sentinel_config.json
+sentinel_baseline.json
+netdrive_baseline.json
+
+# Python & OS artifacts
+__pycache__/
+.venv/
+*.pyc
+.DS_Store
+
+# Local workspace / sandbox directories
+<LIVE_WEB_FOLDER>/
+sentinel-stack-sandbox/

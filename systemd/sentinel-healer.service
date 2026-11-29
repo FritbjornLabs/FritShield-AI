@@ -1,0 +1,14 @@
+[Unit]
+Description=Unified Local & Remote Self-Curing Sentinel Agent
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/sentinel-healer/.env
+ExecStart=/opt/sentinel-healer/venv/bin/python /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --mode daemon --enforce --yes
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

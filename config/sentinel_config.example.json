@@ -1,0 +1,211 @@
+{
+  "global": {
+    "agent_name": "sentinel-agent",
+    "interval_seconds": 300,
+    "quarantine_dir": "/var/lib/sentinel-healer/quarantine",
+    "forensics_dir": "/var/lib/sentinel-healer/quarantine/forensics",
+    "vault_dir": "/var/lib/sentinel-healer/vault",
+    "state_file": "/var/lib/sentinel-healer/state.json",
+    "baseline_storage_path": "/var/lib/sentinel-healer/sentinel_baseline.json",
+    "require_interactive_confirmation": true
+  },
+  "local_sentinel": {
+    "enabled": true,
+    "critical_services": [
+      "ssh.service",
+      "ufw.service",
+      "clamav-daemon.service",
+      "clamav-freshclam.service"
+    ],
+    "monitored_services": [
+      "ssh.service",
+      "ufw.service",
+      "clamav-daemon.service",
+      "clamav-freshclam.service"
+    ],
+    "malware_protection": {
+      "auto_update_signatures": true,
+      "stale_db_threshold_days": 7,
+      "targeted_scan_paths": [
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm"
+      ]
+    },
+    "file_integrity": {
+      "auto_revert_unauthorized_changes": true,
+      "watched_files": [
+        "/etc/ssh/sshd_config",
+        "/etc/crontab",
+        "/etc/sudoers",
+        "/etc/hosts"
+      ],
+      "monitored_files": [
+        "/etc/ssh/sshd_config",
+        "/etc/crontab",
+        "/etc/sudoers",
+        "/etc/hosts"
+      ],
+      "file_service_map": {
+        "/etc/ssh/sshd_config": "ssh.service"
+      }
+    },
+    "process_guard": {
+      "max_cpu_percent": 90.0,
+      "max_memory_percent": 80.0,
+      "allow_loopback_ports": true,
+      "allow_local_subnet_ports": true,
+      "allowed_subnets": [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "::1/128",
+        "fe80::/10",
+        "fc00::/7"
+      ],
+      "allowed_processes": [
+        "avahi-daemon",
+        "clamd",
+        "clamscan",
+        "cupsd",
+        "freshclam",
+        "gnome-remote-de",
+        "journalctl",
+        "llama-server",
+        "nmbd",
+        "node",
+        "ollama",
+        "opencode",
+        "ps",
+        "python3",
+        "sentinel-healer",
+        "smbd",
+        "ss",
+        "ssh",
+        "sshd",
+        "systemctl",
+        "systemd",
+        "systemd-timesyn",
+        "systemd-timesyncd",
+        "tailscaled",
+        "ufw"
+      ],
+      "allowed_listening_ports": [
+        22,
+        53,
+        80,
+        137,
+        138,
+        139,
+        443,
+        445,
+        631,
+        3389,
+        3390,
+        5353,
+        41641
+      ]
+    },
+    "system_health": {
+      "max_disk_percent": 85.0
+    },
+    "network_perimeter": {
+      "enforce_ufw_default_deny": true,
+      "allowed_interfaces": [
+        "lo",
+        "eth0"
+      ],
+      "hardening_sysctls": {
+        "net.ipv4.conf.all.rp_filter": "1",
+        "net.ipv4.tcp_syncookies": "1",
+        "net.ipv4.conf.all.accept_redirects": "0"
+      }
+    },
+    "peripherals": {
+      "audit_usbguard": false,
+      "allowed_usb_ids": []
+    },
+    "remediation": {
+      "allowed_service_restarts": [
+        "ssh.service",
+        "sshd.service",
+        "ufw.service",
+        "clamav-daemon.service",
+        "clamav-freshclam.service",
+        "usbguard.service"
+      ],
+      "enable_ufw_auto_block": false
+    }
+  },
+  "website_sentinel": {
+    "enabled": false,
+    "working_dir": "/opt/sentinel-healer/website-sentinel-agent",
+    "python_bin": "/opt/sentinel-healer/website-sentinel-agent/venv/bin/python",
+    "script_path": "/opt/sentinel-healer/website-sentinel-agent/sentinel_agent.py",
+    "env_file": "/opt/sentinel-healer/website-sentinel-agent/.env",
+    "args": [
+      "--scan"
+    ],
+    "timeout_seconds": 180,
+    "max_retries": 3,
+    "backoff_factor": 2.0
+  },
+  "network_sentinel": {
+    "enabled": false,
+    "scan_interval_cycles": 1,
+    "deep_hash_interval_cycles": 12,
+    "stat_timeout_seconds": 5,
+    "baseline_file": "/var/lib/sentinel-healer/netdrive_baseline.json",
+    "quarantine_infected": false,
+    "malware_scan_new_or_modified": true,
+    "flag_world_writable": true,
+    "flag_locked_permissions": true,
+    "suspicious_extensions": [
+      ".exe",
+      ".scr",
+      ".bat",
+      ".ps1",
+      ".vbs",
+      ".sh",
+      ".php",
+      ".elf"
+    ],
+    "targets": [
+      {
+        "name": "nas_primary",
+        "mount_point": "/mnt/nas_primary",
+        "auto_mount": false,
+        "protocol": "smb",
+        "unc_path": "//192.168.1.50/shared",
+        "credentials_file": "/etc/sentinel-healer/nas_primary.creds",
+        "watch_subpaths": [
+          "."
+        ],
+        "exclude_patterns": [
+          ".DS_Store",
+          "Thumbs.db",
+          "*.tmp",
+          "~$*"
+        ]
+      }
+    ]
+  },
+  "ai_advisor": {
+    "enabled": true,
+    "provider": "ollama_first",
+    "ollama_url": "http://127.0.0.1:11434/api/chat",
+    "ollama_model": "gemma4-smart",
+    "cloud_fallback_enabled": true,
+    "model": "gemini-3.1-flash-lite",
+    "fallback_model": "gemini-3.5-flash-lite",
+    "timeout_seconds": 120,
+    "min_local_confidence": 0.65,
+    "auto_escalate_min_severity": "high",
+    "cooldown_seconds_per_anomaly": 21600,
+    "max_calls_per_day": 10,
+    "auto_execute_low_risk_advice": false,
+    "pending_advice_file": "/var/lib/sentinel-healer/pending_advice.json"
+  }
+}
