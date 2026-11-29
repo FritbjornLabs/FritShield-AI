@@ -1,0 +1,9 @@
+[Unit]
+Description=Website Sentinel AI Antivirus Scan
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/sentinel-stack/website-sentinel-agent
+EnvironmentFile=%h/sentinel-stack/website-sentinel-agent/.env
+ExecStart=%h/sentinel-stack/website-sentinel-agent/venv/bin/python %h/sentinel-stack/website-sentinel-agent/sentinel_agent.py --scan
