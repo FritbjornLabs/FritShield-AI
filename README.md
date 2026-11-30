@@ -219,6 +219,10 @@ sentinel-stack/
 │   └── Modelfile.gemma4-smart          # Local deep advisor profile (gemma4:e4b, 16k ctx)
 ├── opencode/
 │   └── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
+├── scripts/
+│   ├── sync-status.sh                  # Read-only 3-layer drift check (Repo vs Live PC vs Remote)
+│   ├── release.sh                      # Resumable test -> pkexec install -> SFTP mirror -> verify
+│   └── mirror_sftp.py                  # Idempotent SFTP bare-repo mirror publisher (objects-first)
 ├── systemd/
 │   └── sentinel-healer.service         # Hardened systemd daemon unit file
 └── tests/
