@@ -5,6 +5,7 @@ Monitors mounted SMB/NFS shares without hanging on stale network mounts:
 - Suspicious executable/script extension detection
 - World-writable (0o002) and locked (0o000 / 0o200) permission audits
 - Optional ClamAV malware scanning of new or modified files + chmod 000 quarantine
+- Hardened against subpath traversal, TOCTOU symlinks (O_NOFOLLOW), and timestomp baseline poisoning
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ import stat
 import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from sentinel_modules.security_utils import atomic_write_json
 
 
 class NetworkSentinelEngine:
@@ -53,7 +56,7 @@ class NetworkSentinelEngine:
             return False
         try:
             res = subprocess.run(
-                ["stat", "-t", mount_point],
+                ["stat", "-t", "--", mount_point],
                 capture_output=True,
                 text=True,
                 timeout=self.stat_timeout_seconds,
@@ -75,29 +78,29 @@ class NetworkSentinelEngine:
 
     def _save_baseline(self, baseline: Dict[str, Dict[str, Any]]) -> None:
         try:
-            parent = os.path.dirname(os.path.abspath(self.baseline_file))
-            if parent:
-                os.makedirs(parent, mode=0o700, exist_ok=True)
-            with open(self.baseline_file, "w", encoding="utf-8") as f:
-                json.dump(baseline, f, indent=2)
-            try:
-                os.chmod(self.baseline_file, 0o600)
-            except OSError:
-                pass
+            atomic_write_json(self.baseline_file, baseline, mode=0o600)
         except OSError as exc:
             if self.logger:
                 self.logger.warning(f"NetworkSentinel: Failed to save baseline {self.baseline_file}: {exc}")
 
     @staticmethod
     def _sha256_file(path: str, max_bytes: int = 50 * 1024 * 1024) -> Optional[str]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            if os.path.getsize(path) > max_bytes:
-                return None
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                while chunk := f.read(65536):
-                    h.update(chunk)
-            return h.hexdigest()
+            fd = os.open(path, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                    return None
+                h = hashlib.sha256()
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1  # owned by file object
+                    while chunk := f.read(65536):
+                        h.update(chunk)
+                return h.hexdigest()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         except OSError:
             return None
 
@@ -142,15 +145,23 @@ class NetworkSentinelEngine:
                 )
                 continue
 
+            mount_real = os.path.realpath(mount_point)
             for sub in watch_subpaths:
-                root_dir = os.path.normpath(os.path.join(mount_point, sub))
+                root_dir = os.path.realpath(os.path.join(mount_real, sub))
+                try:
+                    if os.path.commonpath([root_dir, mount_real]) != mount_real:
+                        if self.logger:
+                            self.logger.warning(f"NetworkSentinel: Ignoring subpath '{sub}' escaping mount '{mount_point}'.")
+                        continue
+                except ValueError:
+                    continue
                 if not os.path.isdir(root_dir):
                     continue
 
-                for dirpath, _dirnames, filenames in os.walk(root_dir):
+                for dirpath, _dirnames, filenames in os.walk(root_dir, followlinks=False):
                     for fname in filenames:
                         full_path = os.path.join(dirpath, fname)
-                        rel_path = os.path.relpath(full_path, mount_point)
+                        rel_path = os.path.relpath(full_path, mount_real)
                         if self._is_excluded(fname, rel_path, exclude_patterns):
                             continue
 
@@ -212,6 +223,7 @@ class NetworkSentinelEngine:
 
                         # Deep SHA-256 tamper check (catches mtime-spoofed modifications!)
                         current_hash: Optional[str] = prev.get("sha256") if prev else None
+                        timestomped = False
                         if do_deep_hash or is_new or is_modified:
                             computed = self._sha256_file(full_path)
                             if computed:
@@ -222,6 +234,7 @@ class NetworkSentinelEngine:
                                     and prev.get("sha256")
                                     and prev["sha256"] != computed
                                 ):
+                                    timestomped = True
                                     findings.append(
                                         {
                                             "domain": "network_share",
@@ -238,10 +251,11 @@ class NetworkSentinelEngine:
                                             },
                                         }
                                     )
-                                current_hash = computed
+                                else:
+                                    current_hash = computed
 
                         # Malware scan new/modified files when scanner callback is available
-                        if self.malware_scan_new_or_modified and self.malware_scanner and (is_new or is_modified):
+                        if self.malware_scan_new_or_modified and self.malware_scanner and (is_new or is_modified or timestomped):
                             rc, out, _err = self.malware_scanner(full_path, 30)
                             if rc == 1:
                                 findings.append(
@@ -256,11 +270,12 @@ class NetworkSentinelEngine:
                                     }
                                 )
 
+                        # Preserve original known-good hash if timestomping was detected so baseline is not poisoned
                         updated_baseline[full_path] = {
                             "size": st.st_size,
                             "mtime": int(st.st_mtime),
                             "mode": mode_bits,
-                            "sha256": current_hash,
+                            "sha256": prev["sha256"] if (timestomped and prev and prev.get("sha256")) else current_hash,
                             "last_seen": int(time.time()),
                         }
 

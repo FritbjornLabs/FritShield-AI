@@ -1,14 +1,16 @@
 # Sentinel Stack Kernel-Level EDR Audit Rules
 # Deployed to /etc/audit/rules.d/99-sentinel-edr.rules and loaded via `augenrules --load`.
-# Captures short-lived process execution, persistence tampering, identity changes,
-# kernel module loading, and process injection at the Linux kernel syscall level.
+# Captures short-lived process execution, fileless memfd execs, persistence tampering,
+# identity changes, kernel module loading, process injection, and Sentinel self-defense.
 
-# Remove any existing rules before loading (handled cleanly by augenrules)
 # Buffer & backlog sizing for burst resilience
 -b 8192
 --backlog_wait_time 60000
 
-# 1. Process execution telemetry (catches short-lived /tmp, /dev/shm, memfd & pipe-to-shell scripts)
+# 1. Process execution telemetry (catches short-lived /tmp, /dev/shm, fileless memfd: execs & pipe-to-shell cradles)
+# Note: Do NOT audit raw `memfd_create` syscalls — systemd, Xorg, GNOME, PipeWire, Mesa, and Chrome
+# routinely allocate anonymous shared-memory memfds for IPC/graphics. Actual fileless execution is
+# captured by `execve`/`execveat` when the executed target resolves to `memfd:*` (plus /proc/<pid>/exe scans).
 -a always,exit -F arch=b64 -S execve,execveat -k sentinel_exec
 -a always,exit -F arch=b32 -S execve,execveat -k sentinel_exec
 
@@ -35,7 +37,19 @@
 -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k sentinel_kmod
 -a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k sentinel_kmod
 
-# 5. Process injection / memory tampering
+# 5. Process injection / memory tampering (PTRACE_POKETEXT/POKEDATA/ATTACH/SEIZE + process_vm_writev)
 -a always,exit -F arch=b64 -S ptrace -F a0=4 -k sentinel_inject
 -a always,exit -F arch=b64 -S ptrace -F a0=5 -k sentinel_inject
 -a always,exit -F arch=b64 -S ptrace -F a0=16 -k sentinel_inject
+-a always,exit -F arch=b64 -S ptrace -F a0=16902 -k sentinel_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=4 -k sentinel_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=5 -k sentinel_inject
+-a always,exit -F arch=b32 -S ptrace -F a0=16 -k sentinel_inject
+-a always,exit -F arch=b64 -S process_vm_writev -k sentinel_inject
+-a always,exit -F arch=b32 -S process_vm_writev -k sentinel_inject
+
+# 6. Sentinel Stack & auditd anti-tamper self-defense
+-w /etc/sentinel-healer/ -p wa -k sentinel_selfdefense
+-w /usr/local/bin/sentinel-healer -p wa -k sentinel_selfdefense
+-w /opt/sentinel-healer/sentinel_modules/ -p wa -k sentinel_selfdefense
+-w /etc/audit/rules.d/ -p wa -k sentinel_selfdefense

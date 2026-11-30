@@ -9,6 +9,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_USER="${SUDO_USER:-$USER}"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 
+# Stop running daemon before modifying watched binaries/rules/units so FIM/inotify cannot race the upgrade
+if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
+    systemctl stop sentinel-healer.service || true
+fi
+
 apt-get update -qq
 apt-get install -y -qq \
     python3 \
@@ -30,7 +35,9 @@ chmod 700 /var/lib/sentinel-healer
 # Install bundled modular security engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel)
 rm -rf /opt/sentinel-healer/sentinel_modules
 cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
+chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w /opt/sentinel-healer/sentinel_modules
+chmod 750 /etc/sentinel-healer
 
 # Deploy Kernel EDR auditd rules out of the box
 if [ -f "${SCRIPT_DIR}/auditd/99-sentinel-edr.rules" ] && [ -d /etc/audit/rules.d ]; then
@@ -43,7 +50,7 @@ if [ -f "${SCRIPT_DIR}/auditd/99-sentinel-edr.rules" ] && [ -d /etc/audit/rules.
 fi
 
 if [ ! -f /etc/sentinel-healer/sentinel_config.json ]; then
-    cp "${SCRIPT_DIR}/config/sentinel_config.example.json" /etc/sentinel-healer/sentinel_config.json
+    install -m 600 "${SCRIPT_DIR}/config/sentinel_config.example.json" /etc/sentinel-healer/sentinel_config.json
     IFACE=$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')
     HAS_TAILSCALE=$(ip link show tailscale0 >/dev/null 2>&1 && echo "1" || echo "0")
     python3 - "$IFACE" "$HAS_TAILSCALE" << 'PY'
@@ -63,9 +70,10 @@ with open(p, "w", encoding="utf-8") as f:
     json.dump(c, f, indent=2)
     f.write("\n")
 PY
+    chmod 600 /etc/sentinel-healer/sentinel_config.json
 else
     # Non-destructive upgrade migration: preserve all existing user customizations while adding missing v2 defaults
-    cp /etc/sentinel-healer/sentinel_config.json /etc/sentinel-healer/sentinel_config.json.pre-upgrade.bak
+    install -m 600 /etc/sentinel-healer/sentinel_config.json /etc/sentinel-healer/sentinel_config.json.pre-upgrade.bak
     python3 - "${SCRIPT_DIR}/config/sentinel_config.example.json" /etc/sentinel-healer/sentinel_config.json << 'PY'
 import json, os, sys
 
@@ -116,6 +124,7 @@ if changed:
         f.write("\n")
     print("Merged missing v2.0 defaults into /etc/sentinel-healer/sentinel_config.json (backup saved to .pre-upgrade.bak).")
 PY
+    chmod 600 /etc/sentinel-healer/sentinel_config.json
 fi
 
 if [ ! -f /etc/sentinel-healer/.env ]; then
@@ -145,7 +154,8 @@ sed -i '1s|^#!.*|#!/opt/sentinel-healer/venv/bin/python|' /usr/local/bin/sentine
 cat << 'WRAP' > /usr/local/bin/agent-hands
 #!/usr/bin/env bash
 set -a
-[ -f /etc/sentinel-healer/.env ] && source /etc/sentinel-healer/.env
+[ -r /etc/sentinel-healer/.env ] && source /etc/sentinel-healer/.env
+[ -r "${HOME}/.config/sentinel-hands/.env" ] && source "${HOME}/.config/sentinel-hands/.env"
 set +a
 exec /opt/sentinel-healer/venv/bin/python /opt/sentinel-healer/agent_hands.py "$@"
 WRAP
@@ -153,7 +163,10 @@ chmod 755 /usr/local/bin/agent-hands
 
 mkdir -p "${TARGET_HOME}/.config/opencode"
 [ -f "${SCRIPT_DIR}/opencode/opencode.json" ] && cp "${SCRIPT_DIR}/opencode/opencode.json" "${TARGET_HOME}/.config/opencode/opencode.json"
-[ -f "${SCRIPT_DIR}/AGENTS.md" ] && cp "${SCRIPT_DIR}/AGENTS.md" "${TARGET_HOME}/AGENTS.md"
+if [ -f "${SCRIPT_DIR}/AGENTS.md" ]; then
+    [ -f "${TARGET_HOME}/AGENTS.md" ] && cp "${TARGET_HOME}/AGENTS.md" "${TARGET_HOME}/AGENTS.md.bak"
+    cp "${SCRIPT_DIR}/AGENTS.md" "${TARGET_HOME}/AGENTS.md"
+fi
 chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.config/opencode"
 [ -f "${TARGET_HOME}/AGENTS.md" ] && chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/AGENTS.md"
 
@@ -170,11 +183,13 @@ alias hands='agent-hands'
 ALIASES
 fi
 
-# Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly watched persistence globs are vaulted cleanly
+# Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
+install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
+systemctl daemon-reload
+
+# Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly installed units & watched globs are vaulted cleanly
 /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline || true
 
-cp "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
-systemctl daemon-reload
 systemctl enable sentinel-healer.service
 systemctl restart sentinel-healer.service
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."

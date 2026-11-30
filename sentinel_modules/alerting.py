@@ -1,6 +1,6 @@
 """
 Multi-channel off-box alerting engine for Sentinel Stack.
-Uses Python stdlib only (urllib, hmac, socket, ssl) for zero extra dependencies.
+Uses Python stdlib only (urllib, hmac, socket, ssl, html) for zero extra dependencies.
 
 Supported channels:
 - Telegram Bot API (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import socket
@@ -20,6 +21,7 @@ import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -37,6 +39,23 @@ SYSLOG_SEVERITY: Dict[str, int] = {
     "high": 3,      # Error
     "critical": 2,  # Critical
 }
+
+
+def _validate_http_url(url: str) -> Tuple[bool, str]:
+    """Restricts outbound HTTP alerting strictly to http:// or https:// schemes (prevents file:// SSRF)."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False, "Malformed URL"
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False, f"Disallowed URL scheme '{parsed.scheme}' (only http/https permitted)"
+    return True, "OK"
+
+
+def _sanitize_header_value(val: str, max_len: int = 200) -> str:
+    """Strips CR/LF and control characters to prevent HTTP header injection."""
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in str(val))
+    return cleaned.strip()[:max_len]
 
 
 class OffBoxAlertDispatcher:
@@ -106,10 +125,23 @@ class OffBoxAlertDispatcher:
             effective_cd = min(self.cooldown_seconds, 180) if sev == "critical" else self.cooldown_seconds
             if not force and (now - last) < effective_cd:
                 return False
+            if len(self._last_sent) > 1024:
+                cutoff = now - max(self.cooldown_seconds * 2, 3600)
+                self._last_sent = {k: ts for k, ts in self._last_sent.items() if ts >= cutoff}
             self._last_sent[dedup_key] = now
         return True
 
+    def _redact_secrets(self, text: str) -> str:
+        out = str(text)
+        for secret in (self.telegram_bot_token, self.ntfy_token, self.webhook_secret):
+            if secret:
+                out = out.replace(secret, "[REDACTED]")
+        return out
+
     def _post_json(self, url: str, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
+        ok_url, reason = _validate_http_url(url)
+        if not ok_url:
+            return False, reason
         data = json.dumps(body, default=str).encode("utf-8")
         req_headers = {"Content-Type": "application/json", "User-Agent": "SentinelStack/2.0"}
         if headers:
@@ -121,17 +153,20 @@ class OffBoxAlertDispatcher:
         except urllib.error.HTTPError as exc:
             return False, f"HTTP {exc.code}: {exc.reason}"
         except Exception as exc:
-            return False, str(exc)
+            return False, self._redact_secrets(str(exc))
 
     def _send_telegram(self, title: str, message: str) -> Tuple[bool, str]:
         url = f"https://api.telegram.org/bot{self.telegram_bot_token}/sendMessage"
-        text = f"*{title}*\n{message}"
+        # Use HTML mode with escaping so underscores/brackets in paths & alert codes never trigger HTTP 400
+        safe_title = html.escape(title)
+        safe_msg = html.escape(message)
+        text = f"<b>{safe_title}</b>\n<pre>{safe_msg[:3800]}</pre>"
         return self._post_json(
             url,
             {
                 "chat_id": self.telegram_chat_id,
-                "text": text[:4000],
-                "parse_mode": "Markdown",
+                "text": text[:4096],
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             },
         )
@@ -153,15 +188,18 @@ class OffBoxAlertDispatcher:
         return self._post_json(self.webhook_url, body, headers=headers)
 
     def _send_ntfy(self, severity: str, title: str, message: str) -> Tuple[bool, str]:
+        ok_url, reason = _validate_http_url(self.ntfy_url)
+        if not ok_url:
+            return False, reason
         prio_map = {"low": "2", "medium": "3", "high": "4", "critical": "5"}
         headers = {
-            "Title": title[:200],
+            "Title": _sanitize_header_value(title, max_len=200),
             "Priority": prio_map.get(severity.lower(), "4"),
             "Tags": "shield,warning" if severity.lower() != "critical" else "rotating_light,shield",
             "User-Agent": "SentinelStack/2.0",
         }
         if self.ntfy_token:
-            headers["Authorization"] = f"Bearer {self.ntfy_token}"
+            headers["Authorization"] = f"Bearer {_sanitize_header_value(self.ntfy_token, max_len=512)}"
         req = urllib.request.Request(
             self.ntfy_url,
             data=message.encode("utf-8"),
@@ -172,15 +210,16 @@ class OffBoxAlertDispatcher:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 return (200 <= resp.status < 300), f"HTTP {resp.status}"
         except Exception as exc:
-            return False, str(exc)
+            return False, self._redact_secrets(str(exc))
 
     def _format_rfc5424(self, severity: str, code: str, message: str) -> bytes:
         # Facility 4 (auth/security) * 8 + severity
         pri = (4 * 8) + SYSLOG_SEVERITY.get(severity.lower(), 3)
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         pid = os.getpid()
-        safe_msg = message.replace("\n", " | ")[:2048]
-        line = f"<{pri}>1 {ts} {self.hostname} sentinel-healer {pid} {code} - {safe_msg}"
+        safe_code = _sanitize_header_value(code, max_len=64).replace(" ", "_") or "-"
+        safe_msg = message.replace("\r", " ").replace("\n", " | ")[:2048]
+        line = f"<{pri}>1 {ts} {self.hostname} sentinel-healer {pid} {safe_code} - {safe_msg}"
         return line.encode("utf-8")
 
     def _send_remote_syslog(self, severity: str, code: str, message: str) -> Tuple[bool, str]:
@@ -227,14 +266,14 @@ class OffBoxAlertDispatcher:
         ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         title = f"[SENTINEL {sev.upper()}] {self.hostname}: {code}"
         lines = [
-            f"Host: `{self.hostname}`",
-            f"Time: `{ts}`",
-            f"Component: `{component}`",
+            f"Host: {self.hostname}",
+            f"Time: {ts}",
+            f"Component: {component}",
             f"Details: {description}",
         ]
         if remediation_status:
             lines.append(f"Remediation: {remediation_status}")
-        lines.append("Inspect: `sudo sentinel-healer status` / `sudo sentinel-healer advice`")
+        lines.append("Inspect: sudo sentinel-healer status / sudo sentinel-healer advice")
         message = "\n".join(lines)
 
         structured_payload = {

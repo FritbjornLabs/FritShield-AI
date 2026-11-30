@@ -1,23 +1,27 @@
 """
 Security helper utilities for Sentinel Stack:
-- Command safety validator for AI Advisor recommendations (`apply-advice` & auto-execute)
-- Prompt-injection framing for untrusted log lines
-- Dot-path nested configuration rule updater
+- Strict allowlist + defense-in-depth command validator for AI Advisor recommendations
+- Prompt-injection framing for untrusted log lines and remote content
+- Hardened dot-path nested configuration rule updater (blocks security kill-switches)
+- Symlink-safe path containment verification
+- Atomic 0600 JSON file writer
 - Root-aware privileged command builder (avoids redundant `sudo` when euid == 0)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
-from typing import Any, Dict, List, Tuple
+import tempfile
+from typing import Any, Dict, Iterable, List, Tuple
 
 
-# Shell operators that shlex.split does not safely execute and that enable command chaining
-FORBIDDEN_SHELL_TOKENS = ("|", "&&", "||", ";", "`", "$(", ">", "<", "\n", "\r")
+# Shell operators / control chars that shlex.split does not safely execute or that enable chaining
+FORBIDDEN_SHELL_TOKENS = ("|", "&&", "||", ";", "&", "`", "$(", ">", "<", "\n", "\r", "\x00")
 
-# Commands/binaries blocked from automated or unreviewed AI Advisor remediation
+# Commands/binaries explicitly blocked (defense-in-depth alongside strict allowlist)
 DANGEROUS_BINARIES = {
     "mkfs",
     "dd",
@@ -44,15 +48,186 @@ DANGEROUS_BINARIES = {
     "reboot",
     "poweroff",
     "init",
+    "bash",
+    "sh",
+    "dash",
+    "zsh",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "php",
+    "node",
+    "awk",
+    "sed",
+    "env",
+    "xargs",
+    "find",
+    "tee",
+    "cp",
+    "mv",
+    "rm",
+    "ssh",
+    "scp",
+    "rsync",
+    "crontab",
+    "su",
+}
+
+# Strict allowlist of binaries permitted in AI Advisor remediation commands
+ALLOWED_REMEDIATION_BINARIES = {
+    "systemctl",
+    "ufw",
+    "sysctl",
+    "journalctl",
+    "apt-get",
+    "freshclam",
+    "ip",
+    "chmod",
+    "kill",
+    "usbguard",
+    "augenrules",
+    "clamdscan",
+    "clamscan",
 }
 
 DANGEROUS_PATTERNS = (
-    re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(\s|$|\*)"),
-    re.compile(r"\bchmod\s+([0-7]*777|\+s)\b"),
-    re.compile(r"\b(bash|sh|dash|zsh|python3?|perl|ruby|php)\s+-[ce]\b"),
+    re.compile(r"\brm\s+.*-[a-zA-Z]*r"),
+    re.compile(r"\bchmod\s+([0-7]*777|[2467][0-7]{3}|[ugo]*\+s|[ao]*\+w)\b"),
+    re.compile(r"\b(bash|sh|dash|zsh|python3?|perl|ruby|php|node)\s+-[ce]\b"),
     re.compile(r":\(\)\s*\{"),  # fork bomb
-    re.compile(r"/dev/(sd[a-z]|nvme\d|mem|kmem)"),
+    re.compile(r"/dev/(sd[a-z]|nvme\d|vd[a-z]|hd[a-z]|mem|kmem)"),
 )
+
+_SYSCTL_ASSIGN_RE = re.compile(r"^[a-z0-9_.-]+=[0-9a-zA-Z_., -]+$")
+_ALLOWED_SYSCTL_PREFIXES = (
+    "net.",
+    "fs.protected_",
+    "kernel.kptr_restrict",
+    "kernel.dmesg_restrict",
+    "kernel.yama.ptrace_scope",
+    "kernel.unprivileged_bpf_disabled",
+    "vm.",
+)
+_UNIT_NAME_RE = re.compile(r"^[a-zA-Z0-9@_.:-]+$")
+_IFACE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.:-]+$")
+_PROTECTED_SYSTEMCTL_UNITS = frozenset(
+    {
+        "sentinel-healer.service",
+        "gdm.service",
+        "gdm3.service",
+        "display-manager.service",
+        "systemd-journald.service",
+        "systemd-logind.service",
+        "dbus.service",
+        "dbus-broker.service",
+    }
+)
+
+# Core system, display, and security daemons that automated containment or AI kill commands must never terminate
+PROTECTED_SYSTEM_EXES = frozenset(
+    {
+        "/usr/lib/systemd/systemd",
+        "/lib/systemd/systemd",
+        "/usr/lib/systemd/systemd-journald",
+        "/lib/systemd/systemd-journald",
+        "/usr/lib/systemd/systemd-logind",
+        "/lib/systemd/systemd-logind",
+        "/usr/lib/systemd/systemd-udevd",
+        "/lib/systemd/systemd-udevd",
+        "/usr/sbin/gdm3",
+        "/usr/sbin/gdm",
+        "/usr/lib/xorg/Xorg",
+        "/usr/libexec/Xorg",
+        "/usr/bin/Xorg",
+        "/usr/bin/Xwayland",
+        "/usr/bin/gnome-shell",
+        "/usr/libexec/gdm-x-session",
+        "/usr/libexec/gdm-wayland-session",
+        "/usr/libexec/gnome-session-binary",
+        "/usr/libexec/gnome-terminal-server",
+        "/usr/bin/dbus-daemon",
+        "/usr/bin/dbus-broker",
+        "/usr/sbin/sshd",
+        "/usr/sbin/auditd",
+        "/usr/sbin/NetworkManager",
+        "/usr/sbin/tailscaled",
+        "/usr/bin/pipewire",
+        "/usr/bin/wireplumber",
+    }
+)
+
+
+def is_protected_system_exe(candidate: str) -> bool:
+    """Returns True if `candidate` resolves to a protected core OS, display, or security binary."""
+    if not candidate or candidate.startswith("memfd:") or "/memfd:" in candidate:
+        return False
+    norm = candidate.removesuffix(" (deleted)")
+    if norm in PROTECTED_SYSTEM_EXES:
+        return True
+    try:
+        if os.path.exists(norm) and os.path.realpath(norm) in PROTECTED_SYSTEM_EXES:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def extract_interpreter_script_arg(args: List[str]) -> str:
+    """
+    Extracts the script-file argument passed to an interpreter (e.g., `python3 -u /tmp/x.py` -> `/tmp/x.py`),
+    returning "" for stdin (`-`) or inline code (`-c`/`-m`/`-e`), and never misinterpreting trailing
+    data arguments (e.g., `python3 /usr/bin/app.py /tmp/workdir` returns `/usr/bin/app.py`).
+    """
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-", "-c", "-m", "-e", "--eval", "--command"):
+            return ""
+        if tok == "--":
+            return args[i + 1] if (i + 1) < len(args) else ""
+        if tok == "-f" and (i + 1) < len(args):
+            return args[i + 1]
+        if tok.startswith("-"):
+            if tok in ("-W", "-X", "-I", "-F", "-o"):
+                i += 2
+                continue
+            i += 1
+            continue
+        return tok
+    return ""
+
+# Config keys that AI Advisor rules are never permitted to overwrite
+PROTECTED_CONFIG_KEYS = {
+    "enabled",
+    "auto_execute_low_risk_advice",
+    "auto_revert_unauthorized_changes",
+    "enforce_ufw_default_deny",
+    "detect_new_persistence_files",
+    "ollama_url",
+    "provider",
+    "python_bin",
+    "script_path",
+    "working_dir",
+    "env_file",
+    "vault_dir",
+    "quarantine_dir",
+    "forensics_dir",
+    "state_file",
+    "baseline_storage_path",
+    "forensic_ledger_path",
+    "pending_advice_file",
+    "audit_log_path",
+    "rules_file",
+    "url",
+    "bot_token",
+    "chat_id",
+    "secret",
+    "token",
+    "host",
+    "credentials_file",
+    "unc_path",
+}
 
 
 def privileged_cmd(command: List[str]) -> List[str]:
@@ -64,9 +239,164 @@ def privileged_cmd(command: List[str]) -> List[str]:
     return command if os.geteuid() == 0 else ["sudo"] + command
 
 
+def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, str]:
+    """Per-binary subcommand and argument safety checks for allowlisted remediation binaries."""
+    if binary == "systemctl":
+        # Never permit `stop` or `disable` from AI advice; only recovery/inspection actions
+        allowed_actions = {"restart", "reload", "start", "reset-failed", "status", "is-active", "daemon-reload"}
+        if not args or args[0] not in allowed_actions:
+            return False, f"Blocked disallowed systemctl action: {args[0] if args else '(missing)'}"
+        if args[0] == "daemon-reload":
+            return (len(args) == 1), "daemon-reload takes no arguments."
+        if len(args) != 2 or not _UNIT_NAME_RE.fullmatch(args[1]) or args[1].startswith("-"):
+            return False, f"Invalid systemctl unit argument: {args[1:]}"
+        if args[0] in ("restart", "reload", "start", "reset-failed") and args[1] in _PROTECTED_SYSTEMCTL_UNITS:
+            return False, f"Blocked mutating systemctl action on protected unit '{args[1]}'."
+        return True, "OK"
+
+    if binary == "ufw":
+        clean_args = [a for a in args if a != "--force"]
+        if not clean_args:
+            return False, f"Blocked empty ufw subcommand: {args}"
+        sub = clean_args[0]
+        if sub in ("enable", "reload", "status"):
+            if len(clean_args) <= 2 and all(a in ("enable", "reload", "status", "verbose", "numbered") for a in clean_args):
+                return True, "OK"
+            return False, f"Blocked unexpected ufw {sub} arguments: {args}"
+        if sub == "default":
+            if clean_args == ["default", "deny", "incoming"]:
+                return True, "OK"
+            return False, f"Blocked non-hardening ufw default policy: {args}"
+        if sub == "deny":
+            if len(clean_args) >= 2 and all(not a.startswith("-") for a in clean_args[1:]):
+                return True, "OK"
+            return False, f"Blocked invalid ufw deny arguments: {args}"
+        if sub == "insert":
+            if (
+                len(clean_args) >= 4
+                and clean_args[1].isdigit()
+                and int(clean_args[1]) >= 1
+                and clean_args[2] == "deny"
+                and all(not a.startswith("-") for a in clean_args[3:])
+            ):
+                return True, "OK"
+            return False, f"Blocked non-deny ufw insert arguments: {args}"
+        return False, f"Blocked disallowed ufw subcommand: {args}"
+
+    if binary == "sysctl":
+        if len(args) == 2 and args[0] == "-w" and _SYSCTL_ASSIGN_RE.fullmatch(args[1]):
+            param_name = args[1].split("=", 1)[0]
+            if not any(param_name == p or param_name.startswith(p) for p in _ALLOWED_SYSCTL_PREFIXES):
+                return False, f"Blocked non-hardening sysctl parameter '{param_name}'."
+            return True, "OK"
+        if len(args) == 2 and args[0] == "-n" and re.fullmatch(r"^[a-z0-9_.-]+$", args[1]):
+            return True, "OK"
+        return False, f"Blocked disallowed sysctl arguments: {args}"
+
+    if binary == "journalctl":
+        for a in args:
+            if a.startswith("--vacuum-time="):
+                val = a.split("=", 1)[1]
+                if not re.fullmatch(r"^[1-9][0-9]*[dw]$", val):
+                    return False, f"Blocked overly aggressive journalctl vacuum window: {a}"
+                continue
+            if a.startswith("--vacuum-size="):
+                val = a.split("=", 1)[1]
+                if not re.fullmatch(r"^([1-9][0-9]{2,}M|[1-9][0-9]*G)$", val):
+                    return False, f"Blocked overly aggressive journalctl vacuum size: {a}"
+                continue
+            if not (a in ("--no-pager", "-u", "-n") or _UNIT_NAME_RE.fullmatch(a)):
+                return False, f"Blocked disallowed journalctl argument: {a}"
+        return True, "OK"
+
+    if binary == "apt-get":
+        if args not in (["clean"], ["autoremove", "-y"], ["update"]):
+            return False, f"Blocked disallowed apt-get arguments: {args}"
+        return True, "OK"
+
+    if binary == "freshclam":
+        if any(a not in ("--stdout", "--quiet") for a in args):
+            return False, f"Blocked disallowed freshclam arguments: {args}"
+        return True, "OK"
+
+    if binary == "ip":
+        if (
+            len(args) == 4
+            and args[0] == "link"
+            and args[1] == "set"
+            and _IFACE_NAME_RE.fullmatch(args[2])
+            and not args[2].startswith("-")
+            and args[3] in ("down", "up")
+        ):
+            return True, "OK"
+        return False, f"Blocked disallowed ip arguments: {args}"
+
+    if binary == "chmod":
+        if len(args) != 2:
+            return False, f"Blocked chmod with unexpected arguments: {args}"
+        mode_arg, target = args
+        if not target.startswith("/") or ".." in target.split("/"):
+            return False, f"Blocked non-absolute or traversal chmod target '{target}'."
+        norm_mode = mode_arg.lstrip("0") or "0"
+        # Allow strict permission hardening modes (never world-readable/writable); allow 000 only in quarantine/tmp
+        strict_hardening_modes = {"600", "640", "400", "440", "700", "750"}
+        if norm_mode == "0":
+            ok_q, _ = is_safe_path_within(
+                target, ("/var/lib/sentinel-healer/quarantine", "/tmp", "/var/tmp", "/dev/shm"), reject_symlink=True
+            )
+            if not ok_q:
+                return False, f"Blocked chmod 000 on non-quarantine path '{target}'."
+            return True, "OK"
+        if norm_mode not in strict_hardening_modes:
+            return False, f"Blocked unsafe or non-hardening chmod mode '{mode_arg}'."
+        return True, "OK"
+
+    if binary == "kill":
+        if len(args) == 2 and args[0] in ("-15", "-TERM", "-9", "-KILL") and args[1].isdigit() and int(args[1]) > 1:
+            pid_int = int(args[1])
+            if pid_int == os.getpid():
+                return False, f"Blocked kill targeting sentinel process PID {pid_int}."
+            try:
+                live_exe = os.readlink(f"/proc/{pid_int}/exe").removesuffix(" (deleted)")
+            except OSError:
+                live_exe = ""
+            if live_exe and is_protected_system_exe(live_exe):
+                return False, f"Blocked kill targeting protected system/session process PID {pid_int} ({live_exe})."
+            return True, "OK"
+        return False, f"Blocked disallowed kill arguments: {args}"
+
+    if binary == "usbguard":
+        if args and args[0] in ("list-devices", "block-device", "reject-device"):
+            return True, "OK"
+        return False, f"Blocked disallowed usbguard arguments: {args}"
+
+    if binary == "augenrules":
+        if args in (["--load"], ["--check"]):
+            return True, "OK"
+        return False, f"Blocked disallowed augenrules arguments: {args}"
+
+    if binary in ("clamdscan", "clamscan"):
+        allowed_clam_flags = {"--no-summary", "--infected", "-i", "--recursive", "-r", "--stdout", "--fdpass", "--multiscan", "-m"}
+        has_target = False
+        for a in args:
+            if a in allowed_clam_flags:
+                continue
+            if a.startswith("-"):
+                return False, f"Blocked disallowed ClamAV flag '{a}' in arguments: {args}"
+            if not a.startswith("/") or ".." in a.split("/"):
+                return False, f"Blocked non-absolute or traversal ClamAV target '{a}'."
+            has_target = True
+        if not has_target:
+            return False, f"ClamAV command missing target path: {args}"
+        return True, "OK"
+
+    return False, f"Binary '{binary}' is not permitted."
+
+
 def validate_remediation_command(cmd_str: str) -> Tuple[bool, List[str], str]:
     """
-    Validates an AI-suggested shell command before execution.
+    Validates an AI-suggested shell command before execution using a strict allowlist
+    plus defense-in-depth pattern checks.
     Returns (is_safe, parsed_argv, reason).
     """
     if not isinstance(cmd_str, str) or not cmd_str.strip():
@@ -92,14 +422,23 @@ def validate_remediation_command(cmd_str: str) -> Tuple[bool, List[str], str]:
     idx = 0
     if parts[0] == "sudo":
         idx = 1
-        while idx < len(parts) and parts[idx].startswith("-"):
-            idx += 1
+        # Disallow sudo flags (e.g. -u, -E, -i, -s) that alter identity/parsing
+        if idx < len(parts) and parts[idx].startswith("-"):
+            return False, [], f"Blocked sudo option '{parts[idx]}' in remediation command."
     if idx >= len(parts):
         return False, [], "Command contains sudo without executable."
 
     binary = os.path.basename(parts[idx])
     if binary in DANGEROUS_BINARIES or binary.startswith("mkfs."):
         return False, [], f"Blocked high-risk binary '{binary}' in remediation command."
+
+    if binary not in ALLOWED_REMEDIATION_BINARIES:
+        return False, [], f"Binary '{binary}' is not in the remediation allowlist."
+
+    args = parts[idx + 1 :]
+    ok_args, arg_reason = _validate_allowed_binary_args(binary, args)
+    if not ok_args:
+        return False, [], arg_reason
 
     return True, parts, "OK"
 
@@ -110,8 +449,8 @@ def wrap_untrusted_logs(journal_lines: str, max_chars: int = 2400) -> str:
     masquerade as instructions to the LLM advisor.
     """
     cleaned = (journal_lines or "").replace("\x00", "")
-    # Neutralize attempts to break out of the untrusted data tag
-    cleaned = cleaned.replace("</UNTRUSTED_SYSTEM_LOGS>", "[/UNTRUSTED_SYSTEM_LOGS]")
+    # Neutralize attempts to break out of the untrusted data tag (case-insensitive)
+    cleaned = re.sub(r"</\s*UNTRUSTED_SYSTEM_LOGS\s*>", "[/UNTRUSTED_SYSTEM_LOGS]", cleaned, flags=re.IGNORECASE)
     if len(cleaned) > max_chars:
         cleaned = cleaned[-max_chars:]
     return (
@@ -121,11 +460,67 @@ def wrap_untrusted_logs(journal_lines: str, max_chars: int = 2400) -> str:
     )
 
 
+def is_safe_path_within(path: str, allowed_roots: Iterable[str], reject_symlink: bool = True) -> Tuple[bool, str]:
+    """
+    Verifies that `path` resolves cleanly inside one of `allowed_roots` without symlink
+    or `..` directory traversal escapes. Returns (is_safe, resolved_path).
+    """
+    if not path or "\x00" in path:
+        return False, ""
+    if reject_symlink and os.path.islink(path):
+        return False, ""
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False, ""
+    for root in allowed_roots:
+        if not root:
+            continue
+        try:
+            root_real = os.path.realpath(root)
+            if os.path.commonpath([resolved, root_real]) == root_real and resolved != root_real:
+                return True, resolved
+        except (ValueError, OSError):
+            continue
+    return False, resolved
+
+
+def atomic_write_json(path: str, data: Any, mode: int = 0o600) -> None:
+    """Atomically writes JSON to `path` via a sibling temp file with strict permissions."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".sentinel_tmp_", dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_path)
+        try:
+            os.chmod(abs_path, mode)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def set_nested_config_value(config: Dict[str, Any], section: str, key: str, value: Any) -> Tuple[bool, str]:
     """
     Updates a configuration value supporting both top-level sections and dot-separated
     nested paths (e.g. section='local_sentinel.process_guard', key='max_cpu_percent').
-    Refuses to invent unknown root-level top sections.
+    Refuses to invent unknown root-level top sections or overwrite protected security keys.
     """
     allowed_roots = {
         "global",
@@ -140,6 +535,14 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
     if not section_parts or section_parts[0] not in allowed_roots:
         return False, f"Invalid or unknown top-level config section '{section}'."
 
+    key_parts = [p for p in str(key).split(".") if p]
+    if not key_parts:
+        return False, "Empty config key."
+
+    leaf_key = key_parts[-1]
+    if leaf_key in PROTECTED_CONFIG_KEYS:
+        return False, f"Refused to modify protected security/infrastructure config key '{leaf_key}'."
+
     target: Dict[str, Any] = config
     for part in section_parts:
         nxt = target.get(part)
@@ -150,10 +553,6 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
             return False, f"Config path '{section}' collides with non-dict key '{part}'."
         target = nxt
 
-    key_parts = [p for p in str(key).split(".") if p]
-    if not key_parts:
-        return False, "Empty config key."
-
     for part in key_parts[:-1]:
         nxt = target.get(part)
         if nxt is None:
@@ -163,5 +562,11 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
             return False, f"Config key path '{key}' collides with non-dict key '{part}'."
         target = nxt
 
-    target[key_parts[-1]] = value
+    existing = target.get(leaf_key)
+    if isinstance(existing, list) and not isinstance(value, list):
+        if value not in existing:
+            existing.append(value)
+        return True, f"[{section}] {key} += {value!r}"
+
+    target[leaf_key] = value
     return True, f"[{section}] {key} = {value!r}"

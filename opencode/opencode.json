@@ -35,6 +35,6 @@
     }
   },
   "permission": {
-    "agent_hands": "allow"
+    "agent_hands": "ask"
   }
 }

@@ -4,6 +4,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+UMask=0077
 WorkingDirectory=%h/sentinel-stack/website-sentinel-agent
 EnvironmentFile=%h/sentinel-stack/website-sentinel-agent/.env
 ExecStart=%h/sentinel-stack/website-sentinel-agent/venv/bin/python %h/sentinel-stack/website-sentinel-agent/sentinel_agent.py --scan

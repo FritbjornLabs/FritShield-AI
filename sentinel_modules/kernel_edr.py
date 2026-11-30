@@ -2,6 +2,7 @@
 Kernel-Level EDR Engine for Sentinel Stack:
 1. Real-time pure-Python Linux `inotify` watcher (via ctypes libc.so.6 — zero pip deps)
    monitoring critical security files, persistence directories, and temp staging paths
+   (including hidden dotfiles & newly created temp subdirs, with watch recovery on rename)
    for sub-second tamper/drop detection.
 2. Kernel `auditd` syscall telemetry parser (incremental offset cursor over
    /var/log/audit/audit.log) catching short-lived executions from /tmp, /dev/shm,
@@ -23,6 +24,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from sentinel_modules.security_utils import extract_interpreter_script_arg, is_safe_path_within
+
 
 # Linux inotify constants
 IN_MODIFY = 0x00000002
@@ -34,6 +37,7 @@ IN_CREATE = 0x00000100
 IN_DELETE = 0x00000200
 IN_DELETE_SELF = 0x00000400
 IN_MOVE_SELF = 0x00000800
+IN_IGNORED = 0x00008000
 IN_ISDIR = 0x40000000
 IN_NONBLOCK = 0x00000800
 IN_CLOEXEC = 0x00080000
@@ -45,14 +49,16 @@ _AUDIT_MSG_RE = re.compile(r"type=(\S+)\s+msg=audit\(([\d.]+):(\d+)\):\s*(.*)")
 _AUDIT_KV_RE = re.compile(r'(\w+)=(?:"([^"]*)"|(\S+))')
 
 SUSPICIOUS_TEMP_PREFIXES = ("/tmp/", "/dev/shm/", "/var/tmp/")
+SUSPICIOUS_TEMP_ROOTS = ("/tmp", "/dev/shm", "/var/tmp")
 PIPE_SHELL_PATTERNS = (
-    re.compile(r"\b(curl|wget)\b.*\|\s*(ba)?sh\b", re.IGNORECASE),
-    re.compile(r"\bbase64\s+-d\b.*\|\s*(ba)?sh\b", re.IGNORECASE),
+    re.compile(r"\b(curl|wget)\b.*\|\s*(?:/\S*/)?(ba|da|z)?sh\b", re.IGNORECASE),
+    re.compile(r"\bbase64\s+-d\b.*\|\s*(?:/\S*/)?(ba|da|z)?sh\b", re.IGNORECASE),
     re.compile(r"\bpython3?\s+-c\s+.*(socket|pty\.spawn|exec\(|urllib)", re.IGNORECASE),
-    re.compile(r"\b(nc|ncat|netcat)\s+.*-e\s+/(bin/)?(ba)?sh\b", re.IGNORECASE),
+    re.compile(r"\b(nc|ncat|netcat)\s+.*-e\s+/(?:usr/)?(?:bin/)?(ba|da)?sh\b", re.IGNORECASE),
     re.compile(r"/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+", re.IGNORECASE),
 )
 INTERPRETER_BASENAMES = {"sh", "bash", "dash", "zsh", "python", "python3", "perl", "php", "ruby", "node", "awk"}
+MAX_DYNAMIC_TEMP_WATCHES = 256
 
 
 def decode_audit_arg(val: str) -> str:
@@ -78,6 +84,9 @@ class LinuxInotifyWatcher:
         self._libc: Optional[Any] = None
         self._fd: int = -1
         self._wd_to_path: Dict[int, str] = {}
+        self._path_to_mask: Dict[str, int] = {}
+        self._temp_roots: set[str] = set()
+        self._dynamic_temp_watches: int = 0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._available = False
@@ -114,6 +123,9 @@ class LinuxInotifyWatcher:
 
         self._fd = fd
         self._wd_to_path.clear()
+        self._path_to_mask.clear()
+        self._temp_roots = set(temp_paths or [])
+        self._dynamic_temp_watches = 0
         self._stop_event.clear()
 
         for p in paths:
@@ -127,12 +139,21 @@ class LinuxInotifyWatcher:
             self.logger.info(f"Kernel EDR real-time inotify watcher started ({len(self._wd_to_path)} active watches).")
         return True
 
-    def _add_watch(self, path: str, mask: int) -> None:
+    def _add_watch(self, path: str, mask: int) -> bool:
         if not path or not os.path.exists(path) or self._fd < 0 or self._libc is None:
-            return
+            return False
         wd = self._libc.inotify_add_watch(self._fd, path.encode("utf-8"), ctypes.c_uint32(mask))
         if wd >= 0:
             self._wd_to_path[wd] = path
+            self._path_to_mask[path] = mask
+            return True
+        return False
+
+    def _is_under_temp_root(self, path: str) -> bool:
+        for root in self._temp_roots:
+            if path == root or path.startswith(root.rstrip("/") + "/"):
+                return True
+        return False
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -165,14 +186,42 @@ class LinuxInotifyWatcher:
                     base_path = self._wd_to_path.get(wd)
                     if not base_path:
                         continue
+
+                    # Re-register watches dropped by atomic rename/replace (vim/sed -i/attacker mv)
+                    # and reclaim dynamic temp watch slots when temporary subdirectories are removed
+                    if mask & IN_IGNORED:
+                        old_mask = self._path_to_mask.get(base_path, DEFAULT_FILE_MASK)
+                        self._wd_to_path.pop(wd, None)
+                        if os.path.exists(base_path):
+                            self._add_watch(base_path, old_mask)
+                        else:
+                            self._path_to_mask.pop(base_path, None)
+                            if self._is_under_temp_root(base_path) and base_path not in self._temp_roots:
+                                self._dynamic_temp_watches = max(0, self._dynamic_temp_watches - 1)
+                        continue
+
                     name = name_bytes.decode("utf-8", errors="replace")
                     full_path = os.path.join(base_path, name) if name else base_path
+
+                    # Dynamically watch newly created subdirectories inside temp staging roots (bounded)
+                    if (
+                        (mask & IN_ISDIR)
+                        and (mask & (IN_CREATE | IN_MOVED_TO))
+                        and self._is_under_temp_root(base_path)
+                        and self._dynamic_temp_watches < MAX_DYNAMIC_TEMP_WATCHES
+                        and not os.path.islink(full_path)
+                        and os.path.isdir(full_path)
+                    ):
+                        if self._add_watch(full_path, TEMP_STAGING_MASK):
+                            self._dynamic_temp_watches += 1
+
                     event = {
                         "path": full_path,
                         "base_path": base_path,
                         "name": name,
                         "mask": mask,
                         "is_dir": bool(mask & IN_ISDIR),
+                        "is_temp": self._is_under_temp_root(base_path),
                         "timestamp": time.time(),
                     }
                     try:
@@ -199,7 +248,7 @@ class KernelEDREngine:
         self.enabled = bool(self.edr_cfg.get("enabled", True))
         self.audit_log_path = self.edr_cfg.get("audit_log_path", "/var/log/audit/audit.log")
         self.rules_file = self.edr_cfg.get("rules_file", "/etc/audit/rules.d/99-sentinel-edr.rules")
-        self.max_audit_lines_per_cycle = int(self.edr_cfg.get("max_audit_lines_per_cycle", 5000))
+        self.max_audit_lines_per_cycle = int(self.edr_cfg.get("max_audit_lines_per_cycle", 25000))
         self.realtime_inotify_enabled = bool(self.edr_cfg.get("realtime_inotify", True))
 
         self.watched_dirs = list(
@@ -263,34 +312,51 @@ class KernelEDREngine:
         }
 
     def _is_elf_or_script_executable(self, path: str) -> bool:
-        if not os.path.isfile(path):
+        if os.path.islink(path) or not os.path.isfile(path):
             return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
-            st = os.stat(path)
-            if st.st_mode & 0o111:
-                return True
-            with open(path, "rb") as f:
-                head = f.read(4)
-            return head == b"\x7fELF" or head.startswith(b"#!")
+            fd = os.open(path, flags)
+            try:
+                st = os.fstat(fd)
+                if st.st_mode & 0o111:
+                    return True
+                head = os.read(fd, 4)
+                return head == b"\x7fELF" or head.startswith(b"#!")
+            finally:
+                os.close(fd)
         except OSError:
             return False
+
+    def _matches_allowed_exec(self, path: str) -> bool:
+        if not self.allowed_exec_prefixes:
+            return False
+        try:
+            norm = os.path.realpath(path)
+        except OSError:
+            norm = os.path.normpath(path)
+        for pref in self.allowed_exec_prefixes:
+            try:
+                pref_norm = os.path.realpath(pref) if os.path.exists(pref) else os.path.normpath(pref)
+            except OSError:
+                pref_norm = pref
+            if norm.startswith(pref_norm):
+                return True
+        return False
 
     def _handle_inotify_event(self, event: Dict[str, Any]) -> None:
         path = event["path"]
         base_path = event["base_path"]
         mask = event["mask"]
-
-        # Ignore benign editor swap/temp files in persistence dirs
+        is_temp = bool(event.get("is_temp")) or (base_path in self.watched_temp_dirs)
         name = event.get("name", "")
-        if name.endswith((".swp", ".swx", "~")) or name.startswith("."):
-            if not path.startswith("/root/.ssh"):
-                return
 
         finding: Optional[Dict[str, Any]] = None
-        if base_path in self.watched_temp_dirs:
-            # In temp staging dirs, alert on dropped ELF binaries, scripts, or chmod +x (IN_ATTRIB)
+        if is_temp:
+            # In temp staging dirs (including hidden dotfiles like /tmp/.payload and subdirs),
+            # alert on dropped ELF binaries, shebang scripts, or chmod +x (IN_ATTRIB)
             if not event["is_dir"] and (mask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO)) and self._is_elf_or_script_executable(path):
-                if not any(path.startswith(pref) for pref in self.allowed_exec_prefixes):
+                if not self._matches_allowed_exec(path):
                     finding = {
                         "domain": "kernel_edr",
                         "component": f"edr_inotify:{path}",
@@ -298,11 +364,22 @@ class KernelEDREngine:
                         "code": "EDR_TEMP_EXECUTABLE_DROPPED",
                         "description": f"Real-time inotify detected executable/ELF dropped in temp path: {path}",
                         "remediation_action": "quarantine_local_file",
-                        "metadata": {"file_path": path, "base_path": base_path, "source": "inotify"},
+                        "metadata": {"file_path": path, "base_path": base_path, "source": "inotify", "is_temp_execution": True},
                     }
         else:
-            # Persistence or critical config directory modified in real time
-            action = "restore_from_vault" if path in ("/etc/ssh/sshd_config", "/etc/crontab", "/etc/sudoers", "/etc/hosts") else "investigate_edr_event"
+            # Ignore only known editor swap artifacts in persistence dirs (never ignore hidden dotfiles)
+            if name.endswith((".swp", ".swx", "~")) and not name.startswith("authorized_keys"):
+                return
+            auto_revert = bool(
+                self.config.get("local_sentinel", {})
+                .get("file_integrity", {})
+                .get("auto_revert_unauthorized_changes", True)
+            )
+            action = (
+                "restore_from_vault"
+                if (auto_revert and path in ("/etc/ssh/sshd_config", "/etc/crontab", "/etc/sudoers", "/etc/hosts"))
+                else "investigate_edr_event"
+            )
             finding = {
                 "domain": "kernel_edr",
                 "component": f"edr_inotify:{path}",
@@ -319,6 +396,8 @@ class KernelEDREngine:
             last_ts = self._recent_inotify.get(debounce_key, 0.0)
             if (now - last_ts) < 2.0:
                 return
+            if len(self._recent_inotify) > 1024:
+                self._recent_inotify = {k: ts for k, ts in self._recent_inotify.items() if (now - ts) < 60.0}
             self._recent_inotify[debounce_key] = now
             try:
                 self._event_queue.put_nowait(finding)
@@ -353,7 +432,7 @@ class KernelEDREngine:
         - Reverse-shell / curl|sh / base64|sh command lines
         - Unauthorized kernel module loads (sentinel_kmod)
         - Persistence or identity file writes (sentinel_persistence / sentinel_identity)
-        - Process injection via ptrace (sentinel_inject)
+        - Process injection via ptrace / process_vm_writev (sentinel_inject)
         """
         grouped: Dict[str, Dict[str, Any]] = {}
         for line in lines:
@@ -372,6 +451,7 @@ class KernelEDREngine:
 
         findings: List[Dict[str, Any]] = []
         seen_keys = set()
+        my_pid_str = str(os.getpid())
 
         for event_id, data in grouped.items():
             recs = data["records"]
@@ -382,6 +462,7 @@ class KernelEDREngine:
             pid = syscall.get("pid", "")
             uid = syscall.get("uid", "")
             auid = syscall.get("auid", "")
+            cwd = recs.get("CWD", {}).get("cwd", "")
 
             # Reconstruct full command line from EXECVE or PROCTITLE
             cmdline_parts: List[str] = []
@@ -425,7 +506,7 @@ class KernelEDREngine:
                     }
                 )
 
-            # 1. Fileless memfd execution
+            # 1. Fileless memfd execution (actual execve/execveat of a memfd target, NOT benign memfd_create IPC/SHM)
             if exe.startswith("memfd:") or "/memfd:" in exe:
                 _emit(
                     "critical",
@@ -433,38 +514,58 @@ class KernelEDREngine:
                     f"edr_audit:memfd:{comm}",
                     f"Kernel auditd caught fileless memfd execution: exe='{exe}', comm='{comm}', pid={pid}, uid={uid}",
                     "contain_process" if pid.isdigit() else None,
-                    {"exe_path": exe, "is_temp_execution": True},
+                    {"exe_path": exe, "is_temp_execution": False, "is_fileless": True},
                 )
-                continue
 
             # 2. Direct execution from temp paths (/tmp, /dev/shm, /var/tmp)
             if any(exe.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES):
-                if not any(exe.startswith(pref) for pref in self.allowed_exec_prefixes):
+                if not self._matches_allowed_exec(exe):
+                    safe_temp, resolved_exe = is_safe_path_within(exe, SUSPICIOUS_TEMP_ROOTS, reject_symlink=True)
+                    action = "contain_process" if pid.isdigit() else ("quarantine_local_file" if safe_temp else None)
                     _emit(
                         "critical",
                         "EDR_AUDIT_TEMP_EXEC",
                         f"edr_audit:exec:{exe}",
                         f"Kernel auditd caught execution from temp directory: '{exe}' (comm='{comm}', pid={pid}, uid={uid})",
-                        "contain_process" if pid.isdigit() else "quarantine_local_file",
-                        {"exe_path": exe, "file_path": exe, "is_temp_execution": True},
+                        action,
+                        {"exe_path": resolved_exe or exe, "file_path": resolved_exe or exe, "is_temp_execution": safe_temp},
                     )
-                    continue
 
-            # 3. Interpreted script executed from temp path (e.g. python3 /tmp/drop.py)
+            # 3. Interpreted script executed from temp path (including via `env python3 /tmp/x.py`)
             exe_base = os.path.basename(exe) if exe else comm
-            if exe_base in INTERPRETER_BASENAMES and cmdline:
-                temp_arg = next(
-                    (tok for tok in cmdline.split()[1:] if any(tok.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES)),
-                    None,
+            tokens = cmdline_parts if len(cmdline_parts) > 1 else cmdline.split()
+            effective_interp = exe_base
+            search_tokens = tokens[1:]
+            if exe_base == "env" and search_tokens:
+                for i, tok in enumerate(search_tokens):
+                    if tok.startswith("-") or "=" in tok:
+                        continue
+                    effective_interp = os.path.basename(tok)
+                    search_tokens = search_tokens[i + 1 :]
+                    break
+
+            if effective_interp in INTERPRETER_BASENAMES and search_tokens:
+                script_arg = extract_interpreter_script_arg(search_tokens)
+                temp_arg = (
+                    script_arg
+                    if (script_arg and any(script_arg.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES))
+                    else None
                 )
-                if temp_arg and not any(temp_arg.startswith(pref) for pref in self.allowed_exec_prefixes):
+                if temp_arg and not self._matches_allowed_exec(temp_arg) and not os.path.isdir(temp_arg):
+                    # Verify resolved path is strictly inside temp dirs (prevents /tmp/../etc/passwd traversal!)
+                    is_in_temp, resolved_arg = is_safe_path_within(temp_arg, SUSPICIOUS_TEMP_ROOTS, reject_symlink=True)
+                    can_quarantine = is_in_temp and os.path.isfile(resolved_arg)
                     _emit(
                         "critical",
                         "EDR_AUDIT_TEMP_SCRIPT_EXEC",
-                        f"edr_audit:script:{temp_arg}",
-                        f"Kernel auditd caught interpreter '{exe_base}' executing temp script '{temp_arg}' (pid={pid}, uid={uid})",
-                        "quarantine_local_file" if os.path.isfile(temp_arg) else None,
-                        {"file_path": temp_arg, "interpreter": exe_base},
+                        f"edr_audit:script:{resolved_arg if is_in_temp else temp_arg}",
+                        f"Kernel auditd caught interpreter '{effective_interp}' executing temp script '{temp_arg}' (pid={pid}, uid={uid})",
+                        "quarantine_local_file" if can_quarantine else None,
+                        {
+                            "file_path": resolved_arg if is_in_temp else temp_arg,
+                            "interpreter": effective_interp,
+                            "is_temp_execution": is_in_temp,
+                        },
                     )
 
             # 4. Suspicious shell cradle / reverse-shell exec patterns
@@ -472,7 +573,7 @@ class KernelEDREngine:
                 _emit(
                     "critical",
                     "EDR_SUSPICIOUS_SHELL_CRADLE",
-                    f"edr_audit:cradle:{comm}",
+                    f"edr_audit:cradle:{comm}:{event_id}",
                     f"Kernel auditd caught suspicious download/reverse-shell command (pid={pid}, uid={uid}): {cmdline[:240]}",
                     None,
                     {},
@@ -489,23 +590,34 @@ class KernelEDREngine:
                     {},
                 )
 
-            # 6. Process injection (ptrace)
+            # 6. Process injection (ptrace / process_vm_writev)
             if key == "sentinel_inject":
                 _emit(
                     "high",
                     "EDR_PROCESS_INJECTION_PTRACE",
                     f"edr_audit:ptrace:{comm}",
-                    f"Suspicious ptrace write/attach syscall by '{comm}' (exe='{exe}', pid={pid}, uid={uid})",
+                    f"Suspicious process injection syscall by '{comm}' (exe='{exe}', pid={pid}, uid={uid})",
                     None,
                     {},
                 )
 
-            # 7. Persistence or identity writes
-            if key in ("sentinel_persistence", "sentinel_identity"):
-                target_path = data["paths"][-1] if data["paths"] else key
-                if not target_path.startswith("/var/lib/sentinel-healer") and comm != "sentinel-healer":
-                    sev = "critical" if key == "sentinel_identity" else "high"
-                    code = "EDR_IDENTITY_FILE_MODIFIED" if key == "sentinel_identity" else "EDR_PERSISTENCE_WRITE"
+            # 7. Persistence, identity, or Sentinel self-defense tamper writes
+            if key in ("sentinel_persistence", "sentinel_identity", "sentinel_selfdefense"):
+                raw_target = data["paths"][-1] if data["paths"] else key
+                if raw_target and not raw_target.startswith("/") and cwd:
+                    target_path = os.path.normpath(os.path.join(cwd, raw_target))
+                else:
+                    target_path = raw_target
+
+                # Do NOT trust spoofable `comm == "sentinel-healer"`; only ignore our own daemon PID
+                is_self_daemon = (pid == my_pid_str)
+                if not is_self_daemon and not target_path.startswith("/var/lib/sentinel-healer"):
+                    if key == "sentinel_identity":
+                        sev, code = "critical", "EDR_IDENTITY_FILE_MODIFIED"
+                    elif key == "sentinel_selfdefense":
+                        sev, code = "critical", "EDR_SENTINEL_TAMPERING"
+                    else:
+                        sev, code = "high", "EDR_PERSISTENCE_WRITE"
                     _emit(
                         sev,
                         code,
