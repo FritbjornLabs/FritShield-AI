@@ -62,6 +62,38 @@ check_clean_tree() {
     fi
 }
 
+check_privacy_hygiene() {
+    echo ""
+    echo "==> [Privacy Check] Scanning tracked git files for accidental secrets or private host paths..."
+    local failed=0
+
+    # 1. Ensure no .env files (other than *.env.example) are tracked
+    local tracked_envs
+    tracked_envs="$(git -C "$REPO_DIR" ls-files | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$' || true)"
+    if [ -n "$tracked_envs" ]; then
+        echo "[BLOCKED] Sensitive .env file(s) are tracked by git:" >&2
+        printf "          %s\n" "$tracked_envs" >&2
+        failed=1
+    fi
+
+    # 2. Scan tracked files for private keys, real API keys/passwords, or internal webhost paths
+    local secret_hits
+    secret_hits="$(git -C "$REPO_DIR" grep -nI -E \
+        'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY|AIza[0-9A-Za-z_-]{20,}|AQ\.[A-Za-z0-9_-]{20,}|HOST_PASSWORD=[^[:space:]"'"'"']+|TELEGRAM_BOT_TOKEN=[0-9]+:[A-Za-z0-9_-]+|webspace-host\.com|clickandbuilds' \
+        -- ':!scripts/release.sh' || true)"
+    if [ -n "$secret_hits" ]; then
+        echo "[BLOCKED] Potential secret or private host detail found in tracked files:" >&2
+        printf "%s\n" "$secret_hits" | sed 's/^/          /' >&2
+        failed=1
+    fi
+
+    if [ "$failed" -ne 0 ]; then
+        echo "          Remove the sensitive data before mirroring to a public repository." >&2
+        exit 1
+    fi
+    echo "    [OK] No secrets or private hosting paths detected in tracked files."
+}
+
 run_install() {
     echo ""
     echo "==> [Step 2] Deploying to this machine via pkexec..."
@@ -108,6 +140,7 @@ case "$MODE" in
         ;;
     mirror)
         check_clean_tree
+        check_privacy_hygiene
         run_mirror
         if [ "$DRY_RUN" -eq 0 ]; then
             run_status
@@ -116,6 +149,7 @@ case "$MODE" in
     all)
         run_tests
         check_clean_tree
+        check_privacy_hygiene
         run_install
         run_mirror
         if [ "$DRY_RUN" -eq 0 ]; then

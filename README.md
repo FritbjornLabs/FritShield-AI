@@ -198,6 +198,8 @@ Installed automatically by `install.sh`:
 
 ```text
 sentinel-stack/
+├── .agents/skills/sentinel-stack/
+│   └── SKILL.md                        # Portable AI operator & contributor runbook (zero secrets)
 ├── README.md                           # Architecture, system requirements & operations guide
 ├── AGENTS.md                           # AI agent safety & governance rules
 ├── bootstrap.sh                        # Installs Ollama, OpenCode CLI, Gemma 4 models & custom profiles
