@@ -27,7 +27,6 @@ import paramiko
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_ENV_FILE = REPO_DIR / "website-sentinel-agent" / ".env"
-DEFAULT_REMOTE_REPO_PATH = "fritbjornlabs/clickandbuilds/repos/sentinel-stack.git"
 DEFAULT_REMOTE_HTTPS_URL = "https://fritbjornlabs.com/repos/sentinel-stack.git"
 DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 
@@ -41,7 +40,16 @@ def load_env(env_path: Path) -> dict[str, str]:
                 continue
             key, val = line.split("=", 1)
             values[key.strip()] = val.strip().strip("\"'")
-    for key in ("HOST_ADDR", "HOST_USER", "HOST_PASSWORD", "SSH_PORT", "SSH_KEY_PATH", "SSH_KNOWN_HOSTS"):
+    for key in (
+        "HOST_ADDR",
+        "HOST_USER",
+        "HOST_PASSWORD",
+        "SSH_PORT",
+        "SSH_KEY_PATH",
+        "SSH_KNOWN_HOSTS",
+        "REMOTE_GIT_REPO_PATH",
+        "REMOTE_GIT_HTTPS_URL",
+    ):
         if os.environ.get(key):
             values[key] = os.environ[key]
     return values
@@ -171,10 +179,10 @@ def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTP
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Mirror local Sentinel Stack git repo to fritbjornlabs.com via SFTP")
+    parser = argparse.ArgumentParser(description="Mirror local Sentinel Stack git repo to a remote SFTP bare repo")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to SFTP .env file")
-    parser.add_argument("--remote-path", default=DEFAULT_REMOTE_REPO_PATH, help="Remote SFTP bare repo path")
-    parser.add_argument("--https-url", default=DEFAULT_REMOTE_HTTPS_URL, help="Public HTTPS git URL for verification")
+    parser.add_argument("--remote-path", default="", help="Remote SFTP bare repo path (or set REMOTE_GIT_REPO_PATH in .env)")
+    parser.add_argument("--https-url", default="", help="Public HTTPS git URL for verification (or set REMOTE_GIT_HTTPS_URL in .env)")
     parser.add_argument("--branch", default="main", help="Primary branch to verify (default: main)")
     parser.add_argument("--dry-run", action="store_true", help="Show planned uploads without modifying remote")
     parser.add_argument("--verify-only", action="store_true", help="Only verify HTTPS mirror matches local HEAD")
@@ -183,10 +191,28 @@ def main() -> int:
     local_head = run_git(["rev-parse", f"refs/heads/{args.branch}"], cwd=REPO_DIR)
     print(f"[*] Local refs/heads/{args.branch}: {local_head[:12]}")
 
+    env = load_env(args.env_file)
+    https_url = args.https_url or env.get("REMOTE_GIT_HTTPS_URL", "")
+    if not https_url:
+        try:
+            origin_url = run_git(["remote", "get-url", "origin"], cwd=REPO_DIR)
+            if origin_url.startswith("https://"):
+                https_url = origin_url
+        except Exception:
+            pass
+    https_url = https_url or DEFAULT_REMOTE_HTTPS_URL
+    args.https_url = https_url
+
     if args.verify_only:
         return 0 if verify_https_mirror(args.https_url, args.branch, local_head) else 1
 
-    env = load_env(args.env_file)
+    remote_path = args.remote_path or env.get("REMOTE_GIT_REPO_PATH", "")
+    if not remote_path:
+        raise RuntimeError(
+            "REMOTE_GIT_REPO_PATH is not configured. Set REMOTE_GIT_REPO_PATH in "
+            f"{args.env_file} or pass --remote-path."
+        )
+    args.remote_path = remote_path
 
     with tempfile.TemporaryDirectory(prefix="sentinel-git-mirror-") as tmp_str:
         bare_dir = Path(tmp_str) / "sentinel-stack.git"
