@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run with sudo: sudo ./install.sh"
+    echo "Run as root: pkexec /home/someone/sentinel-stack/install.sh (or sudo ./install.sh)"
     exit 1
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_USER="${SUDO_USER:-$USER}"
+if [ -n "${SUDO_USER:-}" ]; then
+    TARGET_USER="$SUDO_USER"
+elif [ -n "${PKEXEC_UID:-}" ]; then
+    TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || echo "${USER:-root}")"
+else
+    TARGET_USER="${USER:-root}"
+fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 
 # Stop running daemon before modifying watched binaries/rules/units so FIM/inotify cannot race the upgrade
