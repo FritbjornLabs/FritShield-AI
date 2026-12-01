@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import pyautogui
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageGrab, ImageStat
 
 # Failsafe: slam mouse into any screen corner to abort immediately.
 pyautogui.FAILSAFE = True
@@ -131,19 +131,18 @@ def is_bash_command_allowed(command: str) -> tuple[bool, str]:
 
 
 def grab_roi_pil() -> Image.Image:
-    """Capture the configured ROI without leaving stray .screenshot*.png files in CWD."""
-    tmp_path = None
+    """Capture the configured ROI in memory (or via a clean temp dir fallback)."""
+    bbox = (ROI_X, ROI_Y, ROI_X + ROI_W, ROI_Y + ROI_H)
     try:
-        fd, tmp_path = tempfile.mkstemp(prefix="sentinel-hands-", suffix=".png")
-        os.close(fd)
-        img = pyautogui.screenshot(imageFilename=tmp_path, region=(ROI_X, ROI_Y, ROI_W, ROI_H))
-        return img.convert("RGB")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        return ImageGrab.grab(bbox=bbox).convert("RGB")
+    except Exception:
+        # Fallback for environments where Pillow's ImageGrab backend is unavailable.
+        # Use a non-existent path inside a temp directory because scrot >= 1.8 refuses
+        # to overwrite a pre-created 0-byte mkstemp file (writing *_000.png instead).
+        with tempfile.TemporaryDirectory(prefix="sentinel-hands-") as tmpdir:
+            tmp_path = os.path.join(tmpdir, "roi.png")
+            img = pyautogui.screenshot(imageFilename=tmp_path, region=(ROI_X, ROI_Y, ROI_W, ROI_H))
+            return img.convert("RGB")
 
 
 def _mean_diff(img_a: Image.Image, img_b: Image.Image) -> float:

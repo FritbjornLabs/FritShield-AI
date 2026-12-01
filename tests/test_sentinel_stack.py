@@ -641,6 +641,7 @@ class TestAgentHandsGuardrails(unittest.TestCase):
                 "PIL": mock.MagicMock(),
                 "PIL.Image": mock.MagicMock(),
                 "PIL.ImageChops": mock.MagicMock(),
+                "PIL.ImageGrab": mock.MagicMock(),
                 "PIL.ImageStat": mock.MagicMock(),
                 "google": mock.MagicMock(),
                 "google.genai": mock.MagicMock(),
@@ -717,6 +718,43 @@ class TestAgentHandsGuardrails(unittest.TestCase):
         self.assertEqual(parsed.provider, "auto")
         self.assertEqual(parsed.max_steps, 0)
         self.assertEqual(parsed.mission_words, ["open", "firefox"])
+
+    def test_grab_roi_pil_avoids_preexisting_temp_file(self):
+        ah = self._import_agent_hands()
+
+        # 1. Primary path uses Pillow ImageGrab.grab directly in memory
+        fake_img = mock.MagicMock()
+        fake_rgb = mock.MagicMock()
+        fake_img.convert.return_value = fake_rgb
+        with mock.patch.object(ah.ImageGrab, "grab", return_value=fake_img) as m_grab:
+            out = ah.grab_roi_pil()
+            self.assertIs(out, fake_rgb)
+            m_grab.assert_called_once_with(
+                bbox=(ah.ROI_X, ah.ROI_Y, ah.ROI_X + ah.ROI_W, ah.ROI_Y + ah.ROI_H)
+            )
+
+        # 2. Fallback path uses a non-existent filename inside a temp dir (so scrot >= 1.8 writes cleanly)
+        seen_paths: list[str] = []
+
+        def fake_screenshot(*, imageFilename=None, region=None):
+            self.assertIsNotNone(imageFilename)
+            self.assertFalse(
+                os.path.exists(imageFilename),
+                "imageFilename must not pre-exist before scrot runs",
+            )
+            self.assertTrue(os.path.isdir(os.path.dirname(imageFilename)))
+            self.assertEqual(region, (ah.ROI_X, ah.ROI_Y, ah.ROI_W, ah.ROI_H))
+            seen_paths.append(imageFilename)
+            return fake_img
+
+        with mock.patch.object(ah.ImageGrab, "grab", side_effect=OSError("no XCB")), mock.patch.object(
+            ah.pyautogui, "screenshot", side_effect=fake_screenshot
+        ):
+            out = ah.grab_roi_pil()
+            self.assertIs(out, fake_rgb)
+
+        self.assertEqual(len(seen_paths), 1)
+        self.assertFalse(os.path.exists(os.path.dirname(seen_paths[0])))
 
 
 class TestCLIEndToEnd(unittest.TestCase):
