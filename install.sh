@@ -182,11 +182,20 @@ if ! grep -q "sentinel-stack aliases" "$BASHRC" 2>/dev/null; then
 
 # sentinel-stack aliases
 export PATH="$HOME/.opencode/bin:$PATH"
-alias brain='opencode --model ollama/gemma4-fast'
-alias cloudbrain='opencode --model google/gemini-3.1-flash-lite-preview'
-alias webbrain='opencode web'
+alias brain='opencode mini --model ollama/gemma4-fast'
+alias cloudbrain='opencode mini --model google/gemini-flash-lite-latest'
+alias webbrain='opencode pair'
 alias hands='agent-hands'
+alias oc='opencode'
 ALIASES
+    chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
+elif grep -qE "alias (brain='opencode --model |cloudbrain='opencode --model |webbrain='opencode web')" "$BASHRC" 2>/dev/null; then
+    sed -i \
+        -e "s|^alias brain='opencode --model ollama/gemma4-fast'$|alias brain='opencode mini --model ollama/gemma4-fast'|" \
+        -e "s|^alias cloudbrain='opencode --model google/gemini-3.1-flash-lite-preview'$|alias cloudbrain='opencode mini --model google/gemini-flash-lite-latest'|" \
+        -e "s|^alias webbrain='opencode web'$|alias webbrain='opencode pair'|" \
+        "$BASHRC"
+    chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
 fi
 
 # Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
