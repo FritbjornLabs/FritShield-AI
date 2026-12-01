@@ -756,6 +756,59 @@ class TestAgentHandsGuardrails(unittest.TestCase):
         self.assertEqual(len(seen_paths), 1)
         self.assertFalse(os.path.exists(os.path.dirname(seen_paths[0])))
 
+    def test_monitor_roi_resolution_and_guardrails(self):
+        ah = self._import_agent_hands()
+
+        sample_xrandr = (
+            "Monitors: 2\n"
+            " 0: +*HDMI-0 1920/526x1080/296+1920+0  HDMI-0\n"
+            " 1: +HDMI-1-3 1920/598x1080/336+0+0  HDMI-1-3\n"
+        )
+        mons = ah.parse_xrandr_monitors(sample_xrandr)
+        self.assertEqual(len(mons), 2)
+        self.assertTrue(mons[0]["primary"])
+        self.assertEqual((mons[0]["x"], mons[0]["y"], mons[0]["w"], mons[0]["h"]), (1920, 0, 1920, 1080))
+
+        # Primary monitor resolves to HDMI-0 (+1920+0), not hardcoded +0+0
+        self.assertEqual(ah.resolve_roi(monitor="primary", env={}, monitors=mons)[:4], (1920, 0, 1920, 1080))
+        # 'all' spans both monitors
+        self.assertEqual(ah.resolve_roi(monitor="all", env={}, monitors=mons)[:4], (0, 0, 3840, 1080))
+        # Named monitor & index selection
+        self.assertEqual(ah.resolve_roi(monitor="HDMI-1-3", env={}, monitors=mons)[:4], (0, 0, 1920, 1080))
+        self.assertEqual(ah.resolve_roi(monitor="1", env={}, monitors=mons)[:4], (0, 0, 1920, 1080))
+        # Explicit ROI_* env vars take precedence when --monitor is omitted
+        self.assertEqual(
+            ah.resolve_roi(monitor=None, env={"ROI_X": "100", "ROI_Y": "50", "ROI_W": "800", "ROI_H": "600"}, monitors=mons)[:4],
+            (100, 50, 800, 600),
+        )
+
+        # Recursive hands / hallucinated prompt bash commands are blocked
+        self.assertFalse(ah.is_bash_command_allowed("source someone-desktop:/$ hands-auto")[0])
+        self.assertFalse(ah.is_bash_command_allowed("hands-auto")[0])
+        self.assertFalse(ah.is_bash_command_allowed("agent-hands --provider gemini")[0])
+
+        # Non-zero bash exit codes are surfaced as ERROR (exit N) so auto-escalation detects stalls
+        with mock.patch.object(ah, "AUTO_APPROVE_BASH", True):
+            err_out = ah.run_bash("exit 7")
+            self.assertTrue(err_out.startswith("ERROR (exit 7):"))
+
+        # wait_seconds tool is registered and clamps to 1..300s
+        self.assertIn("wait_seconds", ah.tools_map)
+        with mock.patch.object(ah.time, "sleep") as m_sleep:
+            res = ah.wait_seconds(999)
+            self.assertIn("Waited 300s", res)
+            self.assertGreater(m_sleep.call_count, 0)
+
+        # Ollama history attaches only the latest MAX_IMAGE_TURNS_OLLAMA screenshots
+        recs = [
+            ah.StepRecord("click_screen", {"x": 100, "y": 200}, "ok1", b"img1", timestamp="12:00:01", elapsed_s=5),
+            ah.StepRecord("wait_seconds", {"seconds": 10}, "ok2", b"img2", timestamp="12:00:11", elapsed_s=15),
+        ]
+        msgs = ah._build_ollama_messages("monitor chat", b"init", recs)
+        img_msgs = [m for m in msgs if "images" in m]
+        self.assertEqual(len(img_msgs), ah.MAX_IMAGE_TURNS_OLLAMA)
+        self.assertIn("elapsed: 15s", msgs[-1]["content"])
+
 
 class TestCLIEndToEnd(unittest.TestCase):
     def test_status_and_verify_ledger_cli_json(self):
