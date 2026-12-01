@@ -189,8 +189,8 @@ Installed automatically by `install.sh`:
    - Orchestrates an external Website Sentinel agent (`--scan`, `--hunt`, `--audit-file`) via subprocess with pre-flight path/permission/DNS checks, redacted `.env` credential injection, timeouts, and exponential backoff retries.
 
 10. **Autonomous Desktop Hands (`agent-hands`) & OpenCode Console**
-    - `agent_hands.py` provides vision-guided GUI + bash automation locked to `gemini-3.1-flash-lite`, with ROI cropping, frame-settle detection, rolling history trimming, a default 30-step safety cap (`AGENT_MAX_STEPS`), bash safety denylist + approval prompt, local JSONL audit logging, and PyAutoGUI corner failsafe.
-    - `opencode/opencode.json` configures local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside optional `cloudbrain` support and `AGENTS.md` workspace guardrails.
+    - `agent_hands.py` provides unified vision-guided GUI + bash automation with **unlimited steps by default** (`--max-steps 0`, overridable via `AGENT_MAX_STEPS`), supporting **local Ollama (`gemma4-fast`, `$0.00` default)**, **Auto hybrid mode** (local Ollama first with automatic Gemini escalation on errors/stalls), and **cloud Gemini (`gemini-3.1-flash-lite`)**, plus ROI cropping, frame-settle detection, rolling history trimming, bash safety denylist + approval prompt, local JSONL audit logging, and PyAutoGUI corner failsafe.
+    - `opencode/opencode.json` and `opencode/tools/agent_hands.ts` configure local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside optional `cloudbrain` support and `AGENTS.md` workspace guardrails.
 
 ---
 
@@ -359,17 +359,20 @@ sudo sentinel-healer --mode local --dry-run --json
 ### Interactive AI Operator Aliases (added to `~/.bashrc`)
 
 ```bash
-brain        # OpenCode minimal interactive console using local Ollama gemma4-fast ($0.00)
-cloudbrain   # OpenCode minimal interactive console using Gemini Flash-Lite Latest
-webbrain     # Print one-time browser pairing link for OpenCode Web UI (opencode pair)
-oc           # Full OpenCode TUI (defaults to local Ollama gemma4-fast)
-hands        # Launch autonomous desktop hands (agent-hands)
+brain         # OpenCode minimal interactive console using local Ollama gemma4-fast ($0.00)
+cloudbrain    # OpenCode minimal interactive console using Gemini Flash-Lite Latest
+webbrain      # Print one-time browser pairing link for OpenCode Web UI (opencode pair)
+oc            # Full OpenCode TUI (defaults to local Ollama gemma4-fast)
+hands         # Autonomous desktop hands using local Ollama (gemma4-fast, $0.00, unlimited steps)
+hands-ollama  # Explicit local Ollama desktop hands (gemma4-fast, $0.00, unlimited steps)
+hands-auto    # Hybrid desktop hands (Ollama local first, auto-escalates to Gemini if stuck)
+hands-gemini  # Cloud Gemini Vision desktop hands (gemini-3.1-flash-lite, unlimited steps)
 ```
 
-For `agent-hands`, override target display region or model if needed:
+For `agent-hands`, override target display region, Ollama model, or step cap if needed:
 
 ```bash
-ROI_X=0 ROI_Y=0 ROI_W=1920 ROI_H=1080 agent-hands
+ROI_X=0 ROI_Y=0 ROI_W=1920 ROI_H=1080 hands-ollama --model gemma4-smart --max-steps 50
 ```
 
 > **Failsafe:** Slamming the mouse cursor into any screen corner immediately aborts `agent-hands` (`pyautogui.FAILSAFE = True`).

@@ -32,7 +32,7 @@ description: >-
 
 1. **Human-in-the-loop escalations**: Never execute `sentinel-healer escalate` or `sentinel-healer apply-advice` without explicit user approval.
 2. **Root commands on desktop Linux**: Prefer `pkexec <full-binary-path>` (e.g. `pkexec /usr/local/bin/sentinel-healer status` or `pkexec "$(pwd)/install.sh"`) so GUI password prompts work cleanly; on headless servers use `sudo`.
-3. **Model lock**: Keep `agent_hands.py` locked to `gemini-3.1-flash-lite` unless explicitly instructed otherwise.
+3. **Model policy**: `agent_hands.py` defaults to local Ollama (`gemma4-fast`) with unlimited steps (`--max-steps 0`), supports `--provider ollama|auto|gemini`, and keeps its Gemini backend locked to `gemini-3.1-flash-lite` unless explicitly instructed otherwise.
 4. **Zero-secret repository discipline**:
    - Never commit `.env`, `sentinel_config.json`, `state.json`, `pending_advice.json`, baselines, private keys, or host-specific credentials/internal hosting paths.
    - Keep `REMOTE_GIT_REPO_PATH`, `REMOTE_GIT_HTTPS_URL`, SFTP credentials, and API keys strictly in untracked `.env` files (`chmod 600`).

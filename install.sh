@@ -167,8 +167,9 @@ exec /opt/sentinel-healer/venv/bin/python /opt/sentinel-healer/agent_hands.py "$
 WRAP
 chmod 755 /usr/local/bin/agent-hands
 
-mkdir -p "${TARGET_HOME}/.config/opencode"
+mkdir -p "${TARGET_HOME}/.config/opencode/tools"
 [ -f "${SCRIPT_DIR}/opencode/opencode.json" ] && cp "${SCRIPT_DIR}/opencode/opencode.json" "${TARGET_HOME}/.config/opencode/opencode.json"
+[ -f "${SCRIPT_DIR}/opencode/tools/agent_hands.ts" ] && cp "${SCRIPT_DIR}/opencode/tools/agent_hands.ts" "${TARGET_HOME}/.config/opencode/tools/agent_hands.ts"
 if [ -f "${SCRIPT_DIR}/AGENTS.md" ]; then
     [ -f "${TARGET_HOME}/AGENTS.md" ] && cp "${TARGET_HOME}/AGENTS.md" "${TARGET_HOME}/AGENTS.md.bak"
     cp "${SCRIPT_DIR}/AGENTS.md" "${TARGET_HOME}/AGENTS.md"
@@ -185,17 +186,37 @@ export PATH="$HOME/.opencode/bin:$PATH"
 alias brain='opencode mini --model ollama/gemma4-fast'
 alias cloudbrain='opencode mini --model google/gemini-flash-lite-latest'
 alias webbrain='opencode pair'
-alias hands='agent-hands'
+alias hands='agent-hands --provider ollama'
+alias hands-ollama='agent-hands --provider ollama'
+alias hands-auto='agent-hands --provider auto'
+alias hands-gemini='agent-hands --provider gemini'
 alias oc='opencode'
 ALIASES
     chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
-elif grep -qE "alias (brain='opencode --model |cloudbrain='opencode --model |webbrain='opencode web')" "$BASHRC" 2>/dev/null; then
-    sed -i \
-        -e "s|^alias brain='opencode --model ollama/gemma4-fast'$|alias brain='opencode mini --model ollama/gemma4-fast'|" \
-        -e "s|^alias cloudbrain='opencode --model google/gemini-3.1-flash-lite-preview'$|alias cloudbrain='opencode mini --model google/gemini-flash-lite-latest'|" \
-        -e "s|^alias webbrain='opencode web'$|alias webbrain='opencode pair'|" \
-        "$BASHRC"
-    chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
+else
+    BASHRC_CHANGED=0
+    if grep -qE "alias (brain='opencode --model |cloudbrain='opencode --model |webbrain='opencode web'|hands='agent-hands'$)" "$BASHRC" 2>/dev/null; then
+        sed -i \
+            -e "s|^alias brain='opencode --model ollama/gemma4-fast'$|alias brain='opencode mini --model ollama/gemma4-fast'|" \
+            -e "s|^alias cloudbrain='opencode --model google/gemini-3.1-flash-lite-preview'$|alias cloudbrain='opencode mini --model google/gemini-flash-lite-latest'|" \
+            -e "s|^alias webbrain='opencode web'$|alias webbrain='opencode pair'|" \
+            -e "s|^alias hands='agent-hands'$|alias hands='agent-hands --provider ollama'|" \
+            "$BASHRC"
+        BASHRC_CHANGED=1
+    fi
+    for pair in \
+        "hands-ollama|agent-hands --provider ollama" \
+        "hands-auto|agent-hands --provider auto" \
+        "hands-gemini|agent-hands --provider gemini"
+    do
+        a_name="${pair%%|*}"
+        a_cmd="${pair#*|}"
+        if ! grep -q "^alias ${a_name}=" "$BASHRC" 2>/dev/null; then
+            printf "alias %s='%s'\n" "$a_name" "$a_cmd" >> "$BASHRC"
+            BASHRC_CHANGED=1
+        fi
+    done
+    [ "$BASHRC_CHANGED" -eq 1 ] && chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
 fi
 
 # Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
