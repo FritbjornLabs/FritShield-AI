@@ -78,8 +78,8 @@ SYSTEM_INSTRUCTION = (
     "MONITORING RULE: If the mission asks to continuously monitor an app or repeat an action on a schedule "
     "(e.g., every 5 minutes), do NOT call finish_mission — use wait_seconds between checks and track the "
     "elapsed time shown in each observation. Only call finish_mission when a finite task is truly done. "
-    "TELEGRAM ADMIN RULE: When acting as the temporary administrator of a Telegram channel to post a "
-    "message repeatedly on an interval or at specific clock times while staying aware: "
+    "TELEGRAM ADMIN RULE: When acting as the administrator of a Telegram channel to monitor activity and "
+    "post a message repeatedly on an interval or at specific clock times while staying aware: "
     "(1) call telegram_focus_window if Telegram is not focused; "
     "(2) visually locate the Telegram channel message input box (normalized input_x, input_y in 0..1000) "
     "and call telegram_configure_schedule with the user's EXACT verbatim message (never paraphrase it), "
@@ -493,7 +493,7 @@ def telegram_configure_schedule(
     post_immediately: bool = True,
     window_title: str = "Telegram",
 ) -> str:
-    """Configure the temporary Telegram channel admin repeating schedule with exact message and input box."""
+    """Configure the Telegram channel admin repeating schedule with exact message and input box."""
     # If operator locked schedule via CLI, preserve their post_immediately choice
     effective_immediate: Optional[bool] = (
         telegram_session.post_immediately
@@ -596,7 +596,7 @@ def telegram_watch_and_wait(
 
 
 def telegram_schedule_status() -> str:
-    """Return the current temporary Telegram channel admin schedule, post count, and next due time."""
+    """Return the current Telegram channel admin schedule, post count, and next due time."""
     return telegram_session.status_summary()
 
 
@@ -733,7 +733,7 @@ OLLAMA_TOOL_SCHEMAS = [
         "function": {
             "name": "telegram_configure_schedule",
             "description": (
-                "Configure the temporary Telegram channel admin repeating schedule with the EXACT verbatim message, "
+                "Configure the Telegram channel admin repeating schedule with the EXACT verbatim message, "
                 "normalized input box coordinates (0..1000), and interval_seconds and/or HH:MM clock_times."
             ),
             "parameters": {
@@ -828,7 +828,7 @@ OLLAMA_TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "telegram_schedule_status",
-            "description": "Check the current temporary Telegram channel admin schedule, post count, and next due time.",
+            "description": "Check the current Telegram channel admin schedule, post count, and next due time.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -1250,7 +1250,7 @@ def run_mission(
             if call.name == "finish_mission":
                 if telegram_session.active:
                     result = (
-                        f"BLOCKED: Temporary Telegram channel admin schedule is active "
+                        f"BLOCKED: Telegram channel admin schedule is active "
                         f"({telegram_session.status_summary()}). Do NOT finish — continue calling "
                         f"telegram_watch_and_wait until the operator stops you with Ctrl+C."
                     )
@@ -1366,13 +1366,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Mission prompt to run immediately (skips interactive prompt).",
     )
     tg_group = parser.add_argument_group(
-        "Temporary Telegram Channel Admin Tool",
-        "Keep hands-auto aware while away and repeat an exact message in the open Telegram Desktop channel.",
+        "Telegram Channel Admin & Visual Awareness",
+        "Monitor an open Telegram Desktop channel continuously and post exact verbatim scheduled messages (local Gemma 4 or hybrid auto).",
     )
     tg_group.add_argument(
         "--telegram-admin",
         action="store_true",
-        help="Launch interactive temporary Telegram channel admin setup (message + interval and/or clock times).",
+        help="Launch interactive Telegram channel admin setup (message + interval and/or clock times).",
     )
     tg_group.add_argument(
         "--tg-message",
@@ -1419,7 +1419,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 def _configure_telegram_from_args(args: argparse.Namespace) -> Optional[str]:
-    """Configure temporary Telegram channel admin mode from CLI flags or interactive wizard."""
+    """Configure Telegram channel admin mode from CLI flags or interactive wizard."""
     uses_tg = bool(
         args.telegram_admin
         or args.tg_message is not None
@@ -1443,7 +1443,7 @@ def _configure_telegram_from_args(args: argparse.Namespace) -> Optional[str]:
     post_immediately: Optional[bool] = False if args.tg_no_immediate else None
 
     if args.telegram_admin:
-        print("=== Temporary Telegram Channel Admin Setup ===")
+        print("=== Telegram Channel Admin Setup ===")
         if not message:
             print("Enter the exact message to repeat (finish single line with Enter, or type a multi-line message and submit an empty line):")
             first = input("Message: ")
@@ -1485,13 +1485,13 @@ def _configure_telegram_from_args(args: argparse.Namespace) -> Optional[str]:
 
     if telegram_session.has_input_box():
         return (
-            "Act as the temporary administrator of the open Telegram channel. "
+            "Act as the administrator of the open Telegram channel. "
             "The exact message, input box coordinates, and repeating schedule are already configured and locked. "
             "Stay continuously aware of the channel using telegram_watch_and_wait while the operator is away. "
             "Never call finish_mission."
         )
     return (
-        "Act as the temporary administrator of the open Telegram channel. "
+        "Act as the administrator of the open Telegram channel. "
         "The exact message and repeating schedule are already locked. "
         "First, focus Telegram (telegram_focus_window if needed), visually locate the Telegram channel message input box, "
         "and call telegram_configure_schedule with its normalized input_x and input_y coordinates (0..1000). "

@@ -75,7 +75,7 @@ Hardware sizing depends primarily on **ClamAV's resident signature database** (~
 #### Optional System Packages (Feature-Specific)
 
 - **USB Peripheral Enforcement**: `usbguard` — *install and generate an initial policy (`sudo usbguard generate-policy > /etc/usbguard/rules.conf`) BEFORE enabling `usbguard.service`, or you risk locking out local USB keyboards/mice on reboot.*
-- **Desktop GUI Automation (`agent-hands`)**: `python3-tk`, `python3-dev`, `scrot`, `xclip` (required by PyAutoGUI/Pillow screenshots on X11).
+- **Desktop GUI Automation (`agent-hands` & Telegram Channel Admin)**: `python3-tk`, `python3-dev`, `scrot`, `xclip`, `xdotool`, `x11-xserver-utils` (`xrandr`, `xset`) for X11 screenshot capture, primary-monitor ROI auto-detection, window focus, clipboard paste, and keep-awake.
 - **Network / NAS Share Sentinel (planned/configurable target)**: `cifs-utils` (SMB) or `nfs-common` (NFS).
 
 #### Python Virtualenv Dependencies (`/opt/sentinel-healer/venv`)
@@ -111,8 +111,8 @@ Installed automatically by `install.sh`:
   - `/var/lib/sentinel-healer/` (`0700`, root-owned: Golden-Master Vault, quarantine, state, pending advice)
   - `/etc/sentinel-healer/.env` (`0600`, root-owned: optional API secrets)
 - **API Keys (Optional)**:
-  - `GEMINI_API_KEY` in `/etc/sentinel-healer/.env` is **not required** for local deterministic defense or local Ollama AI Advisor (`$0.00` offline operation).
-  - Required only if you enable Gemini cloud fallback, run `sudo sentinel-healer escalate`, run `agent-hands`, or run Website Sentinel Gemini hunts.
+  - `GEMINI_API_KEY` in `/etc/sentinel-healer/.env` is **not required** for local deterministic defense, local Ollama AI Advisor, local `agent-hands` (`hands` / `hands-ollama`), or local Telegram channel monitoring (`hands-tg`) — all run at `$0.00` offline.
+  - Required only if you enable Gemini cloud fallback, run `sudo sentinel-healer escalate`, run `agent-hands` in `--provider auto` / `--provider gemini` mode, or run Website Sentinel Gemini hunts.
 - **Display Session (Only for `agent-hands`)**:
   - **Headless servers**: `sentinel-healer`, Ollama, and OpenCode CLI run fully headless with no display server.
   - **Desktop automation (`agent-hands`)**: Requires an active **X11** desktop session (`DISPLAY`, `XAUTHORITY`). PyAutoGUI screen capture and cursor injection operate natively on X11 (Wayland sessions may restrict synthetic input/capture). Configure target monitor region via `ROI_X`, `ROI_Y`, `ROI_W`, `ROI_H`.
@@ -140,8 +140,10 @@ Installed automatically by `install.sh`:
 ├─────────────────────────────────┴──────────────────────────────────────────┤
 │  4. Autonomous Desktop Hands         5. Local AI Operator Console          │
 │     (agent_hands.py / agent-hands)      (OpenCode + Ollama Modelfiles)     │
-│     - Gemini 3.1 Flash-Lite Vision      - brain / cloudbrain / webbrain    │
-│     - ROI Capture + Settle Detect       - AGENTS.md safety guardrails      │
+│     - Local Ollama ($0.00) / Auto /     - brain / cloudbrain / webbrain    │
+│       Gemini 3.1 Flash-Lite Vision      - agent_hands.ts native bridge     │
+│     - Primary-Monitor ROI + Settle      - AGENTS.md safety guardrails      │
+│     - Telegram Channel Admin & Watch                                       │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -185,12 +187,13 @@ Installed automatically by `install.sh`:
    - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-smart`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`).
    - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or auto-execution to reject shell pipes, command chaining, and dangerous binaries, and supports dot-path nested configuration updates.
 
-9. **Remote Website Sentinel Bridge (`WebsiteSentinelBridge`)**
-   - Orchestrates an external Website Sentinel agent (`--scan`, `--hunt`, `--audit-file`) via subprocess with pre-flight path/permission/DNS checks, redacted `.env` credential injection, timeouts, and exponential backoff retries.
+9. **Bundled Hardened SFTP Website Sentinel (`website-sentinel-agent/` v3.2 + Bridge)**
+   - Ships a standalone SFTP-native multi-root integrity & forensic scanner (`website-sentinel-agent/sentinel_agent.py`) supporting SFTP-only (`rssh`) shared hosting and full SSH hosts with strict `known_hosts` verification, webroot path containment, zero-token clean SHA-256 baseline scans, optional Gemini forensic hunts (`--scan`, `--hunt`, `--audit-file`), and a 5-minute `systemd --user` timer (`website-sentinel.timer`), plus the `WebsiteSentinelBridge` daemon orchestrator with redacted `.env` injection and retries.
 
-10. **Autonomous Desktop Hands (`agent-hands`) & OpenCode Console**
-    - `agent_hands.py` provides unified vision-guided GUI + bash automation with **unlimited steps by default** (`--max-steps 0`, overridable via `AGENT_MAX_STEPS`), supporting **local Ollama (`gemma4-fast`, `$0.00` default)**, **Auto hybrid mode** (local Ollama first with automatic Gemini escalation on errors/stalls), and **cloud Gemini (`gemini-3.1-flash-lite`)**, plus ROI cropping, frame-settle detection, rolling history trimming, bash safety denylist + approval prompt, local JSONL audit logging, and PyAutoGUI corner failsafe.
-    - `opencode/opencode.json` and `opencode/tools/agent_hands.ts` configure local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside optional `cloudbrain` support and `AGENTS.md` workspace guardrails.
+10. **Autonomous Desktop Hands (`agent-hands`), Telegram Channel Admin & OpenCode Console**
+    - `agent_hands.py` provides unified vision-guided GUI + bash automation with **unlimited steps by default** (`--max-steps 0`, overridable via `AGENT_MAX_STEPS`), supporting **local Ollama (`gemma4-fast`, `$0.00` default)**, **Auto hybrid mode** (local Ollama first with automatic Gemini escalation on errors/stalls), and **cloud Gemini (`gemini-3.1-flash-lite`)**. Includes automatic primary-monitor ROI detection (`xrandr`, `--monitor primary|all|index|name`), `ImageGrab` + `scrot 1.10+` capture fallback, frame-settle detection, `wait_seconds`, rolling history trimming, bash safety denylist + approval prompt, stall guardrails, local JSONL audit logging, and PyAutoGUI corner failsafe.
+    - **Built-In Telegram Channel Admin & Visual Awareness Scheduler (`sentinel_modules/telegram_admin_tool.py`)**: Launch via `hands-tg` or `agent-hands --telegram-admin` to monitor an open Telegram Desktop channel continuously using only the local Gemma 4 agent (`$0.00`) or hybrid `auto` mode. Focuses Telegram Desktop (`xdotool`), keeps X11 awake (`xset`), posts exact verbatim UTF-8 / emoji / multi-line messages deterministically (clipboard paste with safe typing fallbacks, never paraphrased), supports repeating intervals (`--tg-every`), specific 24h local clock times (`--tg-at`), or both combined, and wakes immediately on visible screen activity (`telegram_watch_and_wait`).
+    - `opencode/opencode.json` and `opencode/tools/agent_hands.ts` configure local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside `cloudbrain`, `webbrain`, and `AGENTS.md` workspace guardrails.
 
 ---
 
@@ -205,13 +208,14 @@ sentinel-stack/
 ├── bootstrap.sh                        # Installs Ollama, OpenCode CLI, Gemma 4 models & custom profiles
 ├── install.sh                          # Installs system deps, auditd rules, modules, systemd service & configs
 ├── self_healer.py                      # Unified Local/EDR/Remote Sentinel Daemon & AI Advisor CLI
-├── agent_hands.py                      # Vision-guided autonomous desktop hands (gemini-3.1-flash-lite)
-├── sentinel_modules/                   # Modular core security engines
+├── agent_hands.py                      # Local-first desktop hands (Ollama Gemma 4 / Auto / Gemini) + Telegram Admin
+├── sentinel_modules/                   # Modular core security & automation engines
 │   ├── kernel_edr.py                   # Real-time pure-Python inotify + kernel auditd syscall parser
 │   ├── alerting.py                     # Off-box alerting (Telegram, HMAC Webhook, ntfy, RFC 5424 Syslog)
 │   ├── ledger.py                       # Cryptographic SHA-256 hash-chained forensic ledger
 │   ├── network_sentinel.py             # Mounted SMB/NFS share integrity, permissions & malware scanner
-│   └── security_utils.py               # Command validator, prompt-injection framing & nested config helper
+│   ├── security_utils.py               # Command validator, prompt-injection framing & nested config helper
+│   └── telegram_admin_tool.py          # Telegram channel visual awareness & verbatim scheduled posting engine
 ├── auditd/
 │   └── 99-sentinel-edr.rules           # Kernel-level execve, persistence, identity, kmod & ptrace rules
 ├── config/
@@ -220,15 +224,17 @@ sentinel-stack/
 │   ├── Modelfile.gemma4-fast           # Local fast profile (gemma4:e2b, 16k ctx)
 │   └── Modelfile.gemma4-smart          # Local deep advisor profile (gemma4:e4b, 16k ctx)
 ├── opencode/
-│   └── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
+│   ├── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
+│   └── tools/agent_hands.ts            # OpenCode native tool bridge to /usr/local/bin/agent-hands
 ├── scripts/
 │   ├── sync-status.sh                  # Read-only 3-layer drift check (Repo vs Live PC vs Remote)
 │   ├── release.sh                      # Resumable test -> pkexec install -> SFTP mirror -> verify
 │   └── mirror_sftp.py                  # Idempotent SFTP bare-repo mirror publisher (objects-first)
 ├── systemd/
 │   └── sentinel-healer.service         # Hardened systemd daemon unit file
+├── website-sentinel-agent/             # Hardened SFTP-native multi-root Website Sentinel (v3.2) + user timer
 └── tests/
-    └── test_sentinel_stack.py          # Automated unit & integration test suite (pytest)
+    └── test_sentinel_stack.py          # Automated unit & integration test suite (unittest)
 ```
 
 ---
@@ -260,7 +266,7 @@ sudo ./install.sh
 
 ### 4. Configure Optional Secrets & Policy
 
-If you plan to use **Gemini cloud escalation** or **`agent-hands`**, add your Google AI Studio API key to `/etc/sentinel-healer/.env` (mode `0600`):
+If you plan to use **Gemini cloud escalation** or **`agent-hands` in cloud/hybrid mode**, add your Google AI Studio API key to `/etc/sentinel-healer/.env` (mode `0600`):
 
 ```bash
 sudo nano /etc/sentinel-healer/.env
@@ -367,12 +373,20 @@ hands         # Autonomous desktop hands using local Ollama (gemma4-fast, $0.00,
 hands-ollama  # Explicit local Ollama desktop hands (gemma4-fast, $0.00, unlimited steps)
 hands-auto    # Hybrid desktop hands (Ollama local first, auto-escalates to Gemini if stuck)
 hands-gemini  # Cloud Gemini Vision desktop hands (gemini-3.1-flash-lite, unlimited steps)
+hands-tg      # Local Ollama ($0.00) Telegram channel monitor & scheduled verbatim poster
 ```
 
-For `agent-hands`, override target display region, Ollama model, or step cap if needed:
+For `agent-hands`, override target display/monitor, Ollama model, or step cap — or launch Telegram Channel Admin non-interactively:
 
 ```bash
+# Override display region or Ollama model
 ROI_X=0 ROI_Y=0 ROI_W=1920 ROI_H=1080 hands-ollama --model gemma4-smart --max-steps 50
+
+# Interactive Telegram channel admin & continuous visual monitor (100% local Gemma 4, $0.00)
+hands-tg
+
+# Non-interactive Telegram channel monitor with repeating interval and/or 24h clock times
+agent-hands --provider ollama --tg-message "Channel update!" --tg-every 30m --tg-at 09:00,21:00
 ```
 
 > **Failsafe:** Slamming the mouse cursor into any screen corner immediately aborts `agent-hands` (`pyautogui.FAILSAFE = True`).

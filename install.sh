@@ -38,7 +38,7 @@ install -m 755 "${SCRIPT_DIR}/self_healer.py" /usr/local/bin/sentinel-healer
 mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer
 chmod 700 /var/lib/sentinel-healer
 
-# Install bundled modular security engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel)
+# Install bundled modular security & automation engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel, Telegram Channel Admin)
 rm -rf /opt/sentinel-healer/sentinel_modules
 cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
 chown -R root:root /opt/sentinel-healer/sentinel_modules
@@ -190,6 +190,7 @@ alias hands='agent-hands --provider ollama'
 alias hands-ollama='agent-hands --provider ollama'
 alias hands-auto='agent-hands --provider auto'
 alias hands-gemini='agent-hands --provider gemini'
+alias hands-tg='agent-hands --provider ollama --telegram-admin'
 alias oc='opencode'
 ALIASES
     chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
@@ -207,7 +208,8 @@ else
     for pair in \
         "hands-ollama|agent-hands --provider ollama" \
         "hands-auto|agent-hands --provider auto" \
-        "hands-gemini|agent-hands --provider gemini"
+        "hands-gemini|agent-hands --provider gemini" \
+        "hands-tg|agent-hands --provider ollama --telegram-admin"
     do
         a_name="${pair%%|*}"
         a_cmd="${pair#*|}"
