@@ -809,6 +809,215 @@ class TestAgentHandsGuardrails(unittest.TestCase):
         self.assertEqual(len(img_msgs), ah.MAX_IMAGE_TURNS_OLLAMA)
         self.assertIn("elapsed: 15s", msgs[-1]["content"])
 
+    def test_telegram_admin_parsing_and_scheduler(self):
+        from sentinel_modules.telegram_admin_tool import (
+            TelegramAdminSession,
+            enter_telegram_text,
+            parse_box_coords,
+            parse_clock_times,
+            parse_duration_seconds,
+            run_watch_cycle,
+        )
+
+        # Duration & clock-time & box parsing
+        self.assertEqual(parse_duration_seconds("5m"), 300)
+        self.assertEqual(parse_duration_seconds("1h30m"), 5400)
+        self.assertEqual(parse_duration_seconds("45s"), 45)
+        self.assertEqual(parse_duration_seconds(120), 120)
+        with self.assertRaises(ValueError):
+            parse_duration_seconds("2s")
+        with self.assertRaises(ValueError):
+            parse_duration_seconds("not-a-time")
+
+        self.assertEqual(parse_clock_times("22:30, 9:05, 22:30"), ["09:05", "22:30"])
+        self.assertEqual(parse_clock_times(["23:00", "22:00"]), ["22:00", "23:00"])
+        with self.assertRaises(ValueError):
+            parse_clock_times("25:00")
+
+        self.assertEqual(parse_box_coords("450,975"), (450, 975))
+        with self.assertRaises(ValueError):
+            parse_box_coords("invalid")
+
+        # Interval + locked verbatim message protection
+        sess = TelegramAdminSession()
+        sess.configure(
+            message="Exact Fritbjörn Labs announcement!",
+            interval="5m",
+            lock_message=True,
+            now_mono=1000.0,
+        )
+        self.assertTrue(sess.active)
+        self.assertFalse(sess.has_input_box())
+        self.assertIsNone(sess.due_reason(now_mono=1000.0))
+
+        # LLM supplying box coordinates cannot mutate the operator-locked message
+        out = sess.configure(message="Paraphrased text", input_x=450, input_y=975, now_mono=1005.0)
+        self.assertIn("Preserved verbatim operator CLI message", out)
+        self.assertEqual(sess.message, "Exact Fritbjörn Labs announcement!")
+        self.assertEqual((sess.input_x, sess.input_y), (450, 975))
+
+        # Immediate post is due, then interval repeats cleanly
+        self.assertEqual(sess.due_reason(now_mono=1005.0)[0], "immediate")
+        sess.mark_posted("immediate", "initial post", now_mono=1005.0, now_epoch=1700000000.0)
+        self.assertEqual(sess.posts_sent, 1)
+        self.assertIsNone(sess.due_reason(now_mono=1200.0))
+        self.assertEqual(sess.due_reason(now_mono=1305.0)[0], "interval")
+        sess.mark_posted("interval", "every 5m", now_mono=1305.0, now_epoch=1700000300.0)
+        self.assertEqual(sess.posts_sent, 2)
+        self.assertIsNone(sess.due_reason(now_mono=1500.0))
+
+        # Clock-time schedule fires once per minute slot, never double-posts, repeats next day
+        clock_sess = TelegramAdminSession()
+        clock_sess.configure(
+            message="Clock post",
+            input_x=450,
+            input_y=975,
+            clock_times="22:00,22:30",
+            now_mono=100.0,
+        )
+        self.assertFalse(clock_sess.post_immediately)
+        st_before = time.strptime("2026-11-30 21:59:50", "%Y-%m-%d %H:%M:%S")
+        st_at_2200 = time.strptime("2026-11-30 22:00:02", "%Y-%m-%d %H:%M:%S")
+        st_same_min = time.strptime("2026-11-30 22:00:45", "%Y-%m-%d %H:%M:%S")
+        st_at_2230 = time.strptime("2026-11-30 22:30:01", "%Y-%m-%d %H:%M:%S")
+        st_next_day = time.strptime("2026-12-01 22:00:01", "%Y-%m-%d %H:%M:%S")
+
+        self.assertIsNone(clock_sess.due_reason(now_mono=100.0, now_struct=st_before))
+        self.assertAlmostEqual(clock_sess.seconds_until_next(now_mono=100.0, now_struct=st_before), 10.0)
+        due_2200 = clock_sess.due_reason(now_mono=112.0, now_struct=st_at_2200)
+        self.assertEqual(due_2200, ("clock", "2026-11-30 22:00"))
+        clock_sess.mark_posted("clock", "2026-11-30 22:00", now_mono=112.0, now_struct=st_at_2200)
+        self.assertIsNone(clock_sess.due_reason(now_mono=155.0, now_struct=st_same_min))
+        self.assertEqual(clock_sess.due_reason(now_mono=1911.0, now_struct=st_at_2230), ("clock", "2026-11-30 22:30"))
+        self.assertEqual(clock_sess.due_reason(now_mono=86511.0, now_struct=st_next_day), ("clock", "2026-12-01 22:00"))
+
+        # Watch cycle wakes on visual activity and triggers due posts deterministically
+        fake_clock = [0.0]
+
+        def fake_sleep(dt: float) -> None:
+            fake_clock[0] += dt
+
+        frames = ["frame0", "frame0", "frame_changed"]
+        frame_idx = [0]
+
+        def fake_grab():
+            val = frames[min(frame_idx[0], len(frames) - 1)]
+            frame_idx[0] += 1
+            return val
+
+        def fake_diff(a, b) -> float:
+            return 0.0 if a == b else 6.5
+
+        idle_sess = TelegramAdminSession()
+        idle_sess.configure(message="Hello", input_x=400, input_y=900, interval=300, post_immediately=False, now_mono=0.0)
+        watch_res = run_watch_cycle(
+            idle_sess,
+            grab_roi_fn=fake_grab,
+            mean_diff_fn=fake_diff,
+            post_due_fn=lambda k, l: "should not post",
+            max_wait=30,
+            check_interval=3,
+            change_threshold=2.0,
+            sleep_fn=fake_sleep,
+            monotonic_fn=lambda: fake_clock[0],
+            localtime_fn=lambda: st_before,
+            keep_awake_fn=lambda: None,
+        )
+        self.assertTrue(watch_res.startswith("ACTIVITY_DETECTED:"), watch_res)
+
+        # Multiline fallback typing uses Shift+Enter between lines and Enter to send
+        mock_pg = mock.MagicMock()
+        with mock.patch("sentinel_modules.telegram_admin_tool._paste_via_xclip_or_xsel", return_value=None), mock.patch(
+            "sentinel_modules.telegram_admin_tool._paste_via_tk_helper", return_value=None
+        ), mock.patch("sentinel_modules.telegram_admin_tool._type_via_xdotool", return_value=None), mock.patch(
+            "sentinel_modules.telegram_admin_tool.time.sleep"
+        ):
+            method = enter_telegram_text("Line 1\nLine 2", mock_pg, press_enter=True)
+            self.assertEqual(method, "pyautogui")
+            mock_pg.hotkey.assert_called_once_with("shift", "enter")
+            mock_pg.press.assert_called_once_with("enter")
+
+    def test_agent_hands_telegram_tools_cli_and_guardrails(self):
+        ah = self._import_agent_hands()
+        ah.telegram_session.reset()
+
+        # All 5 operational Telegram tools are exposed to both Gemini and Ollama; stop is NOT exposed to LLM
+        expected_tools = {
+            "telegram_focus_window",
+            "telegram_configure_schedule",
+            "telegram_post_message",
+            "telegram_watch_and_wait",
+            "telegram_schedule_status",
+        }
+        schema_names = {s["function"]["name"] for s in ah.OLLAMA_TOOL_SCHEMAS}
+        for name in expected_tools:
+            self.assertIn(name, ah.tools_map)
+            self.assertIn(name, schema_names)
+        self.assertNotIn("telegram_stop_schedule", ah.tools_map)
+        self.assertNotIn("telegram_stop_schedule", schema_names)
+
+        # CLI configuration locks message and builds default mission
+        parsed = ah.parse_args(
+            [
+                "--provider",
+                "auto",
+                "--tg-message",
+                "Fritbjörn Labs update!",
+                "--tg-every",
+                "5m",
+                "--tg-at",
+                "22:00,22:30",
+                "--tg-box",
+                "450,975",
+                "--tg-no-immediate",
+            ]
+        )
+        default_mission = ah._configure_telegram_from_args(parsed)
+        self.assertIsNotNone(default_mission)
+        self.assertTrue(ah.telegram_session.active)
+        self.assertTrue(ah.telegram_session.message_locked)
+        self.assertEqual(ah.telegram_session.message, "Fritbjörn Labs update!")
+        self.assertEqual(ah.telegram_session.interval_seconds, 300)
+        self.assertEqual(ah.telegram_session.clock_times, ["22:00", "22:30"])
+        self.assertEqual((ah.telegram_session.input_x, ah.telegram_session.input_y), (450, 975))
+        self.assertFalse(ah.telegram_session.post_immediately)
+
+        # Active schedule blocks finish_mission, survives empty tool calls, and survives inference errors
+        decisions = [
+            ah.StepDecision(provider="ollama", model="gemma4-fast", calls=[ah.ActionCall("finish_mission", {"summary": "premature"})]),
+            ah.StepDecision(provider="ollama", model="gemma4-fast", calls=[], text="Done for now"),
+            RuntimeError("temporary ollama restart"),
+        ]
+        call_idx = [0]
+
+        def fake_decide(*args, **kwargs):
+            item = decisions[call_idx[0]]
+            call_idx[0] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        watch_calls: list[dict] = []
+
+        def fake_watch(**kwargs):
+            watch_calls.append(kwargs)
+            return "WATCH_HEARTBEAT: Quiet"
+
+        fake_img = mock.MagicMock()
+        with mock.patch.object(ah, "decide_next_step", side_effect=fake_decide), mock.patch.object(
+            ah, "grab_roi_pil", return_value=fake_img
+        ), mock.patch.object(ah, "capture_settled_roi", return_value=fake_img), mock.patch.object(
+            ah, "pil_to_jpeg_bytes", return_value=b"jpeg"
+        ), mock.patch.object(ah, "_mean_diff", return_value=0.0), mock.patch.object(
+            ah, "_log_audit"
+        ), mock.patch.dict(ah.tools_map, {"telegram_watch_and_wait": fake_watch}):
+            # Run 3 bounded steps: step 1 blocks finish_mission, step 2 auto-watches, step 3 recovers from error & watches
+            ah.run_mission("telegram admin test", max_steps=3, provider="auto")
+
+        self.assertEqual(call_idx[0], 3, "run_mission must NOT exit early on finish_mission, empty calls, or errors")
+        self.assertEqual(len(watch_calls), 2, "Empty calls and inference errors must auto-resume telegram_watch_and_wait")
+        ah.telegram_session.reset()
+
 
 class TestCLIEndToEnd(unittest.TestCase):
     def test_status_and_verify_ledger_cli_json(self):
