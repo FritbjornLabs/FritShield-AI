@@ -359,9 +359,10 @@ sudo sentinel-healer --mode local --dry-run --json
 ### Interactive AI Operator Aliases (added to `~/.bashrc`)
 
 ```bash
-brain        # OpenCode using local Ollama gemma4-fast ($0.00)
-cloudbrain   # OpenCode using Gemini 3.1 Flash-Lite Preview
-webbrain     # OpenCode Web UI
+brain        # OpenCode minimal interactive console using local Ollama gemma4-fast ($0.00)
+cloudbrain   # OpenCode minimal interactive console using Gemini Flash-Lite Latest
+webbrain     # Print one-time browser pairing link for OpenCode Web UI (opencode pair)
+oc           # Full OpenCode TUI (defaults to local Ollama gemma4-fast)
 hands        # Launch autonomous desktop hands (agent-hands)
 ```
 
