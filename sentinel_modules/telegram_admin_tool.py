@@ -1,9 +1,10 @@
 """
-Temporary Telegram Channel Administrator Tool for Sentinel Hands (agent_hands.py).
+Telegram Channel Administrator & Visual Awareness Scheduler for Sentinel Hands (agent_hands.py).
 
-Self-contained, modular desktop automation helper that lets `hands-auto` / `agent-hands`
-act as a temporary administrator of an open Telegram Desktop channel while the operator
-is away from their PC:
+Modular desktop automation engine bundled with Sentinel Stack that lets `agent-hands`
+(`hands`, `hands-tg`, `hands-ollama`, `hands-auto`) monitor and administer an open
+Telegram Desktop channel autonomously — running completely locally on Gemma 4 ($0.00)
+or with hybrid cloud fallback:
 - Focuses Telegram Desktop on X11 (best-effort via xdotool) and keeps the session awake.
 - Deterministically posts the operator's exact verbatim message (full UTF-8, emojis,
   accents, and multi-line support via clipboard paste with safe typing fallbacks).
@@ -11,8 +12,6 @@ is away from their PC:
   (e.g., 22:00,22:30), or both combined.
 - Tracks schedule state so `telegram_watch_and_wait` stays visually aware of channel
   activity between posts and never drops or paraphrases scheduled messages.
-
-Designed to be cleanly removable or disabled when no longer needed.
 """
 
 from __future__ import annotations
@@ -371,7 +370,7 @@ def enter_telegram_text(text: str, pyautogui_mod: Any, press_enter: bool = True)
 
 @dataclass
 class TelegramAdminSession:
-    """Tracks the temporary Telegram channel admin repeating-post schedule & awareness state."""
+    """Tracks the Telegram channel admin repeating-post schedule & visual awareness state."""
 
     active: bool = False
     message: str = ""
@@ -431,7 +430,7 @@ class TelegramAdminSession:
         lock_message: bool = False,
         now_mono: Optional[float] = None,
     ) -> str:
-        """Configure or update the temporary Telegram channel repeating schedule."""
+        """Configure or update the Telegram channel repeating schedule."""
         now_m = time.monotonic() if now_mono is None else float(now_mono)
 
         # Preserve operator-locked verbatim message if already set via CLI
