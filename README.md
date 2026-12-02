@@ -185,6 +185,7 @@ Installed automatically by `install.sh`:
 8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
    - Invoked **only** when deterministic remediation leaves unresolved anomalies (zero tokens spent on healthy or auto-healed cycles).
    - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-smart`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`).
+   - Per-anomaly cooldown is **optional** (`cooldown_enabled: false` by default; opt in anytime with `cooldown_enabled: true` and `cooldown_seconds_per_anomaly`), and repeated consultations refresh active `pending` advice entries in place with a `consult_count` counter while preserving applied/executed history.
    - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or auto-execution to reject shell pipes, command chaining, and dangerous binaries, and supports dot-path nested configuration updates.
 
 9. **Bundled Hardened SFTP Website Sentinel (`website-sentinel-agent/` v3.2 + Bridge)**
