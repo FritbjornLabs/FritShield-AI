@@ -570,3 +570,66 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
 
     target[leaf_key] = value
     return True, f"[{section}] {key} = {value!r}"
+
+
+def is_snap_managed_unit(path: str) -> bool:
+    """
+    Returns True only for genuine snapd-generated systemd service units
+    (snap.<name>.<app>.service) containing X-Snappy=yes where every Exec*
+    directive strictly invokes /usr/bin/snap without shell metacharacters.
+    Prevents false-positive FIM/EDR alerts during Snap refreshes while still
+    catching tampered or spoofed snap.*.service persistence units.
+    """
+    if not path:
+        return False
+    base = os.path.basename(path)
+    if not (base.startswith("snap.") and base.endswith(".service")):
+        return False
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if st.st_size <= 0 or st.st_size > 8192:
+                return False
+            raw = os.read(fd, 8193)
+            if len(raw) > 8192:
+                return False
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+    lines = [line.strip() for line in text.splitlines()]
+    if "X-Snappy=yes" not in lines:
+        return False
+    if "# Auto-generated, DO NOT EDIT" not in lines:
+        return False
+
+    has_exec_start = False
+    for line in lines:
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key.startswith("Exec"):
+            if not val:
+                continue
+            cleaned_val = val.lstrip("-+@!:")
+            if any(tok in cleaned_val for tok in FORBIDDEN_SHELL_TOKENS):
+                return False
+            if not cleaned_val.startswith("/usr/bin/snap "):
+                return False
+            if key == "ExecStart":
+                has_exec_start = True
+
+    return has_exec_start
