@@ -1204,6 +1204,118 @@ class TestFalsePositiveGuards(unittest.TestCase):
             self.assertTrue(recorded_targets[1].startswith("Infected file "))
 
 
+class TestAIAdvisorOptionalCooldown(unittest.TestCase):
+    def _make_advisor(self, tmp: str, advisor_overrides: dict | None = None):
+        cfg = {
+            "global": {
+                "state_file": os.path.join(tmp, "state.json"),
+            },
+            "ai_advisor": {
+                "enabled": True,
+                "provider": "ollama_only",
+                "ollama_model": "gemma4-smart",
+                "cloud_fallback_enabled": False,
+                "cooldown_seconds_per_anomaly": 21600,
+                "pending_advice_file": os.path.join(tmp, "pending_advice.json"),
+                **(advisor_overrides or {}),
+            },
+        }
+        logger = DummyLogger()
+        executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+        return self_healer.AIAdvisorEngine(executor, logger, cfg)
+
+    def _sample_advice(self, root_cause: str = "Steam Remote Play port"):
+        return {
+            "root_cause": root_cause,
+            "risk_level": "low",
+            "confidence": 0.92,
+            "diagnostic_commands": ["ss -tunlp"],
+            "remediation_commands": [],
+            "suggested_config_rule": None,
+        }
+
+    def test_cooldown_disabled_by_default_allows_repeat_consults_and_refreshes_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            advisor = self._make_advisor(tmp)
+            self.assertFalse(advisor.cooldown_enabled)
+            self.assertEqual(advisor.cooldown_seconds, 21600)
+
+            anom = self_healer.Anomaly(
+                domain="local",
+                component="port:udp:27036",
+                severity=self_healer.Severity.MEDIUM,
+                code="UNAUTHORIZED_LISTENING_PORT",
+                description="UDP 27036 listening",
+            )
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor,
+                "_consult_ollama",
+                side_effect=[self._sample_advice("first diagnosis"), self._sample_advice("updated diagnosis")],
+            ) as m_ollama:
+                r1 = advisor.consult([anom])
+                r2 = advisor.consult([anom])
+
+            self.assertEqual(m_ollama.call_count, 2)
+            self.assertEqual(len(r1), 1)
+            self.assertEqual(len(r2), 1)
+
+            with open(advisor.pending_advice_file, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            # In-place refresh prevents duplicate pending clutter while tracking consult count
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0]["advice"]["root_cause"], "updated diagnosis")
+            self.assertEqual(saved[0]["consult_count"], 2)
+
+            # Once marked applied, a subsequent consult appends a fresh pending entry rather than overwriting history
+            saved[0]["status"] = "applied"
+            with open(advisor.pending_advice_file, "w", encoding="utf-8") as f:
+                json.dump(saved, f)
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=self._sample_advice("new incident")
+            ):
+                advisor.consult([anom])
+            with open(advisor.pending_advice_file, "r", encoding="utf-8") as f:
+                saved2 = json.load(f)
+            self.assertEqual(len(saved2), 2)
+            self.assertEqual(saved2[0]["status"], "applied")
+            self.assertEqual(saved2[1]["status"], "pending")
+
+    def test_cooldown_opt_in_blocks_repeats_and_zero_seconds_disables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Opt-in cooldown_enabled=True enforces cooldown_seconds_per_anomaly
+            advisor = self._make_advisor(tmp, {"cooldown_enabled": True, "cooldown_seconds_per_anomaly": 3600})
+            self.assertTrue(advisor.cooldown_enabled)
+            anom = self_healer.Anomaly(
+                domain="local",
+                component="service:ssh.service",
+                severity=self_healer.Severity.HIGH,
+                code="SERVICE_DOWN",
+                description="sshd down",
+            )
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=self._sample_advice("sshd crash")
+            ) as m_ollama:
+                r1 = advisor.consult([anom])
+                r2 = advisor.consult([anom])
+            self.assertEqual(len(r1), 1)
+            self.assertEqual(len(r2), 0)
+            self.assertEqual(m_ollama.call_count, 1)
+
+            # 2. cooldown_enabled=True with cooldown_seconds_per_anomaly=0 or None disables cooldown
+            advisor_zero = self._make_advisor(tmp, {"cooldown_enabled": True, "cooldown_seconds_per_anomaly": 0})
+            advisor_none = self._make_advisor(tmp, {"cooldown_enabled": True, "cooldown_seconds_per_anomaly": None})
+            with mock.patch.object(advisor_zero, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor_zero, "_consult_ollama", return_value=self._sample_advice("zero cd")
+            ) as m_zero:
+                self.assertEqual(len(advisor_zero.consult([anom])), 1)
+                self.assertEqual(m_zero.call_count, 1)
+            with mock.patch.object(advisor_none, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor_none, "_consult_ollama", return_value=self._sample_advice("none cd")
+            ) as m_none:
+                self.assertEqual(len(advisor_none.consult([anom])), 1)
+                self.assertEqual(m_none.call_count, 1)
+
+
 class TestCLIEndToEnd(unittest.TestCase):
     def test_status_and_verify_ledger_cli_json(self):
         import subprocess
@@ -1250,6 +1362,8 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertIn("kernel_edr", parsed_s)
             self.assertIn("off_box_alert_channels", parsed_s)
             self.assertTrue(parsed_s["forensic_ledger"]["valid"])
+            self.assertFalse(parsed_s["ai_advisor_cooldown_enabled"])
+            self.assertEqual(parsed_s["ai_advisor_cooldown_seconds"], 0)
 
 
 if __name__ == "__main__":

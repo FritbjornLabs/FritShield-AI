@@ -301,7 +301,7 @@ Live configuration lives at `/etc/sentinel-healer/sentinel_config.json` (templat
 | `alerting` | `enabled`, `min_severity`, `cooldown_seconds`, `telegram`, `webhook` (with HMAC-SHA256), `ntfy`, `remote_syslog` | Off-box real-time alerting. Credentials can be supplied via `/etc/sentinel-healer/.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `NTFY_URL`, `SYSLOG_HOST`). |
 | `website_sentinel` | `enabled`, `working_dir`, `python_bin`, `script_path`, `env_file`, `args`, `timeout_seconds`, `max_retries` | Optional subprocess bridge to a standalone remote Website Sentinel installation. Disabled (`false`) by default. |
 | `network_sentinel` | `enabled`, `targets`, `suspicious_extensions`, `deep_hash_interval_cycles`, `malware_scan_new_or_modified` | Mounted SMB/NFS network-drive & NAS integrity, timestomp, permission, and ClamAV guard. Disabled (`false`) by default until target mounts are configured. |
-| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `cloud_fallback_enabled`, `model`, `fallback_model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_low_risk_advice` | Hardened hybrid AI triage routing with prompt-injection delimiters, command validation, local confidence floor (`0.65`), severity threshold (`high`), 6-hour cooldown, and hard daily cloud call cap (`10`). |
+| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `cloud_fallback_enabled`, `model`, `fallback_model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_enabled`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_low_risk_advice` | Hardened hybrid AI triage routing with prompt-injection delimiters, command validation, local confidence floor (`0.65`), severity threshold (`high`), optional per-anomaly cooldown (`cooldown_enabled: false` by default; `21600s` when enabled), and hard daily cloud call cap (`10`). |
 
 > **Low-RAM Hosts (< 14 GB RAM):** Set `"ollama_model": "gemma4-fast"` under `ai_advisor` in `/etc/sentinel-healer/sentinel_config.json`.
 >
@@ -400,7 +400,7 @@ Sentinel Stack is designed around **defense-in-depth safety controls**:
 - **Audit-Only Default (`--dry-run`)**: Running `self_healer.py` manually never mutates the system unless `--enforce` is explicitly passed.
 - **Human-in-the-Loop AI Actions**: `auto_execute_low_risk_advice` is `false` by default. AI diagnoses are queued to `pending_advice.json`; escalating to cloud (`escalate`) or applying advice (`apply-advice`) requires explicit operator approval and automatically backs up `sentinel_config.json` to the Golden-Master Vault first.
 - **Service Circuit Breakers**: Stops restarting flapping units after 3 attempts within 15 minutes to avoid cascading failures.
-- **Zero-Cost Local Priority**: Healthy scans consume zero LLM tokens. Unresolved anomalies hit local Ollama (`$0.00`) first; cloud escalation is gated by severity, confidence, 6-hour per-anomaly cooldowns, and a hard daily budget.
+- **Zero-Cost Local Priority**: Healthy scans consume zero LLM tokens. Unresolved anomalies hit local Ollama (`$0.00`) first; cloud escalation is gated by severity, confidence, optional per-anomaly cooldowns (`cooldown_enabled`), and a hard daily budget.
 - **Zero-Secret Repository Discipline**: `.env`, `sentinel_config.json`, `state.json`, `pending_advice.json`, and backup files are excluded via `.gitignore`.
 
 ---

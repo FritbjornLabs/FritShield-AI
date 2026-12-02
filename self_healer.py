@@ -2506,8 +2506,8 @@ class AIAdvisorEngine:
     ONLY when deterministic remediation leaves unresolved anomalies.
 
     Safety & Cost Controls:
-    - Daily call limit (max_calls_per_day, default: 10)
-    - Per-anomaly cooldown (cooldown_seconds_per_anomaly, default: 21600s / 6h)
+    - Daily cloud call limit (max_calls_per_day, default: 10)
+    - Optional per-anomaly cooldown (cooldown_enabled, default: False; cooldown_seconds_per_anomaly, default: 21600s / 6h)
     - Capped context payload (max ~4,000 characters)
     - State tracking in /var/lib/sentinel-healer/state.json under 'ai_advisor_usage'
     - Structured recommendations queued to /var/lib/sentinel-healer/pending_advice.json
@@ -2533,7 +2533,9 @@ class AIAdvisorEngine:
         self.fallback_model = self.advisor_cfg.get("fallback_model", "gemini-3.5-flash-lite")
         self.timeout_seconds = int(self.advisor_cfg.get("timeout_seconds", 120))
         self.max_calls_per_day = int(self.advisor_cfg.get("max_calls_per_day", 10))
-        self.cooldown_seconds = int(self.advisor_cfg.get("cooldown_seconds_per_anomaly", 21600))
+        self.cooldown_enabled = bool(self.advisor_cfg.get("cooldown_enabled", False))
+        raw_cooldown = self.advisor_cfg.get("cooldown_seconds_per_anomaly", 21600)
+        self.cooldown_seconds = max(0, int(raw_cooldown)) if raw_cooldown is not None else 0
         self.auto_execute_low_risk = bool(self.advisor_cfg.get("auto_execute_low_risk_advice", False))
 
         self.state_file = self.global_cfg.get("state_file", "/var/lib/sentinel-healer/state.json")
@@ -2589,8 +2591,9 @@ class AIAdvisorEngine:
             self.available = self.ollama_available or self.gemini_available
 
         if self.available:
+            cooldown_label = f"{self.cooldown_seconds}s" if (self.cooldown_enabled and self.cooldown_seconds > 0) else "disabled"
             self.logger.info(
-                f"AI Advisor initialized successfully (provider: '{self.provider}', ollama: '{self.ollama_model}', cloud fallback: {self.cloud_fallback_enabled and self.gemini_available}, daily cloud cap: {self.max_calls_per_day})."
+                f"AI Advisor initialized successfully (provider: '{self.provider}', ollama: '{self.ollama_model}', cloud fallback: {self.cloud_fallback_enabled and self.gemini_available}, cooldown: {cooldown_label}, daily cloud cap: {self.max_calls_per_day})."
             )
         else:
             self.logger.warning(f"AI Advisor disabled: No available provider configured for provider='{self.provider}'.")
@@ -2643,6 +2646,8 @@ class AIAdvisorEngine:
 
     def _is_anomaly_in_cooldown(self, anomaly_key: str, usage: Dict[str, Any], now: float) -> Tuple[bool, float]:
         """Checks if an anomaly is currently in cooldown. Returns (is_cooling, remaining_seconds)."""
+        if not self.cooldown_enabled or self.cooldown_seconds <= 0:
+            return False, 0.0
         last_ts = usage.get("anomaly_last_consulted", {}).get(anomaly_key, 0)
         elapsed = now - last_ts
         if elapsed < self.cooldown_seconds:
@@ -2708,7 +2713,7 @@ class AIAdvisorEngine:
         return payload_str
 
     def _append_pending_advice(self, advice_entry: Dict[str, Any]) -> None:
-        """Appends structured recommendations to pending_advice_file."""
+        """Appends or refreshes structured recommendations in pending_advice_file."""
         self._ensure_dirs()
         entries: List[Dict[str, Any]] = []
         if os.path.exists(self.pending_advice_file):
@@ -2722,7 +2727,27 @@ class AIAdvisorEngine:
             except Exception as e:
                 self.logger.warning(f"Failed to read existing pending advice from {self.pending_advice_file}: {e}")
 
-        entries.append(advice_entry)
+        updated_in_place = False
+        new_status = advice_entry.get("status", "pending")
+        new_anom = advice_entry.get("anomaly") if isinstance(advice_entry.get("anomaly"), dict) else {}
+        new_comp = new_anom.get("component")
+        new_code = new_anom.get("code")
+        if new_status == "pending" and new_comp and new_code:
+            for idx in range(len(entries) - 1, -1, -1):
+                existing = entries[idx]
+                if not isinstance(existing, dict) or existing.get("status", "pending") != "pending":
+                    continue
+                ex_anom = existing.get("anomaly") if isinstance(existing.get("anomaly"), dict) else {}
+                if ex_anom.get("component") == new_comp and ex_anom.get("code") == new_code:
+                    refreshed = dict(advice_entry)
+                    refreshed["consult_count"] = int(existing.get("consult_count", 1)) + 1
+                    entries[idx] = refreshed
+                    updated_in_place = True
+                    break
+
+        if not updated_in_place:
+            entries.append(advice_entry)
+
         max_entries = 200
         if len(entries) > max_entries:
             # Prefer retaining pending items over historical applied/dismissed records
@@ -2732,7 +2757,8 @@ class AIAdvisorEngine:
             entries = (non_pending[-keep_non_pending:] if keep_non_pending else []) + pending[-max_entries:]
         try:
             atomic_write_json(self.pending_advice_file, entries, mode=0o600)
-            self.logger.info(f"Appended AI Advisor recommendation to {self.pending_advice_file}")
+            verb = "Refreshed" if updated_in_place else "Appended"
+            self.logger.info(f"{verb} AI Advisor recommendation in {self.pending_advice_file}")
         except Exception as e:
             self.logger.error(f"Failed to write pending advice to {self.pending_advice_file}: {e}")
 
@@ -2832,7 +2858,7 @@ class AIAdvisorEngine:
     def consult(self, unresolved_anomalies: List[Any]) -> List[Dict[str, Any]]:
         """
         Consults AI Advisor for unresolved anomalies, enforcing local/cloud provider routing,
-        daily cloud caps, and per-anomaly cooldowns.
+        daily cloud caps, and optional per-anomaly cooldowns.
         """
         if not self.available:
             return []
@@ -2863,13 +2889,14 @@ class AIAdvisorEngine:
 
             anomaly_key = f"{comp}:{code}"
 
-            # 1. Check per-anomaly cooldown
-            is_cooling, remaining = self._is_anomaly_in_cooldown(anomaly_key, usage, now)
-            if is_cooling:
-                self.logger.info(
-                    f"AI Advisor: Anomaly '{anomaly_key}' is in cooldown (next consult allowed in {int(remaining)}s). Skipping."
-                )
-                continue
+            # 1. Check optional per-anomaly cooldown
+            if self.cooldown_enabled and self.cooldown_seconds > 0:
+                is_cooling, remaining = self._is_anomaly_in_cooldown(anomaly_key, usage, now)
+                if is_cooling:
+                    self.logger.info(
+                        f"AI Advisor: Anomaly '{anomaly_key}' is in cooldown (next consult allowed in {int(remaining)}s). Skipping."
+                    )
+                    continue
 
             # 2. Gather journald lines and build context payload
             journal_lines = self._fetch_journald_lines(comp, max_lines=25)
@@ -3165,6 +3192,9 @@ class UnifiedSentinelSupervisor:
         ledger_ok, ledger_count, ledger_msg = self.local_engine.ledger.verify()
         net_enabled = bool(self.config.get("network_sentinel", {}).get("enabled", False))
 
+        cooldown_active = bool(self.ai_advisor.cooldown_enabled and self.ai_advisor.cooldown_seconds > 0)
+        cooldown_secs = self.ai_advisor.cooldown_seconds if cooldown_active else 0
+
         status_payload = {
             "service_active": svc_state,
             "timer_active": tmr_state,
@@ -3180,6 +3210,8 @@ class UnifiedSentinelSupervisor:
             "ai_advisor_daily_calls": f"{cloud_calls_used} / {max_calls}",
             "ai_advisor_calls_used": cloud_calls_used,
             "ai_advisor_max_calls": max_calls,
+            "ai_advisor_cooldown_enabled": cooldown_active,
+            "ai_advisor_cooldown_seconds": cooldown_secs,
             "vault_snapshot_count": vault_count,
             "pending_advice_count": pending_count,
             "api_cost_usd": "0.00",
@@ -3194,6 +3226,7 @@ class UnifiedSentinelSupervisor:
                 if edr_status["enabled"]
                 else "disabled"
             )
+            cooldown_summary = f"enabled ({cooldown_secs}s)" if cooldown_active else "disabled (optional)"
             print("=== Sentinel Healer Operator Status ===")
             print(f"Systemd Service:        {svc_state} (Timer: {tmr_state})")
             print(f"Last Scan Health:       {last_scan_health} ({last_scan_timestamp})")
@@ -3203,6 +3236,7 @@ class UnifiedSentinelSupervisor:
             print(f"Network Share Sentinel: {'enabled' if net_enabled else 'disabled'}")
             print(f"Local Ollama Calls:     {local_calls} ($0.00)")
             print(f"Cloud Fallback Calls:   {cloud_calls_used} / {max_calls}")
+            print(f"AI Advisor Cooldown:    {cooldown_summary}")
             print(f"Vault Snapshots:        {vault_count} in {vault_dir}")
             print(f"Pending Advice Items:   {pending_count} in {pending_file}")
         return 0
@@ -3276,7 +3310,9 @@ class UnifiedSentinelSupervisor:
             adv = itm.get("advice", {})
             anom = itm.get("anomaly", {})
             status = itm.get("status", "pending")
-            print(f"\n[Advice #{idx}] Status: {status.upper()} | Time: {itm.get('timestamp')}")
+            consult_count = int(itm.get("consult_count", 1))
+            consult_suffix = f" | Consults: {consult_count}" if consult_count > 1 else ""
+            print(f"\n[Advice #{idx}] Status: {status.upper()} | Time: {itm.get('timestamp')}{consult_suffix}")
             print(f"  Component:  {anom.get('component')} ({anom.get('code')})")
             print(f"  Risk Level: {str(adv.get('risk_level')).upper()} (Confidence: {adv.get('confidence')})")
             print(f"  Root Cause: {adv.get('root_cause')}")
