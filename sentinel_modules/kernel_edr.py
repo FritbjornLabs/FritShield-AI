@@ -24,7 +24,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from sentinel_modules.security_utils import extract_interpreter_script_arg, is_safe_path_within
+from sentinel_modules.security_utils import extract_interpreter_script_arg, is_safe_path_within, is_snap_managed_unit
 
 
 # Linux inotify constants
@@ -58,6 +58,24 @@ PIPE_SHELL_PATTERNS = (
     re.compile(r"/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+", re.IGNORECASE),
 )
 INTERPRETER_BASENAMES = {"sh", "bash", "dash", "zsh", "python", "python3", "perl", "php", "ruby", "node", "awk"}
+EXECUTABLE_SCRIPT_EXTENSIONS = (
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".dash",
+    ".ksh",
+    ".csh",
+    ".py",
+    ".pl",
+    ".rb",
+    ".php",
+    ".awk",
+    ".expect",
+    ".run",
+    ".bin",
+    ".elf",
+    ".out",
+)
 MAX_DYNAMIC_TEMP_WATCHES = 256
 
 
@@ -319,14 +337,28 @@ class KernelEDREngine:
             fd = os.open(path, flags)
             try:
                 st = os.fstat(fd)
-                if st.st_mode & 0o111:
-                    return True
                 head = os.read(fd, 4)
-                return head == b"\x7fELF" or head.startswith(b"#!")
             finally:
                 os.close(fd)
         except OSError:
             return False
+
+        # Real ELF binary/shared object dropped into temp staging (with or without +x)
+        if head == b"\x7fELF":
+            return True
+
+        basename = os.path.basename(path).lower()
+        # Real shebang script (skip disabled git *.sample hook templates)
+        if head.startswith(b"#!"):
+            return not basename.endswith(".sample")
+
+        # Require an executable script/binary extension when only +x mode bits are set
+        # so non-executable POSIX shm data (e.g. Steam /dev/shm/u1000-Shm_*) or unpacked
+        # JSON/CSS/GPG files with 0755 permissions are not falsely quarantined.
+        if st.st_mode & 0o111:
+            return basename.endswith(EXECUTABLE_SCRIPT_EXTENSIONS)
+
+        return False
 
     def _matches_allowed_exec(self, path: str) -> bool:
         if not self.allowed_exec_prefixes:
@@ -369,6 +401,9 @@ class KernelEDREngine:
         else:
             # Ignore only known editor swap artifacts in persistence dirs (never ignore hidden dotfiles)
             if name.endswith((".swp", ".swx", "~")) and not name.startswith("authorized_keys"):
+                return
+            # Ignore genuine snapd auto-generated units (verified X-Snappy=yes + /usr/bin/snap ExecStart)
+            if is_snap_managed_unit(path):
                 return
             auto_revert = bool(
                 self.config.get("local_sentinel", {})
