@@ -297,6 +297,7 @@
     "timeout_seconds": 120,
     "min_local_confidence": 0.65,
     "auto_escalate_min_severity": "high",
+    "cooldown_enabled": false,
     "cooldown_seconds_per_anomaly": 21600,
     "max_calls_per_day": 10,
     "auto_execute_low_risk_advice": false,
