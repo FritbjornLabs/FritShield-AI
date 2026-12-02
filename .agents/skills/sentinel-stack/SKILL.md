@@ -72,8 +72,17 @@ git commit -m "Describe change clearly"
 ./scripts/release.sh --mirror-only --dry-run    # Preview SFTP mirror changes without writing
 ```
 
+### 5. Mirror to Secondary GitHub Remote (Optional Final Step)
+If a secondary `github` remote or local `mirror-to-github` helper is configured alongside your primary origin, sync commits there last so all public mirrors remain at exact commit parity:
+```bash
+mirror-to-github
+# Or directly per repository:
+# git push github --all && git push github --tags
+```
+
 ## Definition of Done
 
 Before considering a Sentinel Stack code change complete:
 1. `./scripts/release.sh --test-only` passes cleanly.
 2. `./scripts/sync-status.sh` reports `RESULT: ALL IN SYNC` (or, for contributors without push access to the upstream mirror, local repo + live system checks are all `[OK]` with a clean git working tree).
+3. If a secondary GitHub mirror (`github` remote / `mirror-to-github`) is configured, run `mirror-to-github` as the final step.
