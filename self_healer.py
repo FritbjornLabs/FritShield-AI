@@ -79,6 +79,7 @@ from sentinel_modules.security_utils import (
     extract_interpreter_script_arg,
     is_protected_system_exe,
     is_safe_path_within,
+    is_snap_managed_unit,
     privileged_cmd,
     set_nested_config_value,
     validate_remediation_command,
@@ -931,6 +932,8 @@ class LocalSentinelEngine:
         for pattern in watched_globs:
             for match in sorted(glob.glob(pattern)):
                 if os.path.isfile(match) and not os.path.islink(match) and match not in seen:
+                    if is_snap_managed_unit(match):
+                        continue
                     seen.add(match)
                     resolved.append(match)
         return resolved
@@ -995,6 +998,8 @@ class LocalSentinelEngine:
         auto_revert = bool(fi_cfg.get("auto_revert_unauthorized_changes", True))
 
         for file_path, expected_hash in baseline.items():
+            if is_snap_managed_unit(file_path):
+                continue
             if os.path.islink(file_path):
                 anomalies.append(
                     Anomaly(
@@ -2009,7 +2014,8 @@ class LocalSentinelEngine:
             if not src or os.path.islink(src) or not os.path.isfile(src):
                 return RemediationResult(action="quarantine_local_file", target=str(src), executed=False, dry_run=self.executor.dry_run, success=False, output="", error="Target regular file does not exist or is a symlink.")
             # If triggered as a temp execution/drop, enforce strict containment within temp roots
-            if meta.get("is_temp_execution") or meta.get("source") in ("inotify", "auditd"):
+            is_edr_temp = bool(meta.get("is_temp_execution") or meta.get("source") in ("inotify", "auditd"))
+            if is_edr_temp:
                 allowed_temp_roots = list(self.config.get("kernel_edr", {}).get("watched_temp_paths", ["/tmp", "/var/tmp", "/dev/shm"]))
                 ok_temp, resolved_src = is_safe_path_within(src, allowed_temp_roots, reject_symlink=True)
                 if not ok_temp:
@@ -2017,7 +2023,8 @@ class LocalSentinelEngine:
                 src = resolved_src
             short_h = hashlib.sha256(src.encode("utf-8")).hexdigest()[:8]
             dst = os.path.join(self.quarantine_dir, f"{os.path.basename(src)}.{int(time.time())}.{short_h}.quarantined")
-            mv_res = self.executor.run_remediation("quarantine_file", privileged_cmd(["mv", "--", src, dst]), f"Infected file {src}", is_destructive=True)
+            target_label = f"Suspicious temp executable {src}" if is_edr_temp else f"Infected file {src}"
+            mv_res = self.executor.run_remediation("quarantine_file", privileged_cmd(["mv", "--", src, dst]), target_label, is_destructive=True)
             if mv_res.executed and mv_res.success and os.path.exists(dst):
                 self.executor.run_remediation("lock_quarantine_file", privileged_cmd(["chmod", "000", "--", dst]), f"Strip permissions on {dst}", is_destructive=False)
             return mv_res
