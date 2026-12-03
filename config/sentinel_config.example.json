@@ -124,7 +124,8 @@
         3390,
         5353,
         41641
-      ]
+      ],
+      "blocked_listening_ports": []
     },
     "auth_guard": {
       "enabled": true,
@@ -290,16 +291,23 @@
     "enabled": true,
     "provider": "ollama_first",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
-    "ollama_model": "gemma4-smart",
+    "ollama_model": "gemma4-fast",
+    "ollama_num_ctx": 4096,
+    "ollama_num_predict": 512,
     "cloud_fallback_enabled": true,
     "model": "gemini-3.1-flash-lite",
     "fallback_model": "gemini-3.5-flash-lite",
-    "timeout_seconds": 120,
+    "timeout_seconds": 180,
     "min_local_confidence": 0.65,
     "auto_escalate_min_severity": "high",
     "cooldown_enabled": false,
     "cooldown_seconds_per_anomaly": 21600,
+    "cloud_escalation_cooldown_seconds": 3600,
     "max_calls_per_day": 10,
+    "auto_execute_advice": true,
+    "auto_execute_max_risk": "high",
+    "auto_execute_min_confidence": 0.7,
+    "auto_apply_config_rules": true,
     "auto_execute_low_risk_advice": false,
     "pending_advice_file": "/var/lib/sentinel-healer/pending_advice.json"
   }

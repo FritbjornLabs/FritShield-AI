@@ -78,6 +78,8 @@ DANGEROUS_BINARIES = {
 ALLOWED_REMEDIATION_BINARIES = {
     "systemctl",
     "ufw",
+    "iptables",
+    "ip6tables",
     "sysctl",
     "journalctl",
     "apt-get",
@@ -201,6 +203,10 @@ def extract_interpreter_script_arg(args: List[str]) -> str:
 PROTECTED_CONFIG_KEYS = {
     "enabled",
     "auto_execute_low_risk_advice",
+    "auto_execute_advice",
+    "auto_execute_max_risk",
+    "auto_execute_min_confidence",
+    "auto_apply_config_rules",
     "auto_revert_unauthorized_changes",
     "enforce_ufw_default_deny",
     "detect_new_persistence_files",
@@ -267,21 +273,63 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
             if clean_args == ["default", "deny", "incoming"]:
                 return True, "OK"
             return False, f"Blocked non-hardening ufw default policy: {args}"
-        if sub == "deny":
+        if sub in ("deny", "reject"):
             if len(clean_args) >= 2 and all(not a.startswith("-") for a in clean_args[1:]):
                 return True, "OK"
-            return False, f"Blocked invalid ufw deny arguments: {args}"
+            return False, f"Blocked invalid ufw {sub} arguments: {args}"
         if sub == "insert":
             if (
                 len(clean_args) >= 4
                 and clean_args[1].isdigit()
                 and int(clean_args[1]) >= 1
-                and clean_args[2] == "deny"
+                and clean_args[2] in ("deny", "reject")
                 and all(not a.startswith("-") for a in clean_args[3:])
             ):
                 return True, "OK"
             return False, f"Blocked non-deny ufw insert arguments: {args}"
         return False, f"Blocked disallowed ufw subcommand: {args}"
+
+    if binary in ("iptables", "ip6tables"):
+        # Permit strict inbound blocking rules only: -A INPUT ... -j DROP|REJECT or -I INPUT [num] ... -j DROP|REJECT
+        if len(args) < 4 or args[0] not in ("-A", "-I") or args[1] != "INPUT":
+            return False, f"Blocked disallowed {binary} chain/action (only -A/-I INPUT DROP/REJECT permitted): {args}"
+        idx = 2
+        if args[0] == "-I" and idx < len(args) and args[idx].isdigit() and int(args[idx]) >= 1:
+            idx += 1
+        allowed_value_flags = {"-p", "--protocol", "--dport", "--sport", "-s", "--source", "-i", "--in-interface", "-j", "--jump"}
+        jump_target = ""
+        has_selector = False
+        while idx < len(args):
+            flag = args[idx]
+            if flag not in allowed_value_flags or idx + 1 >= len(args):
+                return False, f"Blocked disallowed {binary} argument '{flag}' in {args}"
+            val = args[idx + 1]
+            if not val or val.startswith("-"):
+                return False, f"Blocked invalid {binary} value for '{flag}': {val}"
+            if flag in ("-j", "--jump"):
+                jump_target = val
+            elif flag in ("-p", "--protocol"):
+                if val not in ("tcp", "udp", "icmp", "icmpv6"):
+                    return False, f"Blocked invalid {binary} protocol '{val}'"
+                has_selector = True
+            elif flag in ("--dport", "--sport"):
+                if not re.fullmatch(r"^[0-9]{1,5}(:[0-9]{1,5})?$", val):
+                    return False, f"Blocked invalid {binary} port '{val}'"
+                has_selector = True
+            elif flag in ("-s", "--source"):
+                if not re.fullmatch(r"^[0-9a-fA-F:./]+$", val):
+                    return False, f"Blocked invalid {binary} source '{val}'"
+                has_selector = True
+            elif flag in ("-i", "--in-interface"):
+                if not _IFACE_NAME_RE.fullmatch(val):
+                    return False, f"Blocked invalid {binary} interface '{val}'"
+                has_selector = True
+            idx += 2
+        if jump_target not in ("DROP", "REJECT"):
+            return False, f"Blocked non-blocking {binary} jump target '{jump_target}' (only DROP/REJECT permitted)."
+        if not has_selector:
+            return False, f"Blocked overly broad {binary} INPUT rule without port/source/interface selector."
+        return True, "OK"
 
     if binary == "sysctl":
         if len(args) == 2 and args[0] == "-w" and _SYSCTL_ASSIGN_RE.fullmatch(args[1]):
@@ -352,8 +400,13 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
         return True, "OK"
 
     if binary == "kill":
-        if len(args) == 2 and args[0] in ("-15", "-TERM", "-9", "-KILL") and args[1].isdigit() and int(args[1]) > 1:
-            pid_int = int(args[1])
+        pid_str = ""
+        if len(args) == 1 and args[0].isdigit():
+            pid_str = args[0]
+        elif len(args) == 2 and args[0] in ("-15", "-TERM", "-9", "-KILL") and args[1].isdigit():
+            pid_str = args[1]
+        if pid_str and int(pid_str) > 1:
+            pid_int = int(pid_str)
             if pid_int == os.getpid():
                 return False, f"Blocked kill targeting sentinel process PID {pid_int}."
             try:
@@ -564,9 +617,19 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
 
     existing = target.get(leaf_key)
     if isinstance(existing, list) and not isinstance(value, list):
-        if value not in existing:
-            existing.append(value)
-        return True, f"[{section}] {key} += {value!r}"
+        coerced = value
+        if isinstance(value, str) and existing:
+            stripped = value.strip()
+            if all(isinstance(x, int) and not isinstance(x, bool) for x in existing) and re.fullmatch(r"^-?[0-9]+$", stripped):
+                coerced = int(stripped)
+            elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in existing):
+                try:
+                    coerced = float(stripped)
+                except ValueError:
+                    pass
+        if coerced not in existing:
+            existing.append(coerced)
+        return True, f"[{section}] {key} += {coerced!r}"
 
     target[leaf_key] = value
     return True, f"[{section}] {key} = {value!r}"
