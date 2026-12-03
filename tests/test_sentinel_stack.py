@@ -1316,6 +1316,236 @@ class TestAIAdvisorOptionalCooldown(unittest.TestCase):
                 self.assertEqual(m_none.call_count, 1)
 
 
+class TestAIAdvisorAutonomyAndPortGovernance(unittest.TestCase):
+    def test_expanded_command_validator_and_config_coercion(self):
+        # Newly supported safe blocking/termination commands
+        for good in [
+            "kill 999999",
+            "kill -15 999999",
+            "ufw reject 27036/tcp",
+            "ufw insert 1 reject 27036/udp",
+            "iptables -A INPUT -p tcp --dport 27036 -j DROP",
+            "iptables -I INPUT 1 -p udp --dport 27036 -j REJECT",
+            "ip6tables -A INPUT -s 2001:db8::1 -j DROP",
+        ]:
+            ok, _, reason = validate_remediation_command(good)
+            self.assertTrue(ok, f"Expected safe security command to pass: {good} (reason={reason})")
+
+        # Unsafe iptables/kill commands remain strictly blocked
+        for bad in [
+            "iptables -F",
+            "iptables -A INPUT -p tcp --dport 22 -j ACCEPT",
+            "iptables -P INPUT ACCEPT",
+            "iptables -A OUTPUT -p tcp --dport 443 -j DROP",
+            "iptables -A INPUT -j DROP",
+            "kill 1",
+            f"kill {os.getpid()}",
+        ]:
+            ok, _, reason = validate_remediation_command(bad)
+            self.assertFalse(ok, f"Expected unsafe command to be blocked: {bad} (reason={reason})")
+
+        # String port coerced cleanly to int when appending to int list
+        cfg = {"local_sentinel": {"process_guard": {"allowed_listening_ports": [22, 80, 443]}}}
+        ok_c, _ = set_nested_config_value(cfg, "local_sentinel.process_guard", "allowed_listening_ports", "27036")
+        self.assertTrue(ok_c)
+        self.assertIn(27036, cfg["local_sentinel"]["process_guard"]["allowed_listening_ports"])
+        self.assertNotIn("27036", cfg["local_sentinel"]["process_guard"]["allowed_listening_ports"])
+
+        # New auto_execute policy keys remain protected from AI overwrite
+        for prot_k in ("auto_execute_advice", "auto_execute_max_risk", "auto_execute_min_confidence", "auto_apply_config_rules"):
+            ok_p, _ = set_nested_config_value(cfg, "ai_advisor", prot_k, False)
+            self.assertFalse(ok_p, f"Expected {prot_k} to be protected")
+
+    def test_autonomous_high_risk_execution_and_config_rule_application(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "sentinel_config.json")
+            vault_dir = os.path.join(tmp, "vault")
+            cfg = {
+                "global": {
+                    "state_file": os.path.join(tmp, "state.json"),
+                    "vault_dir": vault_dir,
+                },
+                "local_sentinel": {
+                    "process_guard": {
+                        "allowed_listening_ports": [22, 80, 443],
+                        "blocked_listening_ports": [],
+                    }
+                },
+                "ai_advisor": {
+                    "enabled": True,
+                    "provider": "ollama_only",
+                    "ollama_model": "gemma4-fast",
+                    "ollama_num_ctx": 4096,
+                    "ollama_num_predict": 512,
+                    "cloud_fallback_enabled": False,
+                    "auto_execute_advice": True,
+                    "auto_execute_max_risk": "high",
+                    "auto_execute_min_confidence": 0.70,
+                    "auto_apply_config_rules": True,
+                    "pending_advice_file": os.path.join(tmp, "pending_advice.json"),
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+            advisor = self_healer.AIAdvisorEngine(executor, logger, cfg, config_path=cfg_path)
+
+            anom = self_healer.Anomaly(
+                domain="local",
+                component="port:tcp:27036",
+                severity=self_healer.Severity.HIGH,
+                code="UNAUTHORIZED_LISTENING_PORT",
+                description="TCP 27036 listening",
+            )
+            advice = {
+                "root_cause": "Unauthorized Steam TCP 27036 listener on 0.0.0.0",
+                "risk_level": "high",
+                "confidence": 0.94,
+                "diagnostic_commands": ["ss -tulpn"],
+                "remediation_commands": ["ufw deny 27036/tcp", "kill 999999", "rm -rf /"],
+                "suggested_config_rule": {
+                    "section": "process_guard",  # shorthand must normalize to local_sentinel.process_guard
+                    "key": "blocked_listening_ports",
+                    "value": "tcp:27036",
+                    "description": "Keep port 27036/tcp blocked at UFW.",
+                },
+            }
+            executed_cmds = []
+
+            def fake_run_remediation(action, command, target, is_destructive=False):
+                executed_cmds.append(command)
+                return self_healer.RemediationResult(
+                    action=action, target=target, executed=True, dry_run=False, success=True, output="ok"
+                )
+
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=advice
+            ), mock.patch.object(executor, "run_remediation", side_effect=fake_run_remediation):
+                results = advisor.consult([anom])
+
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["status"], "auto_executed")
+            # ufw deny + kill executed; rm -rf / blocked
+            self.assertEqual(len(executed_cmds), 2)
+            self.assertTrue(any("ufw" in c and "27036/tcp" in c for c in executed_cmds))
+            self.assertTrue(any("kill" in c and "999999" in c for c in executed_cmds))
+            self.assertTrue(any(r.get("blocked") for r in results[0]["execution_results"]))
+            # Config rule normalized, vaulted, and persisted
+            self.assertTrue(results[0]["config_rule_result"]["applied"])
+            self.assertTrue(os.path.isfile(os.path.join(vault_dir, "sentinel_config.json")))
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                updated_cfg = json.load(f)
+            self.assertIn("tcp:27036", updated_cfg["local_sentinel"]["process_guard"]["blocked_listening_ports"])
+
+            # Low-confidence advice must NOT auto-execute
+            low_conf_advice = dict(advice, confidence=0.40)
+            executed_cmds.clear()
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=low_conf_advice
+            ), mock.patch.object(executor, "run_remediation", side_effect=fake_run_remediation):
+                res_low = advisor.consult([anom])
+            self.assertEqual(len(executed_cmds), 0)
+            self.assertEqual(res_low[0]["status"], "pending")
+
+    def test_cloud_escalation_backoff_prevents_daily_cap_burn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "global": {"state_file": os.path.join(tmp, "state.json")},
+                "ai_advisor": {
+                    "enabled": True,
+                    "provider": "ollama_first",
+                    "ollama_model": "gemma4-fast",
+                    "cloud_fallback_enabled": True,
+                    "cooldown_enabled": False,
+                    "cloud_escalation_cooldown_seconds": 3600,
+                    "max_calls_per_day": 10,
+                    "pending_advice_file": os.path.join(tmp, "pending.json"),
+                },
+            }
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+            advisor = self_healer.AIAdvisorEngine(executor, logger, cfg)
+            advisor.available = True
+            advisor.gemini_available = True
+
+            anom = self_healer.Anomaly(
+                domain="local",
+                component="port:tcp:27036",
+                severity=self_healer.Severity.HIGH,
+                code="UNAUTHORIZED_LISTENING_PORT",
+                description="TCP 27036 listening",
+            )
+            gem_advice = {
+                "root_cause": "Steam TCP 27036",
+                "risk_level": "medium",
+                "confidence": 0.95,
+                "diagnostic_commands": ["ss -tulpn"],
+                "remediation_commands": [],
+                "suggested_config_rule": None,
+            }
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=None
+            ), mock.patch.object(
+                advisor, "_consult_gemini", return_value=(gem_advice, "gemini-3.1-flash-lite")
+            ) as m_gem:
+                r1 = advisor.consult([anom])
+                r2 = advisor.consult([anom])
+            # First call escalates to Gemini; second call within 3600s backoff skips Gemini instead of burning daily cap
+            self.assertEqual(m_gem.call_count, 1)
+            self.assertEqual(len(r1), 1)
+            self.assertEqual(len(r2), 0)
+
+    def test_blocked_listening_ports_verified_against_live_ufw(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "global": {"state_file": os.path.join(tmp, "state.json")},
+                "local_sentinel": {
+                    "process_guard": {
+                        "allowed_listening_ports": [22, 80, 443],
+                        "blocked_listening_ports": ["tcp:27036"],
+                    }
+                },
+                "ai_advisor": {"enabled": False},
+            }
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=True, auto_yes=True)
+            eng = self_healer.LocalSentinelEngine(executor, logger, cfg)
+
+            ss_out = 'tcp   LISTEN 0 512 0.0.0.0:27036 0.0.0.0:* users:(("steam",pid=25965,fd=143))\n'
+            ufw_active_deny = "Status: active\n\nTo Action From\n-- ------ ----\n27036/tcp DENY IN Anywhere\n"
+            ufw_no_rule = "Status: active\n\nTo Action From\n-- ------ ----\n22/tcp ALLOW IN Anywhere\n"
+
+            def fake_ro_denied(cmd):
+                if cmd and cmd[0] == "ss":
+                    return 0, ss_out, ""
+                if "ufw" in cmd:
+                    return 0, ufw_active_deny, ""
+                return 0, "", ""
+
+            def fake_ro_not_denied(cmd):
+                if cmd and cmd[0] == "ss":
+                    return 0, ss_out, ""
+                if "ufw" in cmd:
+                    return 0, ufw_no_rule, ""
+                return 0, "", ""
+
+            with mock.patch("os.listdir", return_value=[]), mock.patch.object(
+                executor, "run_read_only", side_effect=fake_ro_denied
+            ):
+                anoms_denied = eng.check_processes_and_ports()
+            self.assertEqual(anoms_denied, [])
+
+            with mock.patch("os.listdir", return_value=[]), mock.patch.object(
+                executor, "run_read_only", side_effect=fake_ro_not_denied
+            ):
+                anoms_exposed = eng.check_processes_and_ports()
+            self.assertEqual(len(anoms_exposed), 1)
+            self.assertEqual(anoms_exposed[0].code, "UNAUTHORIZED_LISTENING_PORT")
+            self.assertEqual(anoms_exposed[0].component, "port:tcp:27036")
+
+
 class TestCLIEndToEnd(unittest.TestCase):
     def test_status_and_verify_ledger_cli_json(self):
         import subprocess
