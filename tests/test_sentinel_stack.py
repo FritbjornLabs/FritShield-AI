@@ -1775,6 +1775,81 @@ class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["code"], "EDR_PERSISTENCE_MODIFIED_REALTIME")
 
+    def test_kernel_edr_ignores_clamav_owned_temp_buffers_but_catches_spoofed_or_exec(self):
+        import stat as py_stat
+
+        edr = KernelEDREngine(DummyLogger(), {"kernel_edr": {"enabled": True}})
+        my_uid = os.getuid()
+        clam_path = "/tmp/clamav-27d1e7c9f95cf0d1e58b9464f6f66f2b.tmp"
+        other_path = "/tmp/not-clamav.tmp"
+        try:
+            with open(clam_path, "wb") as f:
+                f.write(b"\x7fELF\x02\x01\x01\x00")
+            os.chmod(clam_path, 0o600)
+
+            with open(other_path, "wb") as f:
+                f.write(b"\x7fELF\x02\x01\x01\x00")
+            os.chmod(other_path, 0o600)
+
+            # 1. Genuine clamav-owned non-executable /tmp/clamav-<32hex>.tmp -> suppressed
+            edr._clamav_uid = my_uid
+            self.assertTrue(edr._is_clamav_temp_staging_file(clam_path))
+            edr._handle_inotify_event(
+                {
+                    "path": clam_path,
+                    "base_path": "/tmp",
+                    "name": os.path.basename(clam_path),
+                    "mask": 0x8,
+                    "is_dir": False,
+                    "is_temp": True,
+                }
+            )
+            self.assertEqual(edr.drain_realtime_findings(), [])
+
+            # 2. Non-matching filename even with clamav UID -> STILL caught
+            self.assertFalse(edr._is_clamav_temp_staging_file(other_path))
+            edr._handle_inotify_event(
+                {
+                    "path": other_path,
+                    "base_path": "/tmp",
+                    "name": os.path.basename(other_path),
+                    "mask": 0x8,
+                    "is_dir": False,
+                    "is_temp": True,
+                }
+            )
+            f_other = edr.drain_realtime_findings()
+            self.assertEqual(len(f_other), 1)
+            self.assertEqual(f_other[0]["code"], "EDR_TEMP_EXECUTABLE_DROPPED")
+
+            # 3. Executable (+x) file matching clamav pattern -> STILL caught
+            os.chmod(clam_path, 0o700)
+            self.assertFalse(edr._is_clamav_temp_staging_file(clam_path))
+            os.chmod(clam_path, 0o600)
+
+            # 4. Spoofed filename owned by a different UID -> STILL caught
+            edr._clamav_uid = my_uid + 9999
+            self.assertFalse(edr._is_clamav_temp_staging_file(clam_path))
+            edr._recent_inotify.clear()
+            edr._handle_inotify_event(
+                {
+                    "path": clam_path,
+                    "base_path": "/tmp",
+                    "name": os.path.basename(clam_path),
+                    "mask": 0x8,
+                    "is_dir": False,
+                    "is_temp": True,
+                }
+            )
+            f_spoof = edr.drain_realtime_findings()
+            self.assertEqual(len(f_spoof), 1)
+            self.assertEqual(f_spoof[0]["code"], "EDR_TEMP_EXECUTABLE_DROPPED")
+            self.assertTrue(py_stat.S_ISREG(os.lstat(clam_path).st_mode))
+        finally:
+            for p in (clam_path, other_path):
+                if os.path.exists(p):
+                    os.unlink(p)
+
 
 class TestWebsiteSentinelSmartTracking(unittest.TestCase):
     @classmethod
