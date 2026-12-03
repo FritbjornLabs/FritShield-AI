@@ -32,6 +32,7 @@ sentinel_config.json
 sentinel_baseline.json
 netdrive_baseline.json
 baseline_hashes.json
+audit_state.json
 forensic_ledger.jsonl
 
 # Python & OS artifacts

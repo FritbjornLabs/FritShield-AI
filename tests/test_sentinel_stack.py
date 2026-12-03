@@ -113,6 +113,9 @@ class TestSecurityUtils(unittest.TestCase):
             "ufw allow 22/tcp",
             "ufw default allow incoming",
             "ufw insert 1 allow from 0.0.0.0/0",
+            "ufw deny udp 27036",
+            "ufw deny tcp 27036",
+            "ufw deny tcp --dport 27036 -j DROP",
             "chmod 0644 /etc/shadow",
             "chmod 000 /etc/passwd",
             "clamscan --log=/etc/cron.d/pwn /tmp",
@@ -130,6 +133,8 @@ class TestSecurityUtils(unittest.TestCase):
         for good in [
             "systemctl restart ssh.service",
             "sudo ufw deny 8080/tcp",
+            "sudo ufw deny in 27036/udp",
+            "sudo ufw deny proto udp to any port 27036",
             "sudo ufw insert 1 deny from 203.0.113.42",
             "sudo ufw default deny incoming",
             "chmod 0600 /etc/sentinel-healer/.env",
@@ -1594,6 +1599,376 @@ class TestCLIEndToEnd(unittest.TestCase):
             self.assertTrue(parsed_s["forensic_ledger"]["valid"])
             self.assertFalse(parsed_s["ai_advisor_cooldown_enabled"])
             self.assertEqual(parsed_s["ai_advisor_cooldown_seconds"], 0)
+
+
+class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
+    def test_block_port_and_ai_advisor_skip_redundant_ufw_when_already_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "sentinel_config.json")
+            cfg = {
+                "global": {"state_file": os.path.join(tmp, "state.json"), "vault_dir": os.path.join(tmp, "vault")},
+                "local_sentinel": {
+                    "remediation": {"enable_ufw_auto_block": True},
+                    "process_guard": {"allowed_listening_ports": [22], "blocked_listening_ports": []},
+                },
+                "ai_advisor": {
+                    "enabled": True,
+                    "provider": "ollama_only",
+                    "auto_execute_advice": True,
+                    "auto_execute_max_risk": "high",
+                    "auto_execute_min_confidence": 0.70,
+                    "auto_apply_config_rules": True,
+                    "pending_advice_file": os.path.join(tmp, "pending.json"),
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+            eng = self_healer.LocalSentinelEngine(executor, logger, cfg)
+            anom = self_healer.Anomaly(
+                domain="local",
+                component="port:udp:27036",
+                severity=self_healer.Severity.HIGH,
+                code="UNAUTHORIZED_LISTENING_PORT",
+                description="Steam UDP 27036",
+                remediation_action="block_port",
+                metadata={"proto": "udp", "port": 27036, "pid": 1234, "process_name": "steam", "ufw_already_denied": True},
+            )
+            with mock.patch.object(executor, "run_remediation") as m_rem:
+                res = eng.remediate_anomaly(anom)
+            self.assertTrue(res.success)
+            self.assertFalse(res.executed)
+            m_rem.assert_not_called()
+
+            advisor = self_healer.AIAdvisorEngine(executor, logger, cfg, config_path=cfg_path)
+            fake_advice = {
+                "root_cause": "Steam LAN discovery",
+                "risk_level": "high",
+                "confidence": 0.95,
+                "diagnostic_commands": [],
+                "remediation_commands": ["ufw deny 27036/udp"],
+                "suggested_config_rule": {
+                    "section": "local_sentinel.process_guard",
+                    "key": "blocked_listening_ports",
+                    "value": "udp:27036",
+                },
+            }
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", return_value=fake_advice
+            ), mock.patch.object(executor, "run_remediation") as m_ai_rem:
+                results = advisor.consult([anom])
+            m_ai_rem.assert_not_called()
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["status"], "auto_executed")
+            self.assertTrue(results[0]["execution_results"][0].get("skipped"))
+            self.assertIn("udp:27036", cfg["local_sentinel"]["process_guard"]["blocked_listening_ports"])
+
+    def test_run_cycle_logs_anomaly_details_and_skips_redundant_malware_recheck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "global": {
+                    "state_file": os.path.join(tmp, "state.json"),
+                    "forensic_ledger_path": os.path.join(tmp, "ledger.jsonl"),
+                },
+                "local_sentinel": {"enabled": True},
+                "kernel_edr": {"enabled": False},
+                "network_sentinel": {"enabled": False},
+                "alerting": {"enabled": False},
+                "ai_advisor": {"enabled": False},
+            }
+            warnings: list[str] = []
+
+            class CaptureLogger(DummyLogger):
+                def warning(self, msg, *_a, **_kw):
+                    warnings.append(str(msg))
+
+            logger = CaptureLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=True, auto_yes=True)
+            eng = self_healer.LocalSentinelEngine(executor, logger, cfg)
+
+            port_anom = self_healer.Anomaly(
+                domain="local",
+                component="port:tcp:9999",
+                severity=self_healer.Severity.HIGH,
+                code="UNAUTHORIZED_LISTENING_PORT",
+                description="Test port 9999",
+                remediation_action=None,
+            )
+            calls: list[tuple[bool, bool]] = []
+
+            def fake_collect(include_edr_and_net=True, include_malware_scan=True):
+                calls.append((include_edr_and_net, include_malware_scan))
+                return [port_anom] if include_edr_and_net else []
+
+            with mock.patch.object(eng, "_collect_all_checks", side_effect=fake_collect):
+                eng.run_cycle()
+
+            self.assertEqual(calls, [(True, True), (False, False)])
+            self.assertTrue(any("UNAUTHORIZED_LISTENING_PORT" in w and "port:tcp:9999" in w for w in warnings))
+
+    def test_clamdscan_transient_realpath_warning_downgraded_to_debug(self):
+        warnings: list[str] = []
+        debugs: list[str] = []
+
+        class CaptureLogger(DummyLogger):
+            def warning(self, msg, *_a, **_kw):
+                warnings.append(str(msg))
+
+            def debug(self, msg, *_a, **_kw):
+                debugs.append(str(msg))
+
+        logger = CaptureLogger()
+        executor = self_healer.SafeExecutor(logger, dry_run=True, auto_yes=True)
+        eng = self_healer.LocalSentinelEngine(executor, logger, {"local_sentinel": {}})
+
+        def fake_ro(cmd, timeout=20):
+            if cmd[:2] == ["clamdscan", "--ping"]:
+                return 0, "PONG", ""
+            return 2, "", "LibClamAV Warning: cli_realpath: Invalid arguments."
+
+        with mock.patch.object(eng, "_is_clamd_available", return_value=True), mock.patch.object(
+            executor, "run_read_only", side_effect=fake_ro
+        ):
+            code, _, _ = eng._run_malware_scan("/var/tmp")
+        self.assertEqual(code, 0)
+        self.assertEqual(warnings, [])
+        self.assertTrue(any("socket/transient special files" in d for d in debugs))
+
+    def test_kernel_edr_ignores_dpkg_and_systemd_transient_staging_artifacts(self):
+        edr = KernelEDREngine(DummyLogger(), {"kernel_edr": {"enabled": True}})
+        edr._handle_inotify_event(
+            {
+                "path": "/etc/systemd/system/foo.service.dpkg-new",
+                "base_path": "/etc/systemd/system",
+                "name": "foo.service.dpkg-new",
+                "mask": 0x8,
+                "is_dir": False,
+                "is_temp": False,
+            }
+        )
+        edr._handle_inotify_event(
+            {
+                "path": "/etc/systemd/system/.#foo.service1234",
+                "base_path": "/etc/systemd/system",
+                "name": ".#foo.service1234",
+                "mask": 0x8,
+                "is_dir": False,
+                "is_temp": False,
+            }
+        )
+        self.assertEqual(edr.drain_realtime_findings(), [])
+
+        # Real persistence file write must still alert
+        edr._handle_inotify_event(
+            {
+                "path": "/etc/systemd/system/evil.service",
+                "base_path": "/etc/systemd/system",
+                "name": "evil.service",
+                "mask": 0x8,
+                "is_dir": False,
+                "is_temp": False,
+            }
+        )
+        findings = edr.drain_realtime_findings()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["code"], "EDR_PERSISTENCE_MODIFIED_REALTIME")
+
+
+class TestWebsiteSentinelSmartTracking(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        import types as py_types
+
+        cls._injected_paramiko = False
+        if "paramiko" not in sys.modules:
+            try:
+                import paramiko  # noqa: F401
+            except ImportError:
+                fake_paramiko = py_types.ModuleType("paramiko")
+                fake_paramiko.PKey = object
+                fake_paramiko.Transport = object
+                fake_paramiko.SFTPClient = object
+                fake_paramiko.HostKeys = object
+                sys.modules["paramiko"] = fake_paramiko
+                cls._injected_paramiko = True
+
+        ws_path = os.path.join(REPO_ROOT, "website-sentinel-agent", "sentinel_agent.py")
+        spec = importlib.util.spec_from_file_location("website_sentinel_agent_testmod", ws_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        cls.ws = mod
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._injected_paramiko:
+            sys.modules.pop("paramiko", None)
+
+    def test_verdict_parsing_and_auto_baseline_policy(self):
+        ws = self.ws
+        v1, s1 = ws._parse_audit_verdict("VERDICT: BENIGN\nSUMMARY: Static documentation page.\nMore text")
+        self.assertEqual(v1, "BENIGN")
+        self.assertIn("Static documentation page", s1)
+
+        v2, _ = ws._parse_audit_verdict("VERDICT: BENIGN\nSUMMARY: Looks okay", quarantined=True)
+        self.assertEqual(v2, "MALICIOUS")
+
+        v3, _ = ws._parse_audit_verdict("Unclear narrative with no explicit verdict line")
+        self.assertEqual(v3, "SUSPICIOUS")
+
+        good_sha = "a" * 64
+        with mock.patch.object(ws, "AUTO_BASELINE_BENIGN", "static"):
+            self.assertTrue(ws._can_auto_baseline("site/sentinel-stack.html", is_locked=False, sha=good_sha))
+            self.assertTrue(ws._can_auto_baseline("site/styles.css", is_locked=False, sha=good_sha))
+            self.assertFalse(ws._can_auto_baseline("site/index.php", is_locked=False, sha=good_sha))
+            self.assertFalse(ws._can_auto_baseline("site/.htaccess", is_locked=False, sha=good_sha))
+            self.assertFalse(ws._can_auto_baseline("site/sentinel-stack.html", is_locked=True, sha=good_sha))
+            self.assertFalse(ws._can_auto_baseline("site/sentinel-stack.html", is_locked=False, sha="UNREADABLE:0o000"))
+
+    def test_stat_cache_skips_redundant_downloads_and_deep_cycle_rehashes(self):
+        import io
+        import stat as py_stat
+        import types as py_types
+
+        ws = self.ws
+        content = b"<html>hello</html>"
+        expected_sha = hashlib.sha256(content).hexdigest()
+        open_calls = []
+
+        class FakeSFTP:
+            def open(self, path, mode="rb"):
+                open_calls.append(path)
+                return io.BytesIO(content)
+
+            def close(self):
+                pass
+
+        class FakeTransport:
+            def close(self):
+                pass
+
+        attr = py_types.SimpleNamespace(
+            filename="index.html",
+            st_mode=py_stat.S_IFREG | 0o644,
+            st_size=len(content),
+            st_mtime=1700000000,
+        )
+
+        with mock.patch.object(ws, "open_sftp_connection", return_value=(FakeTransport(), FakeSFTP())), mock.patch.object(
+            ws, "_sftp_walk", return_value=[("site/index.html", attr)]
+        ):
+            # First run: empty cache -> downloads and hashes
+            h1, _, _, cache1, hashed1, cached1 = ws.compute_remote_hashes_with_cache(["site"], stat_cache={}, force_deep=False)
+            self.assertEqual(h1["site/index.html"], expected_sha)
+            self.assertEqual((hashed1, cached1), (1, 0))
+            self.assertEqual(len(open_calls), 1)
+
+            # Second run: unchanged stat -> zero SFTP file downloads
+            h2, _, _, cache2, hashed2, cached2 = ws.compute_remote_hashes_with_cache(["site"], stat_cache=cache1, force_deep=False)
+            self.assertEqual(h2["site/index.html"], expected_sha)
+            self.assertEqual((hashed2, cached2), (0, 1))
+            self.assertEqual(len(open_calls), 1)
+
+            # Deep cycle: forces cryptographic re-hash even when stat unchanged (anti-timestomp)
+            h3, _, _, _cache3, hashed3, cached3 = ws.compute_remote_hashes_with_cache(["site"], stat_cache=cache2, force_deep=True)
+            self.assertEqual(h3["site/index.html"], expected_sha)
+            self.assertEqual((hashed3, cached3), (1, 0))
+            self.assertEqual(len(open_calls), 2)
+
+    def test_scan_auto_baselines_benign_static_and_deduplicates_benign_php(self):
+        from pathlib import Path
+
+        ws = self.ws
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_file = Path(tmp) / "baseline_hashes.json"
+            state_file = Path(tmp) / "audit_state.json"
+            old_html = "1" * 64
+            new_html = "2" * 64
+            old_php = "3" * 64
+            new_php = "4" * 64
+            newer_php = "5" * 64
+            baseline_file.write_text(
+                json.dumps({"site/page.html": old_html, "site/api.php": old_php}),
+                encoding="utf-8",
+            )
+
+            audit_calls = []
+
+            def fake_audit(path, verbose=False):
+                audit_calls.append(path)
+                return {
+                    "path": path,
+                    "verdict": "BENIGN",
+                    "summary": "Verified clean content.",
+                    "quarantined": False,
+                    "report": "VERDICT: BENIGN\nSUMMARY: Verified clean content.",
+                }
+
+            fake_stat_cache = {
+                "site/page.html": {"size": 100, "mtime": 1, "mode": 0o644, "sha256": new_html},
+                "site/api.php": {"size": 200, "mtime": 1, "mode": 0o644, "sha256": new_php},
+            }
+
+            with mock.patch.object(ws, "BASELINE_FILE", baseline_file), mock.patch.object(
+                ws, "AUDIT_STATE_FILE", state_file
+            ), mock.patch.object(ws, "AUTO_BASELINE_BENIGN", "static"), mock.patch.object(
+                ws, "audit_suspicious_path", side_effect=fake_audit
+            ):
+                # Scan 1: both page.html and api.php modified -> audits both once
+                with mock.patch.object(
+                    ws,
+                    "compute_remote_hashes_with_cache",
+                    return_value=(
+                        {"site/page.html": new_html, "site/api.php": new_php},
+                        {"site": 2},
+                        [],
+                        fake_stat_cache,
+                        2,
+                        0,
+                    ),
+                ):
+                    ws.scan_against_baseline(["site"])
+
+                self.assertEqual(audit_calls, ["site/api.php", "site/page.html"])
+                updated_baseline = json.loads(baseline_file.read_text(encoding="utf-8"))
+                # Static HTML was auto-baselined; PHP was NOT auto-baselined
+                self.assertEqual(updated_baseline["site/page.html"], new_html)
+                self.assertEqual(updated_baseline["site/api.php"], old_php)
+
+                # Scan 2: same unchanged hashes -> ZERO Gemini calls!
+                with mock.patch.object(
+                    ws,
+                    "compute_remote_hashes_with_cache",
+                    return_value=(
+                        {"site/page.html": new_html, "site/api.php": new_php},
+                        {"site": 2},
+                        [],
+                        fake_stat_cache,
+                        0,
+                        2,
+                    ),
+                ):
+                    ws.scan_against_baseline(["site"])
+                self.assertEqual(len(audit_calls), 2)
+
+                # Scan 3: api.php changes to a NEW hash -> immediately re-audits api.php!
+                with mock.patch.object(
+                    ws,
+                    "compute_remote_hashes_with_cache",
+                    return_value=(
+                        {"site/page.html": new_html, "site/api.php": newer_php},
+                        {"site": 2},
+                        [],
+                        fake_stat_cache,
+                        1,
+                        1,
+                    ),
+                ):
+                    ws.scan_against_baseline(["site"])
+                self.assertEqual(audit_calls, ["site/api.php", "site/page.html", "site/api.php"])
 
 
 if __name__ == "__main__":
