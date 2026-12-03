@@ -115,6 +115,31 @@ pg = ls.setdefault("process_guard", {})
 if isinstance(pg.get("allowed_processes"), list) and "auditd" not in pg["allowed_processes"]:
     pg["allowed_processes"].append("auditd")
     changed = True
+if "blocked_listening_ports" not in pg:
+    pg["blocked_listening_ports"] = []
+    changed = True
+
+# Upgrade AI Advisor timeout & low-VRAM Ollama model so local structured JSON never times out
+ai_cfg = live.setdefault("ai_advisor", {})
+if int(ai_cfg.get("timeout_seconds", 0) or 0) < 180:
+    ai_cfg["timeout_seconds"] = 180
+    changed = True
+if ai_cfg.get("ollama_model") == "gemma4-smart":
+    vram_mib = None
+    try:
+        import subprocess as _sp
+        _res = _sp.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if _res.returncode == 0 and _res.stdout.strip():
+            vram_mib = int(_res.stdout.strip().splitlines()[0].strip())
+    except Exception:
+        vram_mib = None
+    if vram_mib is None or vram_mib <= 4096:
+        ai_cfg["ollama_model"] = "gemma4-fast"
+        changed = True
+        print(f"Note: Switched ai_advisor.ollama_model to gemma4-fast (GPU VRAM={vram_mib or 'CPU-only'} MiB <= 4096 MiB) to prevent timeouts.")
 
 # Prevent false stale-mount alerts if network_sentinel only points to the unmounted example placeholder
 ns = live.get("network_sentinel", {})

@@ -91,8 +91,8 @@ Installed automatically by `install.sh`:
 - **Ollama** (`ollama.service`, listening on `http://127.0.0.1:11434`)
   - Base models: `gemma4:e2b` (all hosts) and `gemma4:e4b` (hosts with >= 14 GB RAM)
   - Custom profiles built from `ollama/Modelfile.*`:
-    - `gemma4-fast` (from `gemma4:e2b`, `num_ctx 16384`, `temperature 0.2`) — default for interactive `brain` / OpenCode
-    - `gemma4-smart` (from `gemma4:e4b`, `num_ctx 16384`, `temperature 0.2`) — default for autonomous `sentinel-healer` AI Advisor
+    - `gemma4-fast` (from `gemma4:e2b`, `num_ctx 16384`, `temperature 0.2`) — default for interactive `brain`, `agent-hands`, and autonomous `sentinel-healer` AI Advisor (capped at `num_ctx 4096` / `num_predict 512` during daemon consultations for fast, timeout-free local inference even on 2–4 GB GPUs)
+    - `gemma4-smart` (from `gemma4:e4b`, `num_ctx 16384`, `temperature 0.2`) — optional higher-capacity local profile for 8 GB+ GPUs or deep manual sessions
 - **OpenCode CLI** (`~/.opencode/bin/opencode`, verified on v2.4.1) — local/hybrid interactive AI operator console (`brain`, `cloudbrain`, `webbrain`).
 
 ### Network, Ports & Firewall Prerequisites
@@ -176,7 +176,7 @@ Installed automatically by `install.sh`:
    - Audits `/proc/<pid>/exe` and `/proc/<pid>/cmdline` for compiled binaries AND interpreted scripts (`python3 /tmp/x.py`, `bash /dev/shm/drop.sh`) running out of temp paths, plus fileless `memfd:` processes. Captures a `/proc` forensic snapshot (`forensics_dir`), terminates with `SIGTERM` escalating to `SIGKILL` (`-9`) if stubborn, and quarantines temp payloads with `chmod 000`.
    - Uses a **sustained consecutive-cycle streak** (`high_resource_consecutive_cycles: 3`, `auto_kill_high_resource_processes: false` by default) to avoid false-positive kills during legitimate builds or CPU spikes.
    - **SSH Brute-Force Guard (`auth_guard`)**: Audits `sshd` journal entries over a sliding 15-minute window, flags external IPs exceeding `max_failed_attempts` (respecting RFC1918, Tailscale CGNAT, and `trusted_cidrs`), and optionally inserts UFW deny rules.
-   - Parses `ss -tulnp` with process attribution, honoring loopback, private/mesh subnets, ephemeral UDP ports, and `allowed_listening_ports`.
+   - Parses `ss -tulnp` with process attribution (`exe_path`, `cmdline`), honoring loopback, private/mesh subnets, ephemeral UDP ports, `allowed_listening_ports`, and UFW-verified `blocked_listening_ports`.
 
 7. **Network Perimeter, Peripheral & Network Share Sentinel**
    - Enforces `ufw` default-deny, audits active network interfaces via `ip -j link show`, enforces kernel hardening `sysctl` parameters, audits USB devices / `usbguard`, and automates root disk hygiene (`max_disk_percent: 85%`).
@@ -184,9 +184,10 @@ Installed automatically by `install.sh`:
 
 8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
    - Invoked **only** when deterministic remediation leaves unresolved anomalies (zero tokens spent on healthy or auto-healed cycles).
-   - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-smart`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`).
-   - Per-anomaly cooldown is **optional** (`cooldown_enabled: false` by default; opt in anytime with `cooldown_enabled: true` and `cooldown_seconds_per_anomaly`), and repeated consultations refresh active `pending` advice entries in place with a `consult_count` counter while preserving applied/executed history.
-   - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or auto-execution to reject shell pipes, command chaining, and dangerous binaries, and supports dot-path nested configuration updates.
+   - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-fast`, `num_ctx 4096`, `num_predict 512`, `timeout_seconds 180`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`) with per-anomaly cloud escalation backoff (`cloud_escalation_cooldown_seconds: 3600`) so persistent anomalies cannot drain the daily cloud budget.
+   - **Autonomous Security & Port Authority (`auto_execute_advice: true`, `auto_execute_max_risk: "high"`, `auto_apply_config_rules: true`)**: Confident diagnoses (`confidence >= 0.70`) automatically execute validated single-binary containment commands (`ufw deny/reject`, `iptables/ip6tables -A/-I INPUT ... -j DROP|REJECT`, `kill`, `systemctl`, `sysctl`, `chmod`, `ip link`, `usbguard`, `clamdscan`) and atomically apply safe `suggested_config_rule` updates (with Golden-Master Vault backup first) so the AI can independently decide whether to kill/block or allow unauthorized listening ports without human babysitting, while protected OS/session daemons and protected config keys remain strictly guarded.
+   - Per-anomaly local cooldown is **optional** (`cooldown_enabled: false` by default; opt in anytime with `cooldown_enabled: true` and `cooldown_seconds_per_anomaly`), and repeated consultations refresh active `pending` advice entries in place with a `consult_count` counter while preserving applied/executed history.
+   - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or autonomous execution to reject shell pipes, command chaining, firewall opening commands, and dangerous binaries, and supports dot-path nested configuration updates with automatic integer list coercion.
 
 9. **Bundled Hardened SFTP Website Sentinel (`website-sentinel-agent/` v3.2 + Bridge)**
    - Ships a standalone SFTP-native multi-root integrity & forensic scanner (`website-sentinel-agent/sentinel_agent.py`) supporting SFTP-only (`rssh`) shared hosting and full SSH hosts with strict `known_hosts` verification, webroot path containment, zero-token clean SHA-256 baseline scans, optional Gemini forensic hunts (`--scan`, `--hunt`, `--audit-file`), and a 5-minute `systemd --user` timer (`website-sentinel.timer`), plus the `WebsiteSentinelBridge` daemon orchestrator with redacted `.env` injection and retries.
