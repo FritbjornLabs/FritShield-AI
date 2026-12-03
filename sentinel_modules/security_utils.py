@@ -245,6 +245,54 @@ def privileged_cmd(command: List[str]) -> List[str]:
     return command if os.geteuid() == 0 else ["sudo"] + command
 
 
+_UFW_PORT_SPEC_RE = re.compile(r"^[0-9]{1,5}(?::[0-9]{1,5})?(?:/(tcp|udp))?$", re.IGNORECASE)
+_UFW_ADDR_RE = re.compile(r"^(?:any|[0-9a-fA-F:./]+)$")
+
+
+def _validate_ufw_rule_args(rule_args: List[str]) -> bool:
+    """Validates UFW deny/reject rule syntax so malformed commands (e.g. `ufw deny udp 27036`) fail fast."""
+    if not rule_args or any(a.startswith("-") for a in rule_args):
+        return False
+    tokens = list(rule_args)
+    if tokens and tokens[0] in ("in", "out"):
+        tokens = tokens[1:]
+    if not tokens:
+        return False
+    # Optional interface clause: `on <iface>`
+    if len(tokens) >= 2 and tokens[0] == "on" and _IFACE_NAME_RE.fullmatch(tokens[1]):
+        tokens = tokens[2:]
+    if not tokens:
+        return False
+    # Simple port/service form: `ufw deny 27036/udp` or `ufw deny 8080`
+    if len(tokens) == 1:
+        return bool(_UFW_PORT_SPEC_RE.fullmatch(tokens[0]))
+    # Extended form MUST include `from` or `to` (rejects invalid `ufw deny udp 27036`)
+    if "from" not in tokens and "to" not in tokens:
+        return False
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "proto":
+            if idx + 1 >= len(tokens) or tokens[idx + 1].lower() not in ("tcp", "udp", "any", "icmp"):
+                return False
+            idx += 2
+        elif tok in ("from", "to"):
+            if idx + 1 >= len(tokens) or not _UFW_ADDR_RE.fullmatch(tokens[idx + 1]):
+                return False
+            idx += 2
+        elif tok == "port":
+            if idx + 1 >= len(tokens) or not _UFW_PORT_SPEC_RE.fullmatch(tokens[idx + 1]):
+                return False
+            idx += 2
+        elif tok == "comment":
+            if idx + 1 >= len(tokens):
+                return False
+            idx += 2
+        else:
+            return False
+    return True
+
+
 def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, str]:
     """Per-binary subcommand and argument safety checks for allowlisted remediation binaries."""
     if binary == "systemctl":
@@ -274,7 +322,7 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
                 return True, "OK"
             return False, f"Blocked non-hardening ufw default policy: {args}"
         if sub in ("deny", "reject"):
-            if len(clean_args) >= 2 and all(not a.startswith("-") for a in clean_args[1:]):
+            if _validate_ufw_rule_args(clean_args[1:]):
                 return True, "OK"
             return False, f"Blocked invalid ufw {sub} arguments: {args}"
         if sub == "insert":
@@ -283,7 +331,7 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
                 and clean_args[1].isdigit()
                 and int(clean_args[1]) >= 1
                 and clean_args[2] in ("deny", "reject")
-                and all(not a.startswith("-") for a in clean_args[3:])
+                and _validate_ufw_rule_args(clean_args[3:])
             ):
                 return True, "OK"
             return False, f"Blocked non-deny ufw insert arguments: {args}"

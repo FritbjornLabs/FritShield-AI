@@ -399,8 +399,13 @@ class KernelEDREngine:
                         "metadata": {"file_path": path, "base_path": base_path, "source": "inotify", "is_temp_execution": True},
                     }
         else:
-            # Ignore only known editor swap artifacts in persistence dirs (never ignore hidden dotfiles)
-            if name.endswith((".swp", ".swx", "~")) and not name.startswith("authorized_keys"):
+            # Ignore only known editor/package-manager/systemd atomic staging artifacts in persistence dirs
+            # (never ignore hidden dotfiles like authorized_keys or real persistence targets)
+            is_transient_staging = (
+                name.endswith((".swp", ".swx", "~", ".dpkg-new", ".dpkg-tmp", ".dpkg-old", ".dpkg-dist"))
+                or name.startswith(".#")
+            )
+            if is_transient_staging and not name.startswith("authorized_keys"):
                 return
             # Ignore genuine snapd auto-generated units (verified X-Snappy=yes + /usr/bin/snap ExecStart)
             if is_snap_managed_unit(path):
@@ -645,8 +650,14 @@ class KernelEDREngine:
                     target_path = raw_target
 
                 # Do NOT trust spoofable `comm == "sentinel-healer"`; only ignore our own daemon PID
+                # Also skip dpkg/systemd transient atomic staging filenames (real target file write is still audited)
+                target_base = os.path.basename(target_path)
+                is_transient_staging = (
+                    target_base.endswith((".dpkg-new", ".dpkg-tmp", ".dpkg-old", ".dpkg-dist"))
+                    or target_base.startswith(".#")
+                )
                 is_self_daemon = (pid == my_pid_str)
-                if not is_self_daemon and not target_path.startswith("/var/lib/sentinel-healer"):
+                if not is_self_daemon and not is_transient_staging and not target_path.startswith("/var/lib/sentinel-healer"):
                     if key == "sentinel_identity":
                         sev, code = "critical", "EDR_IDENTITY_FILE_MODIFIED"
                     elif key == "sentinel_selfdefense":

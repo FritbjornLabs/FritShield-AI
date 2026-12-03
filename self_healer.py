@@ -791,9 +791,15 @@ class LocalSentinelEngine:
             if ping_code == 0 and "PONG" in ping_out:
                 warn_detail = (stderr or stdout or "restricted subpaths skipped").strip()
                 detail_lines = [ln.strip() for ln in warn_detail.splitlines() if ln.strip()]
-                if detail_lines and all("Not supported file type" in ln for ln in detail_lines):
+                benign_clam_skips = (
+                    "Not supported file type",
+                    "cli_realpath: Invalid arguments",
+                    "No such file or directory",
+                    "Can't open file or directory",
+                )
+                if detail_lines and all(any(tok in ln for tok in benign_clam_skips) for ln in detail_lines):
                     self.logger.debug(
-                        f"clamdscan skipped {len(detail_lines)} socket/special files under '{target_path}' (code {code})."
+                        f"clamdscan skipped {len(detail_lines)} socket/transient special files under '{target_path}' (code {code})."
                     )
                 else:
                     self.logger.warning(
@@ -814,7 +820,7 @@ class LocalSentinelEngine:
     is_clamd_available = _is_clamd_available
 
     # 1. Services & Malware Check
-    def check_services_and_malware(self) -> List[Anomaly]:
+    def check_services_and_malware(self, include_malware_scan: bool = True) -> List[Anomaly]:
         anomalies: List[Anomaly] = []
 
         # Service Watchdog on Critical Services
@@ -873,27 +879,28 @@ class LocalSentinelEngine:
                 )
             )
 
-        # Targeted ClamScan on high-risk dirs
-        scan_paths = clam_cfg.get("targeted_scan_paths", ["/tmp", "/var/tmp", "/dev/shm"])
-        for sp in scan_paths:
-            if os.path.isdir(sp) or os.path.isfile(sp):
-                target_path = sp
-                code, stdout, stderr = self._run_malware_scan(target_path, timeout=30)
-                if (code == 1 or "FOUND" in stdout) and stdout:
-                    for line in stdout.splitlines():
-                        if "FOUND" in line:
-                            infected_file = line.split(":")[0].strip()
-                            anomalies.append(
-                                Anomaly(
-                                    domain="local",
-                                    component=f"malware:{infected_file}",
-                                    severity=Severity.CRITICAL,
-                                    code="MALWARE_FOUND",
-                                    description=f"ClamAV flagged infected file: {line}",
-                                    remediation_action="quarantine_local_file",
-                                    metadata={"file_path": infected_file, "scan_output": line},
+        # Targeted ClamScan on high-risk dirs (skippable during fast post-remediation rechecks)
+        if include_malware_scan:
+            scan_paths = clam_cfg.get("targeted_scan_paths", ["/tmp", "/var/tmp", "/dev/shm"])
+            for sp in scan_paths:
+                if os.path.isdir(sp) or os.path.isfile(sp):
+                    target_path = sp
+                    code, stdout, stderr = self._run_malware_scan(target_path, timeout=30)
+                    if (code == 1 or "FOUND" in stdout) and stdout:
+                        for line in stdout.splitlines():
+                            if "FOUND" in line:
+                                infected_file = line.split(":")[0].strip()
+                                anomalies.append(
+                                    Anomaly(
+                                        domain="local",
+                                        component=f"malware:{infected_file}",
+                                        severity=Severity.CRITICAL,
+                                        code="MALWARE_FOUND",
+                                        description=f"ClamAV flagged infected file: {line}",
+                                        remediation_action="quarantine_local_file",
+                                        metadata={"file_path": infected_file, "scan_output": line},
+                                    )
                                 )
-                            )
 
         return anomalies
 
@@ -1431,6 +1438,9 @@ class LocalSentinelEngine:
 
                     if port not in allowed_ports and port_key not in seen_unauthorized_ports:
                         seen_unauthorized_ports.add(port_key)
+                        if active_ufw_denied_ports is None:
+                            active_ufw_denied_ports = self._get_ufw_denied_ports()
+                        ufw_already_denied = port_key in active_ufw_denied_ports
                         remediation = "investigate_port" if is_loopback else "block_port"
                         severity = Severity.LOW if is_loopback else Severity.HIGH
                         proc_exe = ""
@@ -1455,7 +1465,7 @@ class LocalSentinelEngine:
                                 description=(
                                     f"Unauthorized listening port: {proto.upper()}/{port} "
                                     f"(PID: {pid_num or 'N/A'}, Process: '{proc_name}', Exe: '{proc_exe or 'unknown'}', "
-                                    f"Bound: {bind_addr}, Loopback={is_loopback})"
+                                    f"Bound: {bind_addr}, Loopback={is_loopback}, UFWBlocked={ufw_already_denied})"
                                 ),
                                 remediation_action=remediation,
                                 metadata={
@@ -1463,6 +1473,7 @@ class LocalSentinelEngine:
                                     "port": port,
                                     "bind_address": bind_addr,
                                     "is_loopback": is_loopback,
+                                    "ufw_already_denied": ufw_already_denied,
                                     "pid": pid_num,
                                     "process_name": proc_name,
                                     "exe_path": proc_exe,
@@ -2166,6 +2177,15 @@ class LocalSentinelEngine:
             port = meta.get("port")
             proto = meta.get("proto", "tcp")
             target_desc = f"Port {port}/{proto} (PID: {meta.get('pid')}, Process: {meta.get('process_name')})"
+            if meta.get("ufw_already_denied"):
+                return RemediationResult(
+                    action="ufw_block_port",
+                    target=target_desc,
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=True,
+                    output=f"UFW already denies {port}/{proto}; skipping redundant rule.",
+                )
             if not self.local_cfg.get("remediation", {}).get("enable_ufw_auto_block", False):
                 self.logger.info(
                     f"Skipping automatic UFW port block for {target_desc} (remediation.enable_ufw_auto_block is false)."
@@ -2251,9 +2271,9 @@ class LocalSentinelEngine:
             metadata=dict(item.get("metadata") or {}),
         )
 
-    def _collect_all_checks(self, include_edr_and_net: bool = True) -> List[Anomaly]:
+    def _collect_all_checks(self, include_edr_and_net: bool = True, include_malware_scan: bool = True) -> List[Anomaly]:
         anomalies: List[Anomaly] = []
-        anomalies.extend(self.check_services_and_malware())
+        anomalies.extend(self.check_services_and_malware(include_malware_scan=include_malware_scan))
         anomalies.extend(self.check_file_integrity())
         anomalies.extend(self.check_processes_and_ports())
         anomalies.extend(self.check_network_perimeter())
@@ -2296,7 +2316,14 @@ class LocalSentinelEngine:
 
         self.logger.warning(f"Local System Sentinel detected {len(anomalies)} anomalies. Processing remediations...")
         remediation_by_comp: Dict[str, RemediationResult] = {}
-        for anom in anomalies:
+        for idx, anom in enumerate(anomalies, start=1):
+            if idx <= 12:
+                self.logger.warning(
+                    f"[Anomaly {idx}/{len(anomalies)}] [{anom.severity.value}] {anom.code} "
+                    f"({anom.component}): {anom.description[:220]}"
+                )
+            elif idx == 13:
+                self.logger.warning(f"... ({len(anomalies) - 12} additional anomalies recorded in forensic ledger)")
             res: Optional[RemediationResult] = None
             if anom.remediation_action:
                 res = self.remediate_anomaly(anom)
@@ -2338,7 +2365,18 @@ class LocalSentinelEngine:
             if alert_res.get("dispatched"):
                 summary["alerts_dispatched"].append({"component": anom.component, "code": anom.code, **alert_res})
 
-        recheck_anomalies: List[Anomaly] = self._collect_all_checks(include_edr_and_net=False)
+        malware_recheck_codes = {
+            "MALWARE_FOUND",
+            "EDR_TEMP_EXECUTABLE_DROPPED",
+            "EDR_AUDIT_TEMP_EXEC",
+            "EDR_AUDIT_TEMP_SCRIPT_EXEC",
+            "ROGUE_TEMP_EXECUTION",
+        }
+        need_malware_recheck = any(a.code in malware_recheck_codes for a in anomalies)
+        recheck_anomalies: List[Anomaly] = self._collect_all_checks(
+            include_edr_and_net=False,
+            include_malware_scan=need_malware_recheck,
+        )
 
         summary["remaining_anomalies"] = [dataclasses.asdict(a) for a in recheck_anomalies]
         summary["status"] = "HEALTHY" if not recheck_anomalies else "UNRESOLVED_ANOMALIES"
@@ -3086,11 +3124,13 @@ class AIAdvisorEngine:
                 "EXECUTED to protect this PC. Keep responses concise.\n"
                 "ALLOWED REMEDIATION BINARIES: ufw (deny/reject/insert/enable/reload), iptables/ip6tables (-A/-I INPUT ... -j DROP|REJECT), "
                 "kill (-15/-9 <pid> or <pid>), systemctl (restart/reload/start), sysctl (-w), chmod, ip (link set <iface> down), usbguard, augenrules, clamdscan, freshclam.\n"
+                "UFW SYNTAX RULE: Always use 'ufw deny <port>/<proto>' (e.g., 'ufw deny 27036/udp'). NEVER emit 'ufw deny udp 27036' and NEVER pass iptables flags (--dport, -j) to ufw.\n"
                 "PORT POLICY FOR UNAUTHORIZED_LISTENING_PORT:\n"
-                "- Inspect process_name, exe_path, cmdline, and bind_address carefully.\n"
-                "- If malicious or unwanted: emit remediation_commands like ['ufw deny <port>/<proto>', 'kill -15 <pid>'].\n"
+                "- Inspect process_name, exe_path, cmdline, bind_address, and ufw_already_denied carefully.\n"
+                "- If ufw_already_denied is true, DO NOT repeat ufw deny in remediation_commands.\n"
+                "- If malicious or unwanted: emit remediation_commands like ['ufw deny <port>/<proto>', 'kill -15 <pid>'] (omitting ufw deny if ufw_already_denied is true).\n"
                 "- If a legitimate local desktop app should stay running but remain blocked from the network: emit ['ufw deny <port>/<proto>'] "
-                "and set suggested_config_rule to section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.\n"
+                "(or [] if ufw_already_denied is true) and set suggested_config_rule to section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.\n"
                 "- If a legitimate service should be allowed to listen: set suggested_config_rule to section='local_sentinel.process_guard', "
                 "key='allowed_listening_ports', value='<port>' (and leave remediation_commands empty).\n\n"
                 f"Context Payload:\n{payload_str}"
@@ -3249,11 +3289,32 @@ class AIAdvisorEngine:
                         f"AI Advisor: Autonomous remediation authorized (risk={adv_risk}, max={effective_max_risk}, "
                         f"confidence={adv_conf:.2f}). Validating {len(remediation_cmds)} command(s) for {comp}..."
                     )
+                    anom_meta = (
+                        getattr(anomaly, "metadata", {}) if dataclasses.is_dataclass(anomaly)
+                        else (anomaly.get("metadata", {}) if isinstance(anomaly, dict) else {})
+                    )
+                    already_denied = bool(isinstance(anom_meta, dict) and anom_meta.get("ufw_already_denied"))
+                    anom_port = anom_meta.get("port") if isinstance(anom_meta, dict) else None
+                    anom_proto = str(anom_meta.get("proto", "")).lower() if isinstance(anom_meta, dict) else ""
                     for cmd_str in remediation_cmds:
                         is_safe, cmd_parts, reason = validate_remediation_command(cmd_str)
                         if not is_safe:
                             self.logger.warning(f"AI Advisor blocked unsafe auto-remediation command: {reason}")
                             executed_results.append({"command": cmd_str, "blocked": True, "reason": reason})
+                            continue
+                        norm_parts = cmd_parts[1:] if cmd_parts and cmd_parts[0] == "sudo" else cmd_parts
+                        if (
+                            already_denied
+                            and anom_port is not None
+                            and len(norm_parts) == 3
+                            and norm_parts[0] == "ufw"
+                            and norm_parts[1] in ("deny", "reject")
+                            and norm_parts[2].lower() in (str(anom_port), f"{anom_port}/{anom_proto}")
+                        ):
+                            self.logger.info(
+                                f"AI Advisor: Skipping redundant '{cmd_str}' (UFW already denies {anom_port}/{anom_proto})."
+                            )
+                            executed_results.append({"command": cmd_str, "skipped": True, "reason": "UFW rule already active"})
                             continue
                         res = self.executor.run_remediation(
                             "ai_advisor_autonomous_fix",
