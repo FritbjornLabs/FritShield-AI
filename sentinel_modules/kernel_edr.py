@@ -16,9 +16,11 @@ import binascii
 import ctypes
 import ctypes.util
 import os
+import pwd
 import queue
 import re
 import select
+import stat
 import struct
 import threading
 import time
@@ -76,6 +78,7 @@ EXECUTABLE_SCRIPT_EXTENSIONS = (
     ".elf",
     ".out",
 )
+_CLAMAV_TMP_PATH_RE = re.compile(r"^/tmp/clamav-[0-9a-f]{32}\.tmp(?:/.*)?$")
 MAX_DYNAMIC_TEMP_WATCHES = 256
 
 
@@ -298,6 +301,51 @@ class KernelEDREngine:
         self._audit_initialized: bool = False
         self._realtime_callback: Optional[Callable[[Dict[str, Any]], None]] = None
         self._recent_inotify: Dict[Tuple[str, str], float] = {}
+        try:
+            self._clamav_uid: Optional[int] = pwd.getpwnam("clamav").pw_uid
+        except KeyError:
+            self._clamav_uid = None
+
+    def _is_clamav_temp_staging_file(self, path: str) -> bool:
+        """
+        Returns True only for genuine non-executable ClamAV scan staging buffers under
+        /tmp/clamav-<32hex>.tmp owned strictly by the `clamav` service user (symlink-safe).
+        Prevents clamdscan/clamd from self-triggering EDR_TEMP_EXECUTABLE_DROPPED while still
+        catching user/root-owned spoofed filenames, +x payloads, or actual temp executions.
+        """
+        if self._clamav_uid is None or not path:
+            return False
+        norm = os.path.normpath(path)
+        if not _CLAMAV_TMP_PATH_RE.fullmatch(norm):
+            return False
+        if os.path.islink(norm):
+            return False
+        # If nested inside /tmp/clamav-<32hex>.tmp/..., ensure the staging parent dir is also clamav-owned
+        parts = norm.split("/")
+        if len(parts) > 3:
+            staging_root = f"/tmp/{parts[2]}"
+            try:
+                root_st = os.lstat(staging_root)
+                if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != self._clamav_uid:
+                    return False
+            except OSError:
+                return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(norm, flags)
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_uid != self._clamav_uid:
+            return False
+        if st.st_mode & 0o111:
+            return False
+        return True
 
     def set_realtime_callback(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Registers a callback invoked immediately when a high-priority inotify event fires."""
@@ -387,7 +435,12 @@ class KernelEDREngine:
         if is_temp:
             # In temp staging dirs (including hidden dotfiles like /tmp/.payload and subdirs),
             # alert on dropped ELF binaries, shebang scripts, or chmod +x (IN_ATTRIB)
-            if not event["is_dir"] and (mask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO)) and self._is_elf_or_script_executable(path):
+            if (
+                not event["is_dir"]
+                and (mask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO))
+                and not self._is_clamav_temp_staging_file(path)
+                and self._is_elf_or_script_executable(path)
+            ):
                 if not self._matches_allowed_exec(path):
                     finding = {
                         "domain": "kernel_edr",
