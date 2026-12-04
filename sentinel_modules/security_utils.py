@@ -683,18 +683,27 @@ def set_nested_config_value(config: Dict[str, Any], section: str, key: str, valu
     return True, f"[{section}] {key} = {value!r}"
 
 
+_SNAP_MOUNT_NAME_RE = re.compile(r"^snap-[A-Za-z0-9\\._-]+\.mount$")
+_SNAP_WHAT_RE = re.compile(r"^/var/lib/snapd/snaps/[A-Za-z0-9._+-]+\.snap$")
+_SNAP_WHERE_RE = re.compile(r"^/snap/[A-Za-z0-9._+-]+/[A-Za-z0-9._+-]+$")
+
+
 def is_snap_managed_unit(path: str) -> bool:
     """
-    Returns True only for genuine snapd-generated systemd service units
-    (snap.<name>.<app>.service) containing X-Snappy=yes where every Exec*
-    directive strictly invokes /usr/bin/snap without shell metacharacters.
-    Prevents false-positive FIM/EDR alerts during Snap refreshes while still
-    catching tampered or spoofed snap.*.service persistence units.
+    Returns True only for genuine snapd-generated systemd units:
+    1. Service units (snap.<name>.<app>.service) containing X-Snappy=yes + Auto-generated
+       header where every Exec* directive strictly invokes /usr/bin/snap without shell metacharacters.
+    2. Mount units (snap-<name>-<rev>.mount) mounting a read-only nodev squashfs image from
+       /var/lib/snapd/snaps/*.snap onto /snap/<name>/<rev> with zero Exec* directives.
+    Prevents false-positive FIM/EDR alerts during Snap refreshes while still catching
+    tampered or spoofed snap persistence units.
     """
     if not path:
         return False
     base = os.path.basename(path)
-    if not (base.startswith("snap.") and base.endswith(".service")):
+    is_service = base.startswith("snap.") and base.endswith(".service")
+    is_mount = bool(_SNAP_MOUNT_NAME_RE.fullmatch(base))
+    if not (is_service or is_mount):
         return False
     if os.path.islink(path) or not os.path.isfile(path):
         return False
@@ -720,6 +729,48 @@ def is_snap_managed_unit(path: str) -> bool:
         return False
 
     lines = [line.strip() for line in text.splitlines()]
+
+    if is_mount:
+        in_mount_section = False
+        has_mount_section = False
+        mount_what = ""
+        mount_where = ""
+        mount_type = ""
+        mount_opts: set[str] = set()
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_mount_section = line == "[Mount]"
+                if in_mount_section:
+                    has_mount_section = True
+                continue
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key.startswith("Exec"):
+                return False
+            if in_mount_section:
+                if key == "What":
+                    mount_what = val
+                elif key == "Where":
+                    mount_where = val
+                elif key == "Type":
+                    mount_type = val
+                elif key == "Options":
+                    mount_opts = {o.strip() for o in val.split(",") if o.strip()}
+        if not has_mount_section or mount_type != "squashfs":
+            return False
+        if not _SNAP_WHAT_RE.fullmatch(mount_what) or ".." in mount_what:
+            return False
+        if not _SNAP_WHERE_RE.fullmatch(mount_where) or ".." in mount_where:
+            return False
+        if "ro" not in mount_opts or "nodev" not in mount_opts:
+            return False
+        return True
+
     if "X-Snappy=yes" not in lines:
         return False
     if "# Auto-generated, DO NOT EDIT" not in lines:
