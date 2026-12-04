@@ -79,6 +79,11 @@ EXECUTABLE_SCRIPT_EXTENSIONS = (
     ".out",
 )
 _CLAMAV_TMP_PATH_RE = re.compile(r"^/tmp/clamav-[0-9a-f]{32}\.tmp(?:/.*)?$")
+_APT_KEY_GPG_HELPER_RE = re.compile(r"^/tmp/apt-key-gpghome\.[A-Za-z0-9]{10}/gpg\.[0-9]+\.sh$")
+_SNAP_SYSTEMD_UNIT_NAME_RE = re.compile(
+    r"^(?:snap-[A-Za-z0-9\\._-]+\.mount|snap\.[A-Za-z0-9._-]+\.(?:service|timer|socket))$"
+)
+_APT_KEY_FORBIDDEN_TOKENS = (";", "|", "&&", "||", "`", "$(", "curl", "wget", "/dev/tcp", "base64", "python", "perl", "nc ", "ncat")
 MAX_DYNAMIC_TEMP_WATCHES = 256
 
 
@@ -305,6 +310,71 @@ class KernelEDREngine:
             self._clamav_uid: Optional[int] = pwd.getpwnam("clamav").pw_uid
         except KeyError:
             self._clamav_uid = None
+        apt_uids: set[int] = {0}
+        try:
+            apt_uids.add(pwd.getpwnam("_apt").pw_uid)
+        except KeyError:
+            pass
+        self._apt_allowed_uids: set[int] = apt_uids
+
+    def _is_apt_key_temp_helper(self, path: str) -> bool:
+        """
+        Returns True only for genuine apt-key GPG verification wrappers under
+        /tmp/apt-key-gpghome.<10alnum>/gpg.<n>.sh owned strictly by root or _apt
+        with verified tiny `exec sh ... gpg --keyring ... "$@"` content.
+        Prevents `apt-get update` / `unattended-upgrades` from flooding CRITICAL alerts
+        while still catching spoofed user-owned or tampered scripts.
+        """
+        if not path:
+            return False
+        norm = os.path.normpath(path)
+        if not _APT_KEY_GPG_HELPER_RE.fullmatch(norm):
+            return False
+        if os.path.islink(norm):
+            return False
+        parent_dir = os.path.dirname(norm)
+        try:
+            parent_st = os.lstat(parent_dir)
+            if (
+                not stat.S_ISDIR(parent_st.st_mode)
+                or parent_st.st_uid not in self._apt_allowed_uids
+                or (parent_st.st_mode & 0o022) != 0
+            ):
+                return False
+        except OSError:
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(norm, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid not in self._apt_allowed_uids:
+                    return False
+                if st.st_size <= 0 or st.st_size > 1024:
+                    return False
+                raw = os.read(fd, 1025)
+                if len(raw) > 1024:
+                    return False
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(lines) != 2 or lines[0] != "#!/bin/sh":
+            return False
+        exec_line = lines[1]
+        lower_exec = exec_line.lower()
+        if any(tok in lower_exec for tok in _APT_KEY_FORBIDDEN_TOKENS):
+            return False
+        if not exec_line.startswith("exec sh '") or "--keyring '" not in exec_line or not exec_line.endswith('"$@"'):
+            return False
+        if "gpg" not in lower_exec:
+            return False
+        return True
 
     def _is_clamav_temp_staging_file(self, path: str) -> bool:
         """
@@ -439,6 +509,7 @@ class KernelEDREngine:
                 not event["is_dir"]
                 and (mask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO))
                 and not self._is_clamav_temp_staging_file(path)
+                and not self._is_apt_key_temp_helper(path)
                 and self._is_elf_or_script_executable(path)
             ):
                 if not self._matches_allowed_exec(path):
@@ -460,8 +531,16 @@ class KernelEDREngine:
             )
             if is_transient_staging and not name.startswith("authorized_keys"):
                 return
-            # Ignore genuine snapd auto-generated units (verified X-Snappy=yes + /usr/bin/snap ExecStart)
+            # Ignore genuine snapd auto-generated units (verified service & squashfs mount units),
+            # as well as snapd removing old revision units during routine Snap refreshes
             if is_snap_managed_unit(path):
+                return
+            if (
+                base_path == "/etc/systemd/system"
+                and (mask & IN_DELETE)
+                and not os.path.exists(path)
+                and _SNAP_SYSTEMD_UNIT_NAME_RE.fullmatch(name)
+            ):
                 return
             auto_revert = bool(
                 self.config.get("local_sentinel", {})
@@ -612,7 +691,7 @@ class KernelEDREngine:
 
             # 2. Direct execution from temp paths (/tmp, /dev/shm, /var/tmp)
             if any(exe.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES):
-                if not self._matches_allowed_exec(exe):
+                if not self._matches_allowed_exec(exe) and not self._is_apt_key_temp_helper(exe):
                     safe_temp, resolved_exe = is_safe_path_within(exe, SUSPICIOUS_TEMP_ROOTS, reject_symlink=True)
                     action = "contain_process" if pid.isdigit() else ("quarantine_local_file" if safe_temp else None)
                     _emit(
@@ -644,7 +723,12 @@ class KernelEDREngine:
                     if (script_arg and any(script_arg.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES))
                     else None
                 )
-                if temp_arg and not self._matches_allowed_exec(temp_arg) and not os.path.isdir(temp_arg):
+                if (
+                    temp_arg
+                    and not self._matches_allowed_exec(temp_arg)
+                    and not self._is_apt_key_temp_helper(temp_arg)
+                    and not os.path.isdir(temp_arg)
+                ):
                     # Verify resolved path is strictly inside temp dirs (prevents /tmp/../etc/passwd traversal!)
                     is_in_temp, resolved_arg = is_safe_path_within(temp_arg, SUSPICIOUS_TEMP_ROOTS, reject_symlink=True)
                     can_quarantine = is_in_temp and os.path.isfile(resolved_arg)
@@ -696,21 +780,48 @@ class KernelEDREngine:
 
             # 7. Persistence, identity, or Sentinel self-defense tamper writes
             if key in ("sentinel_persistence", "sentinel_identity", "sentinel_selfdefense"):
-                raw_target = data["paths"][-1] if data["paths"] else key
+                # Filter out Linux auditd `(null)` anonymous unlink/rename PATH records
+                real_paths = [p for p in data["paths"] if p and p != "(null)"]
+                if not real_paths:
+                    if key == "sentinel_persistence" and exe == "/usr/lib/snapd/snapd" and uid == "0":
+                        continue
+                    raw_target = key
+                else:
+                    raw_target = real_paths[-1]
                 if raw_target and not raw_target.startswith("/") and cwd:
                     target_path = os.path.normpath(os.path.join(cwd, raw_target))
                 else:
                     target_path = raw_target
 
                 # Do NOT trust spoofable `comm == "sentinel-healer"`; only ignore our own daemon PID
-                # Also skip dpkg/systemd transient atomic staging filenames (real target file write is still audited)
+                # Also skip dpkg/snapd/systemd transient atomic staging filenames (real target file write is still audited)
                 target_base = os.path.basename(target_path)
                 is_transient_staging = (
-                    target_base.endswith((".dpkg-new", ".dpkg-tmp", ".dpkg-old", ".dpkg-dist"))
+                    target_base.endswith((".dpkg-new", ".dpkg-tmp", ".dpkg-old", ".dpkg-dist", "~"))
                     or target_base.startswith(".#")
                 )
                 is_self_daemon = (pid == my_pid_str)
-                if not is_self_daemon and not is_transient_staging and not target_path.startswith("/var/lib/sentinel-healer"):
+                # Genuine root-owned snapd managing snap mount/service/timer/socket units under /etc/systemd/system
+                is_genuine_snapd_unit_op = (
+                    key == "sentinel_persistence"
+                    and exe == "/usr/lib/snapd/snapd"
+                    and uid == "0"
+                    and (
+                        target_path == "/etc/systemd/system"
+                        or (
+                            os.path.dirname(target_path) == "/etc/systemd/system"
+                            and bool(_SNAP_SYSTEMD_UNIT_NAME_RE.fullmatch(target_base))
+                            and (not os.path.exists(target_path) or is_snap_managed_unit(target_path))
+                        )
+                    )
+                )
+                if (
+                    not is_self_daemon
+                    and not is_transient_staging
+                    and not is_genuine_snapd_unit_op
+                    and not (key == "sentinel_persistence" and is_snap_managed_unit(target_path))
+                    and not target_path.startswith("/var/lib/sentinel-healer")
+                ):
                     if key == "sentinel_identity":
                         sev, code = "critical", "EDR_IDENTITY_FILE_MODIFIED"
                     elif key == "sentinel_selfdefense":

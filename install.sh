@@ -112,9 +112,11 @@ if isinstance(remed.get("allowed_service_restarts"), list) and "auditd.service" 
     remed["allowed_service_restarts"].append("auditd.service")
     changed = True
 pg = ls.setdefault("process_guard", {})
-if isinstance(pg.get("allowed_processes"), list) and "auditd" not in pg["allowed_processes"]:
-    pg["allowed_processes"].append("auditd")
-    changed = True
+if isinstance(pg.get("allowed_processes"), list):
+    for _proc in ("auditd", "chrome", "chromium", "chromium-browse", "firefox", "firefox-esr", "brave"):
+        if _proc not in pg["allowed_processes"]:
+            pg["allowed_processes"].append(_proc)
+            changed = True
 if "blocked_listening_ports" not in pg:
     pg["blocked_listening_ports"] = []
     changed = True
