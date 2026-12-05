@@ -2446,16 +2446,108 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
         self.assertIn("WEB FORENSIC TRIAGE SKILL", web_block)
         self.assertIn("<UNTRUSTED_REMOTE_DATA>", web_block)
 
-        # Verify Gemma Ollama distribution Modelfiles and OpenCode skill reference canonical installed path
+        # Verify Gemma Ollama distribution Modelfiles and OpenCode skills reference canonical installed path & full skill set
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         for rel in (
             "ollama/Modelfile.gemma4-fast",
             "ollama/Modelfile.gemma4-smart",
             "opencode/skills/sentinel-linux-knowledgebank/SKILL.md",
+            "opencode/skills/sentinel-knowledge-gap/SKILL.md",
         ):
             fp = repo_root / rel
             self.assertTrue(fp.is_file(), f"Missing packaged Gemma file: {rel}")
-            self.assertIn("/opt/sentinel-healer/knowledgebank", fp.read_text(encoding="utf-8"))
+            txt = fp.read_text(encoding="utf-8")
+            self.assertIn("/opt/sentinel-healer/knowledgebank", txt)
+        for mf_rel in ("ollama/Modelfile.gemma4-fast", "ollama/Modelfile.gemma4-smart"):
+            mf_txt = (repo_root / mf_rel).read_text(encoding="utf-8")
+            self.assertIn("NO-HALLUCINATION & KNOWLEDGE-GAP SKILL", mf_txt)
+            self.assertIn("USB, USBGUARD & STORAGE SKILL", mf_txt)
+            self.assertIn("NETWORKING, PORTS & FIREWALL SKILL", mf_txt)
+
+    def test_knowledge_gap_self_report_and_validator_hallucination_recording(self):
+        from sentinel_modules.knowledge_gap import read_knowledge_gaps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gaps_file = os.path.join(tmp, "knowledge_gaps.jsonl")
+            cfg = {
+                "global": {
+                    "state_file": os.path.join(tmp, "state.json"),
+                    "vault_dir": os.path.join(tmp, "vault"),
+                    "knowledge_gaps_file": gaps_file,
+                },
+                "ai_advisor": {
+                    "enabled": True,
+                    "provider": "ollama_only",
+                    "ollama_model": "gemma4-fast",
+                    "cloud_fallback_enabled": False,
+                    "auto_execute_advice": True,
+                    "auto_execute_max_risk": "high",
+                    "auto_execute_min_confidence": 0.70,
+                    "pending_advice_file": os.path.join(tmp, "pending.json"),
+                },
+            }
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+            advisor = self_healer.AIAdvisorEngine(executor, logger, cfg)
+
+            # 1) Self-reported knowledge gap (No-Hallucination Rule abstention)
+            anom_unknown = self_healer.Anomaly(
+                domain="local",
+                component="zfs:rpool",
+                severity=self_healer.Severity.HIGH,
+                code="ZFS_ARC_METADATA_MISMATCH",
+                description="Unknown ZFS ARC metadata fault",
+            )
+            self_report_reply = {
+                "root_cause": "Unfamiliar ZFS alert; refusing to guess.",
+                "confidence": 0.40,
+                "risk_level": "medium",
+                "diagnostic_commands": [],
+                "remediation_commands": [],
+                "suggested_config_rule": None,
+                "verdict": "suspicious",
+                "escalate_to_cloud": True,
+                "escalation_reason": "Unknown ZFS subsystem",
+                "knowledge_gap": {
+                    "topic": "zfs_storage",
+                    "what_was_unknown": "Safe ZFS ARC corruption diagnostics",
+                    "avoided_guess": "zpool scrub or systemctl restart",
+                    "recommended_skill_update": "Add ZFS read-only diagnostics to usb_and_storage",
+                },
+            }
+
+            # 2) Hallucinated command caught & blocked by validator
+            anom_usb = self_healer.Anomaly(
+                domain="local",
+                component="usb:058f:6366",
+                severity=self_healer.Severity.HIGH,
+                code="UNAUTHORIZED_USB_DEVICE",
+                description="Alcor Micro Multi Flash Reader",
+            )
+            hallucinated_reply = {
+                "root_cause": "USB device attached",
+                "confidence": 0.95,
+                "risk_level": "high",
+                "diagnostic_commands": [],
+                "remediation_commands": ["ufw deny 58f:6366/usb"],
+                "suggested_config_rule": None,
+                "verdict": "suspicious",
+                "escalate_to_cloud": False,
+                "escalation_reason": None,
+                "knowledge_gap": None,
+            }
+
+            with mock.patch.object(advisor, "_fetch_journald_lines", return_value=""), mock.patch.object(
+                advisor, "_consult_ollama", side_effect=[self_report_reply, hallucinated_reply]
+            ):
+                advisor.consult([anom_unknown, anom_usb])
+
+            gaps = read_knowledge_gaps(gaps_file=gaps_file)
+            sources = [g["source"] for g in gaps]
+            self.assertIn("self_reported_no_hallucination", sources)
+            self.assertIn("validator_blocked_command", sources)
+            self.assertTrue(any(g["topic"] == "zfs_storage" for g in gaps))
+            self.assertTrue(any("58f:6366/usb" in (g.get("attempted_action") or "") for g in gaps))
 
 
 if __name__ == "__main__":

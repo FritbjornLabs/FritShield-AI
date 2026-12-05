@@ -229,17 +229,23 @@ def build_local_advisor_skill_block(
     )
 
     # If no specific domain matched (e.g. generic call without anomaly_code/component),
-    # fall back to core guardrails + built-in summary so general queries remain well-informed.
-    domain_ids = [sid for sid in selected_ids if sid != "core_guardrails"]
+    # fall back to always-loaded guardrails + built-in summary so general queries remain well-informed.
+    always_set = {
+        str(entry.get("id", "")).strip()
+        for entry in manifest.get("skills", [])
+        if entry.get("always_load")
+    }
+    domain_ids = [sid for sid in selected_ids if sid not in always_set]
     if not domain_ids:
-        core_pack = skills.get("core_guardrails")
-        if core_pack:
-            return (
-                f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | kb={kb_dir}):\n"
-                f"{_format_skill_pack(core_pack, include_examples=False)}\n"
-                f"{LINUX_TRIAGE_SKILL}"
-            )
-        return LINUX_TRIAGE_SKILL
+        blocks = [
+            f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | packs={','.join(selected_ids)} | kb={kb_dir}):"
+        ]
+        for sid in selected_ids:
+            pack = skills.get(sid)
+            if pack:
+                blocks.append(_format_skill_pack(pack, include_examples=False))
+        blocks.append(LINUX_TRIAGE_SKILL)
+        return "\n\n".join(blocks)
 
     rendered_sections: List[str] = [
         f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | packs={','.join(selected_ids)} | kb={kb_dir}):"

@@ -125,19 +125,24 @@ fi
 check_file_match "OpenCode knowledgebank skill" \
     "${REPO_DIR}/opencode/skills/sentinel-linux-knowledgebank/SKILL.md" \
     "${HOME}/.config/opencode/skills/sentinel-linux-knowledgebank/SKILL.md" 0
+check_file_match "OpenCode knowledge-gap skill" \
+    "${REPO_DIR}/opencode/skills/sentinel-knowledge-gap/SKILL.md" \
+    "${HOME}/.config/opencode/skills/sentinel-knowledge-gap/SKILL.md" 0
 
 if command -v ollama >/dev/null 2>&1; then
-    if ollama show gemma4-fast --modelfile 2>/dev/null | grep -q "/opt/sentinel-healer/knowledgebank"; then
-        ok "Ollama gemma4-fast: embeds /opt/sentinel-healer/knowledgebank"
+    MF_FAST="$(ollama show gemma4-fast --modelfile 2>/dev/null || true)"
+    if printf "%s" "$MF_FAST" | grep -q "/opt/sentinel-healer/knowledgebank" && printf "%s" "$MF_FAST" | grep -q "NO-HALLUCINATION"; then
+        ok "Ollama gemma4-fast: packaged with full skill set + No-Hallucination rule"
     else
-        fail "Ollama gemma4-fast: missing /opt/sentinel-healer/knowledgebank in SYSTEM prompt"
+        fail "Ollama gemma4-fast: missing packaged skill set or No-Hallucination rule in SYSTEM prompt"
         NEED_INSTALL=1
     fi
-    if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "gemma4-smart:latest"; then
-        if ollama show gemma4-smart --modelfile 2>/dev/null | grep -q "/opt/sentinel-healer/knowledgebank"; then
-            ok "Ollama gemma4-smart: embeds /opt/sentinel-healer/knowledgebank"
+    if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qE "^gemma4-smart(:latest)?$"; then
+        MF_SMART="$(ollama show gemma4-smart --modelfile 2>/dev/null || true)"
+        if printf "%s" "$MF_SMART" | grep -q "/opt/sentinel-healer/knowledgebank" && printf "%s" "$MF_SMART" | grep -q "NO-HALLUCINATION"; then
+            ok "Ollama gemma4-smart: packaged with full skill set + No-Hallucination rule"
         else
-            fail "Ollama gemma4-smart: missing /opt/sentinel-healer/knowledgebank in SYSTEM prompt"
+            fail "Ollama gemma4-smart: missing packaged skill set or No-Hallucination rule in SYSTEM prompt"
             NEED_INSTALL=1
         fi
     fi
