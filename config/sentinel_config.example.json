@@ -8,6 +8,7 @@
     "state_file": "/var/lib/sentinel-healer/state.json",
     "baseline_storage_path": "/var/lib/sentinel-healer/sentinel_baseline.json",
     "forensic_ledger_path": "/var/lib/sentinel-healer/forensic_ledger.jsonl",
+    "knowledge_gaps_file": "/var/lib/sentinel-healer/knowledge_gaps.jsonl",
     "require_interactive_confirmation": true
   },
   "local_sentinel": {
@@ -298,7 +299,7 @@
     "provider": "ollama_first",
     "ollama_url": "http://127.0.0.1:11434/api/chat",
     "ollama_model": "gemma4-fast",
-    "ollama_num_ctx": 4096,
+    "ollama_num_ctx": 8192,
     "ollama_num_predict": 512,
     "cloud_fallback_enabled": true,
     "model": "gemini-3.1-flash-lite",

@@ -135,10 +135,13 @@ if "blocked_listening_ports" not in pg:
     pg["blocked_listening_ports"] = []
     changed = True
 
-# Upgrade AI Advisor timeout & low-VRAM Ollama model so local structured JSON never times out
+# Upgrade AI Advisor timeout, context budget, & low-VRAM Ollama model so packaged skills + structured JSON never truncate/timeout
 ai_cfg = live.setdefault("ai_advisor", {})
 if int(ai_cfg.get("timeout_seconds", 0) or 0) < 180:
     ai_cfg["timeout_seconds"] = 180
+    changed = True
+if int(ai_cfg.get("ollama_num_ctx", 0) or 0) < 8192:
+    ai_cfg["ollama_num_ctx"] = 8192
     changed = True
 if ai_cfg.get("ollama_model") == "gemma4-smart":
     vram_mib = None

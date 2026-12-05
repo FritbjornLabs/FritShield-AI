@@ -86,6 +86,7 @@ from sentinel_modules.security_utils import (
     wrap_untrusted_logs,
 )
 from sentinel_modules.triage_skill import build_local_advisor_skill_block
+from sentinel_modules.knowledge_gap import record_knowledge_gap
 
 # AI Advisor SDK imports (graceful fallback if SDK is absent)
 try:
@@ -336,6 +337,12 @@ if HAS_PYDANTIC:
         value: Optional[str] = Field(None, description="Suggested value or rule to append")
         description: Optional[str] = Field(None, description="Explanation of why this rule should be added")
 
+    class KnowledgeGapSchema(BaseModel):
+        topic: str = Field(..., description="Short topic or Linux subsystem where knowledge was missing")
+        what_was_unknown: str = Field(..., description="Exact command, flag, error, or config key that was uncertain")
+        avoided_guess: Optional[str] = Field(None, description="Guessed/hallucinated command or rule intentionally avoided")
+        recommended_skill_update: Optional[str] = Field(None, description="Concrete fact or rule to add to the Knowledgebank")
+
     class AIAdviceSchema(BaseModel):
         root_cause: str
         confidence: float
@@ -346,8 +353,12 @@ if HAS_PYDANTIC:
         verdict: Literal["benign_os_activity", "policy_drift", "suspicious", "malicious"] = "suspicious"
         escalate_to_cloud: bool = False
         escalation_reason: Optional[str] = None
+        knowledge_gap: Optional[KnowledgeGapSchema] = None
 else:
     class ConfigRuleSchema:  # type: ignore
+        pass
+
+    class KnowledgeGapSchema:  # type: ignore
         pass
 
     class AIAdviceSchema:  # type: ignore
@@ -2689,7 +2700,7 @@ class AIAdvisorEngine:
         self.provider = self.advisor_cfg.get("provider", "ollama_first")
         self.ollama_url = self.advisor_cfg.get("ollama_url", "http://127.0.0.1:11434/api/chat")
         self.ollama_model = self.advisor_cfg.get("ollama_model", "gemma4-fast")
-        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 4096))
+        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 8192))
         self.ollama_num_predict = int(self.advisor_cfg.get("ollama_num_predict", 512))
         self.cloud_fallback_enabled = bool(self.advisor_cfg.get("cloud_fallback_enabled", True))
 
@@ -3366,6 +3377,17 @@ class AIAdvisorEngine:
                         if not is_safe:
                             self.logger.warning(f"AI Advisor blocked unsafe auto-remediation command: {reason}")
                             executed_results.append({"command": cmd_str, "blocked": True, "reason": reason})
+                            record_knowledge_gap(
+                                topic=f"invalid_remediation:{code or comp}",
+                                what_was_unknown=f"Validator rejected command '{cmd_str}': {reason}",
+                                source="validator_blocked_command",
+                                model=model_used or self.ollama_model,
+                                anomaly_code=str(code),
+                                component=str(comp),
+                                attempted_action=cmd_str,
+                                recommended_skill_update=f"Clarify valid command syntax and subsystem rules for {code} ({comp}).",
+                                gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
+                            )
                             continue
                         norm_parts = cmd_parts[1:] if cmd_parts and cmd_parts[0] == "sudo" else cmd_parts
                         if (
@@ -3412,6 +3434,17 @@ class AIAdvisorEngine:
                     else:
                         self.logger.warning(f"AI Advisor blocked unsafe/invalid config rule: {cfg_msg}")
                         config_rule_result = {"applied": False, "blocked": True, "reason": cfg_msg}
+                        record_knowledge_gap(
+                            topic=f"invalid_config_rule:{sec}.{k}",
+                            what_was_unknown=f"Validator rejected config rule ({sec}.{k}={val!r}): {cfg_msg}",
+                            source="validator_blocked_config",
+                            model=model_used or self.ollama_model,
+                            anomaly_code=str(code),
+                            component=str(comp),
+                            attempted_action=f"{sec}.{k}={val!r}",
+                            recommended_skill_update=f"Document valid sentinel_config.json keys for {code} ({comp}).",
+                            gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
+                        )
 
                 if executed_results:
                     advice_record["execution_results"] = executed_results
@@ -3423,6 +3456,24 @@ class AIAdvisorEngine:
                 self.logger.info(
                     f"AI Advisor: Skipping autonomous execution for '{anomaly_key}' "
                     f"(confidence {adv_conf:.2f} < min {self.auto_execute_min_confidence:.2f}); queued as pending."
+                )
+
+            # Record any self-reported knowledge gap from the No-Hallucination Rule
+            kg = advice_dict.get("knowledge_gap") if isinstance(advice_dict, dict) else None
+            if isinstance(kg, dict) and (kg.get("topic") or kg.get("what_was_unknown")):
+                gap_path = record_knowledge_gap(
+                    topic=str(kg.get("topic") or f"unknown:{code}"),
+                    what_was_unknown=str(kg.get("what_was_unknown") or advice_dict.get("escalation_reason") or ""),
+                    source="self_reported_no_hallucination",
+                    model=model_used or self.ollama_model,
+                    anomaly_code=str(code),
+                    component=str(comp),
+                    avoided_guess=kg.get("avoided_guess"),
+                    recommended_skill_update=kg.get("recommended_skill_update"),
+                    gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
+                )
+                self.logger.info(
+                    f"[Knowledge Gap] Recorded self-reported gap '{kg.get('topic')}' for {anomaly_key} -> {gap_path}"
                 )
 
             self._append_pending_advice(advice_record)
