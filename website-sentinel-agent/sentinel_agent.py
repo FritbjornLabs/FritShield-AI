@@ -57,7 +57,7 @@ WEBSITE_SENTINEL_PROVIDER = os.environ.get("WEBSITE_SENTINEL_PROVIDER", "ollama_
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/chat").strip()
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4-fast").strip()
 OLLAMA_TIMEOUT = max(15, int(os.environ.get("OLLAMA_TIMEOUT", "180")))
-OLLAMA_NUM_CTX = max(2048, int(os.environ.get("OLLAMA_NUM_CTX", "4096")))
+OLLAMA_NUM_CTX = max(2048, int(os.environ.get("OLLAMA_NUM_CTX", "16384")))
 LOCAL_MIN_CONFIDENCE = float(os.environ.get("LOCAL_MIN_CONFIDENCE", "0.75"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-pro")
@@ -590,13 +590,21 @@ def _triage_file_with_ollama(
 
     skill_block = build_web_forensic_skill_block()
     is_static = _is_static_auto_baseline_candidate(norm_path)
+    # Keep prompt comfortably inside OLLAMA_NUM_CTX even for dense minified JS (~2.1 chars/token)
+    local_char_budget = max(2000, int((OLLAMA_NUM_CTX - 1400) * 2.1))
+    local_framed = framed_content
+    if len(local_framed) > local_char_budget:
+        local_framed = (
+            local_framed[:local_char_budget]
+            + f"\n... [LOCAL TRIAGE TRUNCATED AT {local_char_budget} CHARS FOR num_ctx={OLLAMA_NUM_CTX}] ...\n</UNTRUSTED_REMOTE_DATA>"
+        )
     prompt = (
         f"Perform local forensic triage on remote web file '{norm_path}' "
         f"(static_asset={is_static}, locked_000_200={is_locked}).\n"
         f"{skill_block}\n\n"
         "Respond strictly as JSON matching the required schema. Keep summary concise (<=160 chars) "
         "and avoid alarmist words when BENIGN.\n\n"
-        f"{framed_content}"
+        f"{local_framed}"
     )
 
     payload = {
@@ -643,7 +651,16 @@ def _triage_file_with_ollama(
             "summary": summary,
             "report": f"VERDICT: {verdict}\nSUMMARY: {summary}",
         }
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError):
+    except urllib.error.HTTPError as e:
+        err_detail = ""
+        try:
+            err_detail = e.read().decode("utf-8", errors="replace").strip()[:200]
+        except Exception:
+            pass
+        print(f"[WARN] Local Ollama ({OLLAMA_MODEL}) HTTP {e.code} for '{norm_path}': {err_detail or e.reason}")
+        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError) as e:
+        print(f"[WARN] Local Ollama ({OLLAMA_MODEL}) triage failed for '{norm_path}': {type(e).__name__}: {str(e)[:180]}")
         return None
 
 
