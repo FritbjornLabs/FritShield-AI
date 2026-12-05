@@ -98,6 +98,51 @@ else
     NEED_INSTALL=1
 fi
 
+if [ -d /opt/sentinel-healer/knowledgebank ]; then
+    if diff -rq "${REPO_DIR}/knowledgebank" /opt/sentinel-healer/knowledgebank >/dev/null 2>&1; then
+        ok "knowledgebank/: matches repo"
+    else
+        fail "knowledgebank/: differs from repo (/opt/sentinel-healer/knowledgebank)"
+        NEED_INSTALL=1
+    fi
+else
+    fail "knowledgebank/: missing at /opt/sentinel-healer/knowledgebank"
+    NEED_INSTALL=1
+fi
+
+if [ -d /opt/sentinel-healer/ollama ]; then
+    if diff -rq "${REPO_DIR}/ollama" /opt/sentinel-healer/ollama >/dev/null 2>&1; then
+        ok "ollama/ Modelfiles: matches repo"
+    else
+        fail "ollama/ Modelfiles: differs from repo (/opt/sentinel-healer/ollama)"
+        NEED_INSTALL=1
+    fi
+else
+    fail "ollama/ Modelfiles: missing at /opt/sentinel-healer/ollama"
+    NEED_INSTALL=1
+fi
+
+check_file_match "OpenCode knowledgebank skill" \
+    "${REPO_DIR}/opencode/skills/sentinel-linux-knowledgebank/SKILL.md" \
+    "${HOME}/.config/opencode/skills/sentinel-linux-knowledgebank/SKILL.md" 0
+
+if command -v ollama >/dev/null 2>&1; then
+    if ollama show gemma4-fast --modelfile 2>/dev/null | grep -q "/opt/sentinel-healer/knowledgebank"; then
+        ok "Ollama gemma4-fast: embeds /opt/sentinel-healer/knowledgebank"
+    else
+        fail "Ollama gemma4-fast: missing /opt/sentinel-healer/knowledgebank in SYSTEM prompt"
+        NEED_INSTALL=1
+    fi
+    if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "gemma4-smart:latest"; then
+        if ollama show gemma4-smart --modelfile 2>/dev/null | grep -q "/opt/sentinel-healer/knowledgebank"; then
+            ok "Ollama gemma4-smart: embeds /opt/sentinel-healer/knowledgebank"
+        else
+            fail "Ollama gemma4-smart: missing /opt/sentinel-healer/knowledgebank in SYSTEM prompt"
+            NEED_INSTALL=1
+        fi
+    fi
+fi
+
 if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
     ok "sentinel-healer.service: active (running)"
 else

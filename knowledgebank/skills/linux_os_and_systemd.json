@@ -1,0 +1,62 @@
+{
+  "id": "linux_os_and_systemd",
+  "version": "2.0.0",
+  "title": "Ubuntu 24.04 OS Activity, Systemd, File Integrity & Disk Hygiene",
+  "prompt_block": "LINUX OS, SYSTEMD & FILE INTEGRITY SKILL (v2.0):\n1. BENIGN UBUNTU 24.04 ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false):\n   - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files during Snap refreshes.\n   - apt/dpkg/unattended-upgrades/apt-key creating temp scripts in /tmp/apt-key-gpghome.*/gpg.*.sh or .dpkg-new/.dpkg-tmp files.\n   - clamav/clamd writing /tmp/clamav-*.tmp owned by clamav.\n   - auditd kernel path '/(null)' (anonymous unlink/rename artifact, not a literal file).\n2. SERVICE RECOVERY (SERVICE_NOT_ACTIVE):\n   - Recover inactive critical services (ssh.service, ufw.service, clamav-daemon.service, clamav-freshclam.service, auditd.service, usbguard.service) with 'systemctl start <unit>' or 'systemctl restart <unit>' -> verdict='policy_drift', escalate_to_cloud=false.\n   - Never emit systemctl stop/disable/mask.\n3. REAL FILE/PERSISTENCE THREATS (verdict='suspicious' or 'malicious', escalate_to_cloud=true):\n   - Non-package edits to /etc/ssh/sshd_config, /etc/sudoers, /etc/crontab, /etc/cron.d/*, /etc/ld.so.preload, /etc/shadow, or authorized_keys.\n   - New /etc/systemd/system/*.service running scripts from /tmp, /var/tmp, /dev/shm, or curl|sh.\n   - Monitored config replaced with symlink (FILE_REPLACED_WITH_SYMLINK) or deleted (MONITORED_FILE_DELETED).\n4. DISK HYGIENE (HIGH_DISK_USAGE):\n   - Safe cleanup: 'journalctl --vacuum-time=7d', 'journalctl --vacuum-size=500M', 'apt-get clean', 'apt-get autoremove -y' -> verdict='policy_drift'.",
+  "valid_commands": [
+    "systemctl status <unit> --no-pager",
+    "systemctl start <unit>",
+    "systemctl restart <unit>",
+    "systemctl reset-failed <unit>",
+    "journalctl -u <unit> -n 30 --no-pager",
+    "journalctl --vacuum-time=7d",
+    "journalctl --vacuum-size=500M",
+    "apt-get clean",
+    "chmod 600 </abs/path>",
+    "augenrules --load"
+  ],
+  "valid_config_rules": [],
+  "never_do": [
+    "Never flag snapd snap-*.mount or snap.*.service refreshes as malicious persistence.",
+    "Never treat auditd '/(null)' as a real file path.",
+    "Never emit systemctl stop, disable, or mask.",
+    "Never chmod 000 on system files outside /tmp, /var/tmp, /dev/shm, or quarantine."
+  ],
+  "few_shot_examples": [
+    {
+      "scenario": "UNAUTHORIZED_PERSISTENCE_FILE_CREATED on /etc/systemd/system/snap-firefox-5123.mount created by /usr/lib/snapd/snapd (uid=0)",
+      "output": {
+        "root_cause": "Routine Ubuntu snapd package refresh creating a squashfs mount unit for Firefox snap.",
+        "confidence": 0.96,
+        "risk_level": "low",
+        "verdict": "benign_os_activity",
+        "diagnostic_commands": [
+          "systemctl status snap-firefox-5123.mount --no-pager"
+        ],
+        "remediation_commands": [],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": false,
+        "escalation_reason": null
+      }
+    },
+    {
+      "scenario": "HIGH_DISK_USAGE on / (89% full) with 2.1G systemd journal and apt cache",
+      "output": {
+        "root_cause": "Root filesystem exceeded disk threshold due to accumulated systemd journal logs and apt package cache.",
+        "confidence": 0.92,
+        "risk_level": "medium",
+        "verdict": "policy_drift",
+        "diagnostic_commands": [
+          "df -h"
+        ],
+        "remediation_commands": [
+          "journalctl --vacuum-size=500M",
+          "apt-get clean"
+        ],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": false,
+        "escalation_reason": null
+      }
+    }
+  ]
+}

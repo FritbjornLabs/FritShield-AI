@@ -38,11 +38,25 @@ install -m 755 "${SCRIPT_DIR}/self_healer.py" /usr/local/bin/sentinel-healer
 mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer
 chmod 700 /var/lib/sentinel-healer
 
-# Install bundled modular security & automation engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel, Telegram Channel Admin)
+# Install bundled modular security & automation engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel, Telegram Channel Admin, Triage Skill Loader)
 rm -rf /opt/sentinel-healer/sentinel_modules
 cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
 chown -R root:root /opt/sentinel-healer/sentinel_modules
-chmod -R go-w /opt/sentinel-healer/sentinel_modules
+chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
+
+# Install canonical Gemma Linux Knowledgebank & Ollama Modelfiles (readable by both root sentinel-healer and non-root Gemma/OpenCode/agent-hands sessions)
+if [ -d "${SCRIPT_DIR}/knowledgebank" ]; then
+    rm -rf /opt/sentinel-healer/knowledgebank
+    cp -R "${SCRIPT_DIR}/knowledgebank" /opt/sentinel-healer/knowledgebank
+    chown -R root:root /opt/sentinel-healer/knowledgebank
+    chmod -R go-w,a+rX /opt/sentinel-healer/knowledgebank
+fi
+if [ -d "${SCRIPT_DIR}/ollama" ]; then
+    rm -rf /opt/sentinel-healer/ollama
+    cp -R "${SCRIPT_DIR}/ollama" /opt/sentinel-healer/ollama
+    chown -R root:root /opt/sentinel-healer/ollama
+    chmod -R go-w,a+rX /opt/sentinel-healer/ollama
+fi
 chmod 750 /etc/sentinel-healer
 
 # Deploy Kernel EDR auditd rules out of the box
@@ -194,15 +208,36 @@ exec /opt/sentinel-healer/venv/bin/python /opt/sentinel-healer/agent_hands.py "$
 WRAP
 chmod 755 /usr/local/bin/agent-hands
 
-mkdir -p "${TARGET_HOME}/.config/opencode/tools"
+mkdir -p "${TARGET_HOME}/.config/opencode/tools" "${TARGET_HOME}/.config/opencode/skills"
 [ -f "${SCRIPT_DIR}/opencode/opencode.json" ] && cp "${SCRIPT_DIR}/opencode/opencode.json" "${TARGET_HOME}/.config/opencode/opencode.json"
 [ -f "${SCRIPT_DIR}/opencode/tools/agent_hands.ts" ] && cp "${SCRIPT_DIR}/opencode/tools/agent_hands.ts" "${TARGET_HOME}/.config/opencode/tools/agent_hands.ts"
+if [ -d "${SCRIPT_DIR}/opencode/skills" ]; then
+    for skill_dir in "${SCRIPT_DIR}/opencode/skills"/*; do
+        [ -d "$skill_dir" ] || continue
+        skill_name="$(basename "$skill_dir")"
+        rm -rf "${TARGET_HOME}/.config/opencode/skills/${skill_name}"
+        cp -R "$skill_dir" "${TARGET_HOME}/.config/opencode/skills/${skill_name}"
+    done
+fi
 if [ -f "${SCRIPT_DIR}/AGENTS.md" ]; then
     [ -f "${TARGET_HOME}/AGENTS.md" ] && cp "${TARGET_HOME}/AGENTS.md" "${TARGET_HOME}/AGENTS.md.bak"
     cp "${SCRIPT_DIR}/AGENTS.md" "${TARGET_HOME}/AGENTS.md"
 fi
 chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.config/opencode"
 [ -f "${TARGET_HOME}/AGENTS.md" ] && chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/AGENTS.md"
+
+# Rebuild installed Ollama Gemma distribution profiles so they embed the updated system rules & /opt/sentinel-healer/knowledgebank path
+if command -v ollama >/dev/null 2>&1 && [ -d /opt/sentinel-healer/ollama ]; then
+    INSTALLED_OLLAMA_MODELS="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' || true)"
+    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e2b"; then
+        echo "Updating Ollama distribution profile: gemma4-fast..."
+        ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast >/dev/null 2>&1 || echo "Note: Could not rebuild gemma4-fast (is ollama.service running?)."
+    fi
+    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e4b"; then
+        echo "Updating Ollama distribution profile: gemma4-smart..."
+        ollama create gemma4-smart -f /opt/sentinel-healer/ollama/Modelfile.gemma4-smart >/dev/null 2>&1 || echo "Note: Could not rebuild gemma4-smart (is ollama.service running?)."
+    fi
+fi
 
 BASHRC="${TARGET_HOME}/.bashrc"
 if ! grep -q "sentinel-stack aliases" "$BASHRC" 2>/dev/null; then
