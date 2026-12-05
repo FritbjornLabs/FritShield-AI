@@ -1,0 +1,68 @@
+{
+  "id": "networking_and_ports",
+  "version": "2.0.0",
+  "title": "Linux Networking, Ports, Ephemeral UDP, UFW, iptables & Sysctl",
+  "prompt_block": "NETWORKING, PORTS & FIREWALL SKILL (v2.0):\n1. EPHEMERAL UDP RULE: Linux ephemeral ports are 32768-60999. Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave, msedge) and desktop apps routinely bind random UDP ports >=32768 for QUIC/WebRTC/mDNS.\n   -> Classify as verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false. NEVER kill the browser and NEVER add random ephemeral UDP ports to blocked_listening_ports. Optionally suggest section='local_sentinel.process_guard', key='allowed_processes', value='<process_name>'.\n2. FIXED LISTENING PORTS (UNAUTHORIZED_LISTENING_PORT):\n   - Check bind_address (127.0.0.1/::1 is loopback-only; 0.0.0.0/:: is exposed) and ufw_already_denied (if true, DO NOT repeat ufw deny).\n   - Legitimate local-only fixed port: emit ['ufw deny <port>/<proto>'] (unless already denied) + suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.\n   - Legitimate service to permit: remediation_commands=[] + suggested_config_rule section='local_sentinel.process_guard', key='allowed_listening_ports', value=<int_port>.\n   - Unknown/malicious binary (e.g., from /tmp or /dev/shm): verdict='malicious', remediation_commands=['ufw deny <port>/<proto>', 'kill -15 <pid>'], escalate_to_cloud=true.\n3. EXACT UFW SYNTAX: Always 'ufw deny <port>/<proto>' (e.g. 'ufw deny 27036/udp') or 'ufw insert 1 deny from <ip> to any port 22 proto tcp'. NEVER 'ufw deny udp 27036' and NEVER pass iptables flags (--dport, -j) to ufw.\n4. FIREWALL / INTERFACES / SYSCTL:\n   - UFW_INACTIVE -> ['ufw enable']; UFW_DEFAULT_INCOMING_NOT_DENIED -> ['ufw default deny incoming'].\n   - INSECURE_SYSCTL_SETTING -> ['sysctl -w <param>=<expected>'] (verdict='policy_drift').\n   - UNAUTHORIZED_NETWORK_INTERFACE: legitimate VPN/LAN (tailscale0, enp*) -> allow via local_sentinel.network_perimeter.allowed_interfaces; rogue usb*/enx*/bnep* tether -> ['ip link set <iface> down'], escalate_to_cloud=true.",
+  "valid_commands": [
+    "ss -tulnp",
+    "ip -br addr",
+    "ufw status verbose",
+    "ufw enable",
+    "ufw default deny incoming",
+    "ufw deny <port>/<proto>",
+    "ufw insert 1 deny from <ip> to any port <port> proto <proto>",
+    "iptables -I INPUT -p <proto> --dport <port> -j DROP",
+    "ip link set <iface> down",
+    "sysctl -w <param>=<value>"
+  ],
+  "valid_config_rules": [
+    {
+      "section": "local_sentinel.process_guard",
+      "key": "allowed_processes",
+      "value_format": "<process_name>"
+    },
+    {
+      "section": "local_sentinel.process_guard",
+      "key": "allowed_listening_ports",
+      "value_format": "<int_port>"
+    },
+    {
+      "section": "local_sentinel.process_guard",
+      "key": "blocked_listening_ports",
+      "value_format": "<proto>:<fixed_port>"
+    },
+    {
+      "section": "local_sentinel.network_perimeter",
+      "key": "allowed_interfaces",
+      "value_format": "<iface_name>"
+    }
+  ],
+  "never_do": [
+    "Never emit 'ufw deny udp 27036' (must be 'ufw deny 27036/udp').",
+    "Never kill legitimate browsers or spam blocked_listening_ports with random ephemeral UDP ports >=32768.",
+    "Never repeat 'ufw deny' when ufw_already_denied is true."
+  ],
+  "few_shot_examples": [
+    {
+      "scenario": "UNAUTHORIZED_LISTENING_PORT port:udp:54095 bound by /opt/google/chrome/chrome (pid=722171, bind=0.0.0.0:54095)",
+      "output": {
+        "root_cause": "Google Chrome opened a routine ephemeral UDP socket (>=32768) for QUIC/WebRTC/mDNS traffic.",
+        "confidence": 0.97,
+        "risk_level": "low",
+        "verdict": "benign_os_activity",
+        "diagnostic_commands": [
+          "ss -tulnp"
+        ],
+        "remediation_commands": [],
+        "suggested_config_rule": {
+          "section": "local_sentinel.process_guard",
+          "key": "allowed_processes",
+          "value": "chrome",
+          "description": "Allow Google Chrome desktop browser ephemeral UDP sockets."
+        },
+        "escalate_to_cloud": false,
+        "escalation_reason": null
+      }
+    }
+  ]
+}

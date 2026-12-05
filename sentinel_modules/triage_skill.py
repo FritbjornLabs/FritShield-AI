@@ -1,37 +1,47 @@
 """
-Packaged Local AI Triage Skill for Sentinel Stack (Ollama / Gemma 4).
+Packaged Local AI Triage Skill & Domain-Routed Knowledgebank Loader for Sentinel Stack (Ollama / Gemma 4).
 
-Provides concise, versioned Linux systems administration and web-forensics knowledge
-injected into local Ollama prompts so the local model accurately recognizes routine
-OS/package/desktop activity, avoids destructive false-positive actions, and escalates
-to cloud Gemini ONLY when there is a logical security reason.
+Resolves the bundled Linux Knowledgebank automatically across:
+  1. SENTINEL_KNOWLEDGEBANK_DIR (explicit env override)
+  2. <repo_or_install_root>/knowledgebank  (e.g. git clone or /opt/sentinel-healer/knowledgebank)
+  3. /opt/sentinel-healer/knowledgebank    (canonical installed system path)
+
+Routes each anomaly or forensic audit to only the relevant compact JSON skill pack(s)
+plus core guardrails so local Gemma models stay accurate inside tight context windows
+(e.g. num_ctx=4096) without cross-subsystem hallucinations.
 """
 
 from __future__ import annotations
 
-SKILL_VERSION = "1.0.0"
+import json
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
+SKILL_VERSION = "2.0.0"
+CANONICAL_INSTALLED_KB_DIR = Path("/opt/sentinel-healer/knowledgebank")
+
+# Built-in fallback strings (used only if external knowledgebank/ files are unavailable)
 LINUX_TRIAGE_SKILL = (
-    "LINUX OPS & SECURITY TRIAGE SKILL (v1.0):\n"
-    "1. NORMAL LINUX OS & DESKTOP ACTIVITY (classify verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false):\n"
-    "   - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files during Snap refreshes.\n"
+    "LINUX OPS & SECURITY TRIAGE SKILL (v2.0):\n"
+    "1. SUBSYSTEM BOUNDARIES: Never mix subsystems. Use ufw/iptables/ip ONLY for network ports/IPs/interfaces, "
+    "usbguard ONLY for USB devices, systemctl ONLY for systemd units, kill ONLY for malicious PIDs, "
+    "and clamdscan ONLY with an explicit /absolute/path. Never emit shell pipes (|), &&, or ;.\n"
+    "2. NORMAL LINUX OS & DESKTOP ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false):\n"
+    "   - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files.\n"
     "   - apt/dpkg/unattended-upgrades/apt-key creating temp scripts under /tmp/apt-key-gpghome.*/gpg.*.sh or .dpkg-new/.dpkg-tmp staging files.\n"
     "   - clamav/clamd staging files under /tmp/clamav-*.tmp owned by user clamav.\n"
     "   - Linux auditd path '/(null)' (kernel unlink/rename artifact, not a literal file).\n"
-    "   - Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave) or known desktop apps binding high ephemeral UDP ports (>=32768) for QUIC/WebRTC/mDNS. "
-    "NEVER kill a legitimate browser or spam blocked_listening_ports with random ephemeral UDP ports; instead leave remediation_commands=[] and optionally suggest adding the browser process name to local_sentinel.process_guard.allowed_processes.\n"
-    "2. REAL THREATS (verdict='suspicious' or 'malicious'):\n"
-    "   - Unknown ELF binaries or scripts dropped/executed in /tmp, /var/tmp, /dev/shm, or fileless memfd: execution.\n"
-    "   - Reverse shells / download cradles (curl|sh, wget|sh, base64 -d|sh, nc -e, /dev/tcp/, python socket/pty one-liners).\n"
-    "   - Unauthorized changes to /etc/ssh/sshd_config, /etc/sudoers, /etc/shadow, /etc/passwd, /etc/ld.so.preload, or authorized_keys by non-package-manager processes.\n"
-    "   - Unrecognized binaries or scripts from user-writable/temp paths listening on non-loopback ports.\n"
-    "3. CLOUD ESCALATION DISCIPLINE:\n"
-    "   - Resolve routine OS activity and clear policy drift locally at $0.00 (escalate_to_cloud=false).\n"
-    "   - Set escalate_to_cloud=true ONLY when there is a logical security reason (genuine suspicious/malicious indicators or ambiguous high-risk telemetry needing cloud verification)."
+    "   - Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave) binding high ephemeral UDP ports (>=32768) for QUIC/WebRTC/mDNS.\n"
+    "3. USB PERIPHERALS: USB VID:PIDs belong ONLY in local_sentinel.peripherals.allowed_usb_ids, NEVER in ufw or blocked_listening_ports.\n"
+    "4. REAL THREATS (verdict='suspicious' or 'malicious', escalate_to_cloud=true):\n"
+    "   - Unknown ELF binaries/scripts in /tmp, /var/tmp, /dev/shm, or fileless memfd: execution; reverse shells; unauthorized edits to sshd_config/sudoers/authorized_keys/ld.so.preload; unexpected USB HID keyboards (03:01:01).\n"
+    "5. CLOUD ESCALATION DISCIPLINE: Resolve routine OS activity and clear policy drift locally at $0.00 (escalate_to_cloud=false); escalate ONLY for a genuine security reason."
 )
 
 WEB_FORENSIC_TRIAGE_SKILL = (
-    "WEB FORENSIC TRIAGE SKILL (v1.0):\n"
+    "WEB FORENSIC TRIAGE SKILL (v2.0):\n"
     "1. BENIGN WEBSITE UPDATES (verdict='BENIGN', needs_cloud_escalation=false):\n"
     "   - Normal edits to static HTML/CSS/JS/SVG/JSON pages (documentation, landing pages, styles, navigation links, Google Fonts, standard relative assets).\n"
     "   - Plain text/code examples inside <pre>/<code> documentation tags (these are displayed docs, not executable webshells).\n"
@@ -46,11 +56,225 @@ WEB_FORENSIC_TRIAGE_SKILL = (
 )
 
 
-def build_local_advisor_skill_block() -> str:
-    """Returns the packaged Linux triage skill text injected into AIAdvisorEngine prompts."""
-    return LINUX_TRIAGE_SKILL
+def resolve_knowledgebank_dir() -> Optional[Path]:
+    """
+    Finds the installed or repository Sentinel Linux Knowledgebank directory.
+    Returns the Path containing manifest.json, or None if not installed.
+    """
+    candidates: List[Path] = []
+    env_override = os.environ.get("SENTINEL_KNOWLEDGEBANK_DIR", "").strip()
+    if env_override:
+        candidates.append(Path(env_override).expanduser())
+
+    # Works identically for a git checkout (<repo>/knowledgebank)
+    # and a live system install (/opt/sentinel-healer/knowledgebank)
+    pkg_parent = Path(__file__).resolve().parent.parent
+    candidates.append(pkg_parent / "knowledgebank")
+    candidates.append(CANONICAL_INSTALLED_KB_DIR)
+
+    seen = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if (resolved / "manifest.json").is_file():
+            return resolved
+    return None
 
 
-def build_web_forensic_skill_block() -> str:
-    """Returns the packaged web-forensics skill text injected into Website Sentinel local triage."""
+@lru_cache(maxsize=8)
+def _load_manifest_and_skills(kb_dir_str: str) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    kb_dir = Path(kb_dir_str)
+    manifest = json.loads((kb_dir / "manifest.json").read_text(encoding="utf-8"))
+    skills: Dict[str, Dict[str, Any]] = {}
+    for entry in manifest.get("skills", []):
+        skill_id = str(entry.get("id", "")).strip()
+        rel_file = str(entry.get("file", "")).strip()
+        if not skill_id or not rel_file:
+            continue
+        skill_path = kb_dir / rel_file
+        if skill_path.is_file():
+            skills[skill_id] = json.loads(skill_path.read_text(encoding="utf-8"))
+    return manifest, skills
+
+
+def clear_knowledgebank_cache() -> None:
+    """Clears the in-process cached manifest/skill packs (useful in tests or hot reload)."""
+    _load_manifest_and_skills.cache_clear()
+
+
+def get_knowledgebank_info() -> Dict[str, Any]:
+    """Returns metadata describing the active Knowledgebank location and loaded packs."""
+    kb_dir = resolve_knowledgebank_dir()
+    if kb_dir is None:
+        return {
+            "available": False,
+            "path": None,
+            "schema_version": SKILL_VERSION,
+            "skills": [],
+            "drills": [],
+        }
+    try:
+        manifest, skills = _load_manifest_and_skills(str(kb_dir))
+        return {
+            "available": True,
+            "path": str(kb_dir),
+            "schema_version": str(manifest.get("schema_version", SKILL_VERSION)),
+            "skills": sorted(skills.keys()),
+            "drills": [str(kb_dir / d) for d in manifest.get("drills", [])],
+        }
+    except Exception:
+        return {
+            "available": False,
+            "path": str(kb_dir),
+            "schema_version": SKILL_VERSION,
+            "skills": [],
+            "drills": [],
+        }
+
+
+def _select_skill_ids(
+    manifest: Dict[str, Any],
+    anomaly_code: str = "",
+    component: str = "",
+    text: str = "",
+    max_domain_packs: int = 2,
+) -> List[str]:
+    code_norm = (anomaly_code or "").strip().upper()
+    comp_norm = (component or "").strip().lower()
+    text_norm = f"{code_norm} {comp_norm} {text or ''}".lower()
+
+    always_ids: List[str] = []
+    scored: List[Tuple[int, str]] = []
+
+    for entry in manifest.get("skills", []):
+        sid = str(entry.get("id", "")).strip()
+        if not sid:
+            continue
+        if entry.get("always_load"):
+            always_ids.append(sid)
+            continue
+        # Exclude web_forensics from local host triage unless explicitly matched
+        routes = entry.get("routes", {}) or {}
+        score = 0
+        codes = [str(c).upper() for c in routes.get("anomaly_codes", [])]
+        if code_norm and code_norm in codes:
+            score += 100
+        prefixes = [str(p).lower() for p in routes.get("component_prefixes", [])]
+        if comp_norm and any(comp_norm.startswith(p) for p in prefixes):
+            score += 50
+        keywords = [str(k).lower() for k in routes.get("keywords", [])]
+        for kw in keywords:
+            if kw and kw in text_norm:
+                score += 10
+        if score > 0:
+            scored.append((score, sid))
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    selected = list(always_ids)
+    for _, sid in scored[:max_domain_packs]:
+        if sid not in selected:
+            selected.append(sid)
+    return selected
+
+
+def _format_skill_pack(pack: Dict[str, Any], include_examples: bool = True, max_examples: int = 1) -> str:
+    parts: List[str] = []
+    block = str(pack.get("prompt_block", "")).strip()
+    if block:
+        parts.append(block)
+    never_do = pack.get("never_do") or []
+    if never_do:
+        parts.append("STRICT NEVER-DO: " + " ".join(str(x).strip() for x in never_do))
+    examples = pack.get("few_shot_examples") or []
+    if include_examples and examples:
+        for ex in examples[:max_examples]:
+            scen = str(ex.get("scenario", "")).strip()
+            out = ex.get("output")
+            if scen and isinstance(out, dict):
+                compact_json = json.dumps(out, separators=(",", ":"), ensure_ascii=True)
+                parts.append(f"EXAMPLE ({scen}) -> {compact_json}")
+    return "\n".join(parts)
+
+
+def build_local_advisor_skill_block(
+    anomaly_code: str = "",
+    component: str = "",
+    text: str = "",
+    include_examples: bool = True,
+) -> str:
+    """
+    Returns the domain-routed Linux triage skill block injected into AIAdvisorEngine prompts.
+    Falls back cleanly to LINUX_TRIAGE_SKILL if the external knowledgebank is absent.
+    """
+    kb_dir = resolve_knowledgebank_dir()
+    if kb_dir is None:
+        return LINUX_TRIAGE_SKILL
+
+    try:
+        manifest, skills = _load_manifest_and_skills(str(kb_dir))
+    except Exception:
+        return LINUX_TRIAGE_SKILL
+
+    selected_ids = _select_skill_ids(
+        manifest,
+        anomaly_code=anomaly_code,
+        component=component,
+        text=text,
+        max_domain_packs=2,
+    )
+
+    # If no specific domain matched (e.g. generic call without anomaly_code/component),
+    # fall back to core guardrails + built-in summary so general queries remain well-informed.
+    domain_ids = [sid for sid in selected_ids if sid != "core_guardrails"]
+    if not domain_ids:
+        core_pack = skills.get("core_guardrails")
+        if core_pack:
+            return (
+                f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | kb={kb_dir}):\n"
+                f"{_format_skill_pack(core_pack, include_examples=False)}\n"
+                f"{LINUX_TRIAGE_SKILL}"
+            )
+        return LINUX_TRIAGE_SKILL
+
+    rendered_sections: List[str] = [
+        f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | packs={','.join(selected_ids)} | kb={kb_dir}):"
+    ]
+    for sid in selected_ids:
+        pack = skills.get(sid)
+        if not pack:
+            continue
+        rendered_sections.append(
+            _format_skill_pack(
+                pack,
+                include_examples=(include_examples and sid != "core_guardrails"),
+                max_examples=1,
+            )
+        )
+    return "\n\n".join(rendered_sections)
+
+
+def build_web_forensic_skill_block(include_examples: bool = True) -> str:
+    """
+    Returns the packaged web-forensics skill block injected into Website Sentinel local triage.
+    Loads knowledgebank/skills/web_forensics.json when available, falling back cleanly.
+    """
+    kb_dir = resolve_knowledgebank_dir()
+    if kb_dir is None:
+        return WEB_FORENSIC_TRIAGE_SKILL
+
+    try:
+        _, skills = _load_manifest_and_skills(str(kb_dir))
+        pack = skills.get("web_forensics")
+        if pack:
+            return (
+                f"WEB FORENSIC TRIAGE SKILL (v{SKILL_VERSION} | kb={kb_dir}):\n"
+                f"{_format_skill_pack(pack, include_examples=include_examples, max_examples=1)}"
+            )
+    except Exception:
+        pass
     return WEB_FORENSIC_TRIAGE_SKILL

@@ -2396,6 +2396,67 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
             if injected:
                 sys.modules.pop("paramiko", None)
 
+    def test_knowledgebank_domain_routing_and_gemma_packaging(self):
+        import pathlib
+        from sentinel_modules import triage_skill
+
+        triage_skill.clear_knowledgebank_cache()
+        kb_dir = triage_skill.resolve_knowledgebank_dir()
+        self.assertIsNotNone(kb_dir)
+        info = triage_skill.get_knowledgebank_info()
+        self.assertTrue(info["available"])
+        self.assertIn("core_guardrails", info["skills"])
+        self.assertIn("usb_and_storage", info["skills"])
+        self.assertIn("networking_and_ports", info["skills"])
+        self.assertIn("linux_os_and_systemd", info["skills"])
+        self.assertIn("processes_edr_and_malware", info["skills"])
+        self.assertIn("web_forensics", info["skills"])
+        self.assertTrue(info["drills"])
+
+        # USB alert routes strictly to core_guardrails + usb_and_storage (no network port confusion)
+        usb_block = triage_skill.build_local_advisor_skill_block(
+            anomaly_code="UNAUTHORIZED_USB_DEVICE",
+            component="usb:0781:55a5",
+            text="SanDisk Corp. Cruzer U",
+        )
+        self.assertIn("LINUX OPS & SECURITY TRIAGE SKILL", usb_block)
+        self.assertIn("usb_and_storage", usb_block)
+        self.assertIn("local_sentinel.peripherals", usb_block)
+        self.assertNotIn("NETWORKING, PORTS & FIREWALL SKILL", usb_block)
+
+        # Port alert routes to networking_and_ports
+        net_block = triage_skill.build_local_advisor_skill_block(
+            anomaly_code="UNAUTHORIZED_LISTENING_PORT",
+            component="port:udp:54095",
+            text="Chrome ephemeral UDP socket",
+        )
+        self.assertIn("networking_and_ports", net_block)
+        self.assertIn("32768-60999", net_block)
+
+        # EDR alert routes to processes_edr_and_malware
+        edr_block = triage_skill.build_local_advisor_skill_block(
+            anomaly_code="FILELESS_MEMFD_PROCESS_DETECTED",
+            component="pid:55120",
+            text="memfd payload",
+        )
+        self.assertIn("processes_edr_and_malware", edr_block)
+
+        # Web forensics block loads from knowledgebank
+        web_block = triage_skill.build_web_forensic_skill_block()
+        self.assertIn("WEB FORENSIC TRIAGE SKILL", web_block)
+        self.assertIn("<UNTRUSTED_REMOTE_DATA>", web_block)
+
+        # Verify Gemma Ollama distribution Modelfiles and OpenCode skill reference canonical installed path
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        for rel in (
+            "ollama/Modelfile.gemma4-fast",
+            "ollama/Modelfile.gemma4-smart",
+            "opencode/skills/sentinel-linux-knowledgebank/SKILL.md",
+        ):
+            fp = repo_root / rel
+            self.assertTrue(fp.is_file(), f"Missing packaged Gemma file: {rel}")
+            self.assertIn("/opt/sentinel-healer/knowledgebank", fp.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
