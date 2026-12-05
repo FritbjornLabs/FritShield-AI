@@ -8,8 +8,19 @@ While Sentinel Stack already delivers broad autonomous endpoint and perimeter pr
 
 ---
 
+## Third-Party Non-Affiliation & Disclaimer
+
+Fritbjörn Labs and MindHive Systems are independent projects and are **not** affiliated with, endorsed by, sponsored by, or officially associated with **Google** (including **Gemini** and **Gemma**), **Ollama**, any **CLI** tools or vendors, or any other third-party entity, software project, model, or service.
+
+All third-party trademarks, trade names, and logos belong to their respective owners. References to third-party tools, models, or services describe compatibility or user-configured integrations only and do not imply any partnership, sponsorship, or warranty by those third parties.
+
+If you download, clone, build, or run this repository, you do so at your own risk and are responsible for complying with all applicable third-party licenses, terms, and local laws. This software is provided **"AS IS"**, without warranties or conditions of any kind, either express or implied.
+
+---
+
 ## Table of Contents
 
+0. [Third-Party Non-Affiliation & Disclaimer](#third-party-non-affiliation--disclaimer)
 1. [System Requirements](#system-requirements)
    - [Operating System & Kernel](#operating-system--kernel)
    - [Hardware Tiers (CPU, RAM, GPU, Storage)](#hardware-tiers-cpu-ram-gpu-storage)
