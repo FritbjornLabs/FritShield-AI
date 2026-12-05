@@ -7,7 +7,8 @@
   ],
   "default_context_budget_tokens": 1200,
   "always_include": [
-    "core_guardrails"
+    "core_guardrails",
+    "no_hallucination_gap_tracker"
   ],
   "skills": [
     {
@@ -16,6 +17,18 @@
       "manual": "domains/06_sentinel_stack_schema_and_tools.md",
       "always_load": true,
       "approx_tokens": 320,
+      "routes": {
+        "anomaly_codes": [],
+        "component_prefixes": [],
+        "keywords": []
+      }
+    },
+    {
+      "id": "no_hallucination_gap_tracker",
+      "file": "skills/no_hallucination_gap_tracker.json",
+      "manual": "domains/07_no_hallucination_and_knowledge_gaps.md",
+      "always_load": true,
+      "approx_tokens": 260,
       "routes": {
         "anomaly_codes": [],
         "component_prefixes": [],

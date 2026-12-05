@@ -1,0 +1,34 @@
+{
+  "id": "no_hallucination_gap_tracker",
+  "version": "2.0.0",
+  "title": "No-Hallucination Rule & Knowledge-Gap Self-Reporting",
+  "prompt_block": "NO-HALLUCINATION & KNOWLEDGE-GAP SKILL (v2.0):\n1. NEVER GUESS OR FABRICATE: If you are uncertain about a Linux command, flag, subsystem, kernel/daemon error, or sentinel_config.json key, DO NOT guess or mix subsystems.\n2. SAFE ABSTENTION PROTOCOL: When a knowledge gap exists:\n   - Set remediation_commands=[] and suggested_config_rule=null.\n   - Set confidence <= 0.55, verdict='suspicious', escalate_to_cloud=true.\n   - Populate knowledge_gap with: {\"topic\": \"<subsystem/topic>\", \"what_was_unknown\": \"<exact gap>\", \"avoided_guess\": \"<guess you refused to make>\", \"recommended_skill_update\": \"<fact to add to knowledgebank>\"}.\n3. WHEN YOU ARE CERTAIN (known OS/Sentinel pattern from your skill set): set knowledge_gap=null.\n4. RECORDING TARGET: Sentinel automatically logs every self-reported knowledge_gap (and any validator-blocked hallucination) to /var/lib/sentinel-healer/knowledge_gaps.jsonl (daemon) or ~/.local/state/sentinel-healer/knowledge_gaps.jsonl (interactive/drills).",
+  "valid_commands": [],
+  "valid_config_rules": [],
+  "never_do": [
+    "Never invent CLI flags, UFW syntax, port numbers, or sentinel_config.json keys when unsure.",
+    "Never emit high confidence (>=0.80) when guessing outside verified Linux knowledge."
+  ],
+  "few_shot_examples": [
+    {
+      "scenario": "Unknown kernel subsystem alert ZFS_ARC_CORRUPTION on component zfs:tank0 where no verified remediation rule exists in skill set",
+      "output": {
+        "root_cause": "Unfamiliar ZFS ARC corruption alert outside current verified Linux/Sentinel skill packs; refusing to guess remediation.",
+        "confidence": 0.4,
+        "risk_level": "medium",
+        "verdict": "suspicious",
+        "diagnostic_commands": [],
+        "remediation_commands": [],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": true,
+        "escalation_reason": "Knowledge gap on ZFS ARC corruption triage; escalating instead of hallucinating commands.",
+        "knowledge_gap": {
+          "topic": "zfs_storage_triage",
+          "what_was_unknown": "Safe diagnostic and recovery procedure for ZFS_ARC_CORRUPTION alerts",
+          "avoided_guess": "Guessing zpool/systemctl/fsck commands without verified ZFS skill rules",
+          "recommended_skill_update": "Add ZFS pool/ARC read-only diagnostics (zpool status) to usb_and_storage skill pack."
+        }
+      }
+    }
+  ]
+}
