@@ -28,6 +28,19 @@ else
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Install packaged OpenCode Gemma Linux Knowledgebank skill into user config immediately
+if [ -d "${SCRIPT_DIR}/opencode/skills" ]; then
+    mkdir -p "${HOME}/.config/opencode/skills"
+    for skill_dir in "${SCRIPT_DIR}/opencode/skills"/*; do
+        [ -d "$skill_dir" ] || continue
+        skill_name="$(basename "$skill_dir")"
+        rm -rf "${HOME}/.config/opencode/skills/${skill_name}"
+        cp -R "$skill_dir" "${HOME}/.config/opencode/skills/${skill_name}"
+    done
+    echo "Installed OpenCode skill(s) into ${HOME}/.config/opencode/skills/"
+fi
+
 for mf in "${SCRIPT_DIR}"/ollama/Modelfile.*; do
     [ -f "$mf" ] || continue
     name="${mf##*Modelfile.}"
@@ -38,4 +51,11 @@ for mf in "${SCRIPT_DIR}"/ollama/Modelfile.*; do
     echo "Building Ollama profile: ${name}"
     ollama create "${name}" -f "$mf"
 done
+
+if [ -d "${SCRIPT_DIR}/knowledgebank" ]; then
+    echo "Bundled Linux Knowledgebank verified at: ${SCRIPT_DIR}/knowledgebank"
+    if [ ! -d /opt/sentinel-healer/knowledgebank ]; then
+        echo "Next step: run 'sudo ${SCRIPT_DIR}/install.sh' (or 'pkexec ${SCRIPT_DIR}/install.sh') to deploy /opt/sentinel-healer/knowledgebank and sentinel-healer.service."
+    fi
+fi
 echo "Bootstrap complete."

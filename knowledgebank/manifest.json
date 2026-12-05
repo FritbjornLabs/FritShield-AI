@@ -1,0 +1,211 @@
+{
+  "schema_version": "2.0.0",
+  "target_os": "Ubuntu 24.04 LTS (Linux)",
+  "target_models": [
+    "gemma4-fast",
+    "gemma4-smart"
+  ],
+  "default_context_budget_tokens": 1200,
+  "always_include": [
+    "core_guardrails"
+  ],
+  "skills": [
+    {
+      "id": "core_guardrails",
+      "file": "skills/core_guardrails.json",
+      "manual": "domains/06_sentinel_stack_schema_and_tools.md",
+      "always_load": true,
+      "approx_tokens": 320,
+      "routes": {
+        "anomaly_codes": [],
+        "component_prefixes": [],
+        "keywords": []
+      }
+    },
+    {
+      "id": "linux_os_and_systemd",
+      "file": "skills/linux_os_and_systemd.json",
+      "manual": "domains/01_linux_core_and_os_activity.md",
+      "always_load": false,
+      "approx_tokens": 480,
+      "routes": {
+        "anomaly_codes": [
+          "SERVICE_NOT_ACTIVE",
+          "FILE_REPLACED_WITH_SYMLINK",
+          "MONITORED_FILE_DELETED",
+          "FILE_INTEGRITY_COMPROMISED",
+          "UNAUTHORIZED_PERSISTENCE_FILE_CREATED",
+          "HIGH_DISK_USAGE"
+        ],
+        "component_prefixes": [
+          "service:",
+          "file:",
+          "persistence:",
+          "disk:"
+        ],
+        "keywords": [
+          "systemd",
+          "systemctl",
+          "journalctl",
+          "snapd",
+          "apt",
+          "dpkg",
+          "apparmor",
+          "auditd",
+          "disk",
+          "permission",
+          "cron"
+        ]
+      }
+    },
+    {
+      "id": "networking_and_ports",
+      "file": "skills/networking_and_ports.json",
+      "manual": "domains/02_networking_ufw_ports.md",
+      "always_load": false,
+      "approx_tokens": 520,
+      "routes": {
+        "anomaly_codes": [
+          "UNAUTHORIZED_LISTENING_PORT",
+          "UFW_INACTIVE",
+          "UFW_DEFAULT_INCOMING_NOT_DENIED",
+          "UNAUTHORIZED_NETWORK_INTERFACE",
+          "INSECURE_SYSCTL_SETTING"
+        ],
+        "component_prefixes": [
+          "port:",
+          "ufw",
+          "firewall",
+          "interface:",
+          "net:",
+          "sysctl:"
+        ],
+        "keywords": [
+          "ufw",
+          "iptables",
+          "port",
+          "udp",
+          "tcp",
+          "ephemeral",
+          "socket",
+          "interface",
+          "sysctl",
+          "dns",
+          "vpn",
+          "tailscale"
+        ]
+      }
+    },
+    {
+      "id": "usb_and_storage",
+      "file": "skills/usb_and_storage.json",
+      "manual": "domains/03_usb_storage_filesystems.md",
+      "always_load": false,
+      "approx_tokens": 460,
+      "routes": {
+        "anomaly_codes": [
+          "UNAUTHORIZED_USB_DEVICE",
+          "USBGUARD_INACTIVE",
+          "USBGUARD_DEVICE_BLOCKED"
+        ],
+        "component_prefixes": [
+          "usb:",
+          "usbguard:",
+          "service:usbguard",
+          "storage:"
+        ],
+        "keywords": [
+          "usb",
+          "usbguard",
+          "lsusb",
+          "lsblk",
+          "mount",
+          "unmount",
+          "fat32",
+          "exfat",
+          "ext4",
+          "ntfs",
+          "partition",
+          "format",
+          "drive",
+          "sdcard",
+          "flash"
+        ]
+      }
+    },
+    {
+      "id": "processes_edr_and_malware",
+      "file": "skills/processes_edr_and_malware.json",
+      "manual": "domains/04_processes_security_edr.md",
+      "always_load": false,
+      "approx_tokens": 520,
+      "routes": {
+        "anomaly_codes": [
+          "FILELESS_MEMFD_PROCESS_DETECTED",
+          "ROGUE_TEMP_PROCESS_DETECTED",
+          "ROGUE_TEMP_SCRIPT_DETECTED",
+          "UNAUTHORIZED_HIGH_RESOURCE_PROCESS",
+          "SSH_BRUTE_FORCE_DETECTED",
+          "CLAMAV_DB_STALE",
+          "CLAMAV_DB_MISSING",
+          "MALWARE_FOUND"
+        ],
+        "component_prefixes": [
+          "process:",
+          "pid:",
+          "edr:",
+          "auth:",
+          "ssh:",
+          "clamav:"
+        ],
+        "keywords": [
+          "process",
+          "kill",
+          "memfd",
+          "tmp",
+          "shm",
+          "reverse shell",
+          "ssh",
+          "brute force",
+          "clamav",
+          "clamd",
+          "freshclam",
+          "malware",
+          "cpu",
+          "memory"
+        ]
+      }
+    },
+    {
+      "id": "web_forensics",
+      "file": "skills/web_forensics.json",
+      "manual": "domains/05_web_forensics.md",
+      "always_load": false,
+      "approx_tokens": 420,
+      "routes": {
+        "anomaly_codes": [
+          "WEB_FILE_MODIFIED",
+          "WEB_FILE_CREATED",
+          "WEB_FILE_MISSING"
+        ],
+        "component_prefixes": [
+          "web:",
+          "website:"
+        ],
+        "keywords": [
+          "webshell",
+          "php",
+          "htaccess",
+          "javascript",
+          "skimmer",
+          "html",
+          "sftp",
+          "website-sentinel"
+        ]
+      }
+    }
+  ],
+  "drills": [
+    "drills/linux_triage_drills.json"
+  ]
+}
