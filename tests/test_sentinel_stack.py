@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import socket
@@ -2343,6 +2344,54 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
                 sent_prompt = fake_chat.send_message.call_args[0][0]
                 self.assertIn("<UNTRUSTED_REMOTE_DATA", sent_prompt)
                 self.assertIn("eval($_POST[1])", sent_prompt)
+
+            # Verify default OLLAMA_NUM_CTX=16384, prompt budget clamping for small num_ctx,
+            # and clean fail-safe None return on Ollama HTTP 400
+            self.assertEqual(ws.OLLAMA_NUM_CTX, 16384)
+            captured_payloads = []
+
+            class _FakeResp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def read(self):
+                    return json.dumps({
+                        "message": {
+                            "content": json.dumps({
+                                "verdict": "BENIGN",
+                                "confidence": 0.96,
+                                "needs_cloud_escalation": False,
+                                "summary": "Minified frontend bundle.",
+                            })
+                        }
+                    }).encode("utf-8")
+
+            def _fake_urlopen(req, timeout=180):
+                captured_payloads.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp()
+
+            big_framed = '<UNTRUSTED_REMOTE_DATA source="site/assets/app.js">\n' + ("a" * 28000) + "\n</UNTRUSTED_REMOTE_DATA>"
+            with mock.patch.object(ws.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                r_default = ws._triage_file_with_ollama("site/assets/app.js", big_framed)
+                self.assertIsNotNone(r_default)
+                self.assertEqual(r_default["verdict"], "BENIGN")
+                self.assertEqual(captured_payloads[-1]["options"]["num_ctx"], 16384)
+                self.assertNotIn("LOCAL TRIAGE TRUNCATED", captured_payloads[-1]["messages"][0]["content"])
+
+            with mock.patch.object(ws, "OLLAMA_NUM_CTX", 4096), mock.patch.object(
+                ws.urllib.request, "urlopen", side_effect=_fake_urlopen
+            ):
+                r_clamped = ws._triage_file_with_ollama("site/assets/app.js", big_framed)
+                self.assertIsNotNone(r_clamped)
+                self.assertEqual(captured_payloads[-1]["options"]["num_ctx"], 4096)
+                self.assertIn("LOCAL TRIAGE TRUNCATED", captured_payloads[-1]["messages"][0]["content"])
+
+            http_err = ws.urllib.error.HTTPError(
+                "http://127.0.0.1:11434/api/chat", 400, "Bad Request", {}, io.BytesIO(b'{"error":"too long"}')
+            )
+            with mock.patch.object(ws.urllib.request, "urlopen", side_effect=http_err):
+                self.assertIsNone(ws._triage_file_with_ollama("site/assets/app.js", big_framed))
         finally:
             if injected:
                 sys.modules.pop("paramiko", None)
