@@ -1,6 +1,6 @@
-# Sentinel Stack — Roadmap & Future Planning
+# FritShield AI (Sentinel Stack) — Roadmap & Future Planning
 
-This document tracks planned architectural explorations and future upgrades for Sentinel Stack and the broader Fritbjörn Labs suite.
+This document tracks planned architectural explorations and future upgrades for **FritShield AI** (formerly Sentinel Stack), **FritShield HUD** (formerly Sentinel Console), and the broader Fritbjörn Labs suite.
 
 ---
 
