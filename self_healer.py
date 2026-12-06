@@ -81,6 +81,7 @@ from sentinel_modules.security_utils import (
     is_protected_system_exe,
     is_safe_path_within,
     is_snap_managed_unit,
+    is_verified_sentinel_companion_unit,
     privileged_cmd,
     set_nested_config_value,
     validate_remediation_command,
@@ -999,6 +1000,36 @@ class LocalSentinelEngine:
                     resolved.append(match)
         return resolved
 
+    def _vault_and_record_file(self, path: str, baseline: Dict[str, str]) -> bool:
+        """Computes SHA-256 for `path`, stores a 0600 Golden-Master Vault copy, and records it in `baseline`."""
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        h = self.compute_sha256(path)
+        if not h:
+            return False
+        baseline[path] = h
+        try:
+            self._ensure_dirs()
+            st = os.lstat(path)
+            rel_path = path.lstrip("/")
+            vault_path = os.path.join(self.vault_dir, rel_path)
+            os.makedirs(os.path.dirname(vault_path), mode=0o700, exist_ok=True)
+            shutil.copy2(path, vault_path, follow_symlinks=False)
+            os.chmod(vault_path, 0o600)
+            atomic_write_json(
+                vault_path + ".meta.json",
+                {"mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid},
+                mode=0o600,
+            )
+            if os.path.dirname(path) in ("/etc", "/etc/ssh"):
+                flat_path = os.path.join(self.vault_dir, os.path.basename(path))
+                shutil.copy2(path, flat_path, follow_symlinks=False)
+                os.chmod(flat_path, 0o600)
+            self.logger.info(f"Vaulted clean backup for {path} -> {vault_path} (mode 0600)")
+        except Exception as e:
+            self.logger.error(f"Failed to store vault backup for {path}: {e}")
+        return True
+
     def initialize_baseline(self) -> Dict[str, str]:
         watched = self._expand_watched_files()
         baseline: Dict[str, str] = {}
@@ -1009,31 +1040,7 @@ class LocalSentinelEngine:
                 self.logger.warning(f"Skipping symlink during baseline initialization: {path}")
                 continue
             if os.path.isfile(path):
-                h = self.compute_sha256(path)
-                if h:
-                    baseline[path] = h
-                    # Store verified backup in Golden-Master vault with strict 0600 permissions + original mode/owner metadata
-                    try:
-                        st = os.lstat(path)
-                        rel_path = path.lstrip("/")
-                        vault_path = os.path.join(self.vault_dir, rel_path)
-                        os.makedirs(os.path.dirname(vault_path), mode=0o700, exist_ok=True)
-                        shutil.copy2(path, vault_path, follow_symlinks=False)
-                        os.chmod(vault_path, 0o600)
-                        atomic_write_json(
-                            vault_path + ".meta.json",
-                            {"mode": st.st_mode & 0o777, "uid": st.st_uid, "gid": st.st_gid},
-                            mode=0o600,
-                        )
-
-                        # Flat copy only for unique top-level /etc or /etc/ssh system configs
-                        if os.path.dirname(path) in ("/etc", "/etc/ssh"):
-                            flat_path = os.path.join(self.vault_dir, os.path.basename(path))
-                            shutil.copy2(path, flat_path, follow_symlinks=False)
-                            os.chmod(flat_path, 0o600)
-                        self.logger.info(f"Vaulted clean backup for {path} -> {vault_path} (mode 0600)")
-                    except Exception as e:
-                        self.logger.error(f"Failed to store vault backup for {path}: {e}")
+                self._vault_and_record_file(path, baseline)
 
         try:
             atomic_write_json(self.baseline_file, baseline, mode=0o600)
@@ -1109,8 +1116,18 @@ class LocalSentinelEngine:
 
         # Detect newly dropped unauthorized files in watched persistence globs
         if fi_cfg.get("detect_new_persistence_files", True):
+            baseline_updated = False
             for current_file in self._expand_watched_files():
                 if current_file not in baseline and os.path.isfile(current_file) and not os.path.islink(current_file):
+                    # Auto-adopt genuine, untampered Sentinel Suite companion units (e.g. sentinel-console-bridge)
+                    # into the baseline & Golden-Master vault so subsequent unauthorized edits are still caught.
+                    if is_verified_sentinel_companion_unit(current_file):
+                        if self._vault_and_record_file(current_file, baseline):
+                            baseline_updated = True
+                            self.logger.info(
+                                f"Adopted verified Sentinel Suite companion unit into baseline & vault: {current_file}"
+                            )
+                            continue
                     anomalies.append(
                         Anomaly(
                             domain="local",
@@ -1125,6 +1142,11 @@ class LocalSentinelEngine:
                             },
                         )
                     )
+            if baseline_updated:
+                try:
+                    atomic_write_json(self.baseline_file, baseline, mode=0o600)
+                except Exception as e:
+                    self.logger.error(f"Failed to persist adopted companion unit baseline {self.baseline_file}: {e}")
 
         return anomalies
 

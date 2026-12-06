@@ -52,6 +52,98 @@ INTENTIONAL_BENCHMARK_ANOMALY_CODES = frozenset(
 # Synthetic unit-test noise patterns (e.g., historic test_sentinel_stack runs before gaps_file isolation)
 _SYNTHETIC_TEST_ACTIONS = frozenset({"rm -rf /"})
 
+DEFAULT_BRIDGE_SNAPSHOT_PATHS: Tuple[Path, ...] = (
+    Path("/run/sentinel-console-bridge/snapshot.json"),
+    Path("~/.local/state/sentinel-console/bridge-snapshot.json"),
+)
+
+
+def resolve_gemini_api_key(
+    explicit_key: Optional[str] = None,
+    *,
+    env_files: Optional[Sequence[Path | str]] = None,
+) -> str:
+    """
+    Resolves GEMINI_API_KEY without printing secrets:
+    1. Explicit argument
+    2. Current process environment (`GEMINI_API_KEY`)
+    3. Readable Sentinel Stack `.env` files (`/etc/sentinel-healer/.env`,
+       `<repo>/website-sentinel-agent/.env`, `~/sentinel-stack/website-sentinel-agent/.env`).
+    """
+    direct = (explicit_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if direct:
+        return direct
+
+    if env_files is not None:
+        candidates = [Path(p).expanduser() for p in env_files]
+    else:
+        repo_root = Path(__file__).resolve().parent.parent
+        candidates = [
+            Path("/etc/sentinel-healer/.env"),
+            repo_root / "website-sentinel-agent" / ".env",
+            Path("~/sentinel-stack/website-sentinel-agent/.env").expanduser(),
+        ]
+
+    seen: set[str] = set()
+    for path in candidates:
+        key_str = str(path)
+        if key_str in seen:
+            continue
+        seen.add(key_str)
+        try:
+            if not (path.is_file() and os.access(path, os.R_OK)):
+                continue
+            for raw_line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                k, v = line.split("=", 1)
+                if k.strip() == "GEMINI_API_KEY":
+                    val = v.strip().strip('"').strip("'").strip()
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return ""
+
+
+def read_bridge_daemon_gaps(
+    snapshot_paths: Optional[Sequence[Path | str]] = None,
+) -> Tuple[Optional[Path], List[Dict[str, Any]]]:
+    """
+    Reads sanitized root-daemon knowledge gaps exposed read-only by Sentinel Console's
+    bridge snapshot (`/run/sentinel-console-bridge/snapshot.json` or local cache).
+    Used as a non-root fallback when `/var/lib/sentinel-healer/knowledge_gaps.jsonl` is
+    not directly readable.
+    """
+    candidates = (
+        [Path(p).expanduser() for p in snapshot_paths]
+        if snapshot_paths is not None
+        else [p.expanduser() for p in DEFAULT_BRIDGE_SNAPSHOT_PATHS]
+    )
+    for snap in candidates:
+        try:
+            if not (snap.is_file() and os.access(snap, os.R_OK)):
+                continue
+            data = json.loads(snap.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            kg = data.get("knowledge_gaps")
+            if not isinstance(kg, dict):
+                continue
+            raw_entries = kg.get("unresolved_entries")
+            if not isinstance(raw_entries, list) or not raw_entries:
+                raw_entries = kg.get("recent_gaps")
+            if isinstance(raw_entries, list) and raw_entries:
+                cleaned = [dict(item) for item in raw_entries if isinstance(item, dict)]
+                if cleaned:
+                    return snap, cleaned
+        except Exception:
+            continue
+    return None, []
+
 
 def default_gap_ledger_paths() -> List[Path]:
     """Returns all readable standard knowledge-gap ledger paths (system + user)."""
@@ -119,17 +211,34 @@ def scoop_knowledge_gaps(
     include_benchmark_gaps: bool = False,
     include_synthetic_test_noise: bool = False,
     kb_dir: Optional[Path] = None,
+    include_bridge_fallback: bool = True,
+    bridge_snapshot_paths: Optional[Sequence[Path | str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Collects, filters, routes, and deduplicates knowledge-gap records across ledgers.
+    When `paths` is None and the root system ledger (`/var/lib/sentinel-healer/knowledge_gaps.jsonl`)
+    is not readable (non-root execution), automatically merges read-only daemon gaps from
+    Sentinel Console's bridge snapshot if available.
     Returns aggregated gap clusters sorted by occurrence count (descending) then recency.
     """
     resolved_paths = [Path(p).expanduser() for p in paths] if paths is not None else default_gap_ledger_paths()
     resolved_kb = kb_dir or resolve_knowledgebank_dir()
     buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
-    for ledger_path in resolved_paths:
-        entries = read_knowledge_gaps(str(ledger_path), limit=0)
+    sources_to_scan: List[Tuple[str, List[Dict[str, Any]]]] = [
+        (str(ledger_path), read_knowledge_gaps(str(ledger_path), limit=0))
+        for ledger_path in resolved_paths
+    ]
+    if (
+        paths is None
+        and include_bridge_fallback
+        and CANONICAL_SYSTEM_GAPS_FILE not in resolved_paths
+    ):
+        bridge_path, bridge_entries = read_bridge_daemon_gaps(bridge_snapshot_paths)
+        if bridge_path is not None and bridge_entries:
+            sources_to_scan.append((f"{bridge_path} (bridge)", bridge_entries))
+
+    for ledger_label, entries in sources_to_scan:
         for entry in entries:
             code = str(entry.get("anomaly_code") or "").strip()
             source = str(entry.get("source") or "unknown").strip()
@@ -177,7 +286,7 @@ def scoop_knowledge_gaps(
                 rec["models"].append(model_name)
             if comp and comp not in rec["components"] and len(rec["components"]) < 8:
                 rec["components"].append(comp)
-            ledger_str = str(ledger_path)
+            ledger_str = str(ledger_label)
             if ledger_str not in rec["ledger_sources"]:
                 rec["ledger_sources"].append(ledger_str)
             # Prefer richer recommended_skill_update / what_was_unknown if later entry has more detail
@@ -378,11 +487,11 @@ def synthesize_cloud_skill_patches(
     Escalates unresolved knowledge gaps to Cloud Gemini to draft validated Knowledgebank
     skill patches. Every returned patch is strictly vetted by `validate_proposed_skill_patch`.
     """
-    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    key = resolve_gemini_api_key(api_key)
     if not key:
         return {
             "ok": False,
-            "error": "GEMINI_API_KEY is not set; use --escalate agent or configure GEMINI_API_KEY.",
+            "error": "GEMINI_API_KEY is not set in environment or Sentinel Stack .env; use --escalate agent or configure GEMINI_API_KEY.",
             "model": model,
             "valid_patches": [],
             "rejected_patches": [],
