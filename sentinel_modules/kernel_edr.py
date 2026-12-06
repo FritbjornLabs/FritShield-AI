@@ -306,6 +306,8 @@ class KernelEDREngine:
         self._audit_initialized: bool = False
         self._realtime_callback: Optional[Callable[[Dict[str, Any]], None]] = None
         self._recent_inotify: Dict[Tuple[str, str], float] = {}
+        self._self_write_lock = threading.Lock()
+        self._self_write_suppressed: Dict[str, float] = {}
         try:
             self._clamav_uid: Optional[int] = pwd.getpwnam("clamav").pw_uid
         except KeyError:
@@ -421,6 +423,35 @@ class KernelEDREngine:
         """Registers a callback invoked immediately when a high-priority inotify event fires."""
         self._realtime_callback = callback
 
+    def suppress_self_write(self, path: str, ttl_seconds: float = 10.0) -> None:
+        """
+        Temporarily suppresses Sentinel-generated inotify and child-process auditd
+        alerts for a path while Sentinel itself restores that file from the vault.
+        """
+        if not path:
+            return
+        norm = os.path.normpath(path)
+        deadline = time.monotonic() + max(0.5, float(ttl_seconds))
+        with self._self_write_lock:
+            now = time.monotonic()
+            if len(self._self_write_suppressed) > 256:
+                self._self_write_suppressed = {k: v for k, v in self._self_write_suppressed.items() if v > now}
+            self._self_write_suppressed[norm] = max(self._self_write_suppressed.get(norm, 0.0), deadline)
+
+    def _is_self_write_suppressed(self, path: str) -> bool:
+        if not path:
+            return False
+        norm = os.path.normpath(path)
+        now = time.monotonic()
+        with self._self_write_lock:
+            deadline = self._self_write_suppressed.get(norm)
+            if deadline is None:
+                return False
+            if now <= deadline:
+                return True
+            self._self_write_suppressed.pop(norm, None)
+            return False
+
     def start_realtime_watcher(self, extra_files: Optional[List[str]] = None) -> bool:
         if not self.enabled or not self.realtime_inotify_enabled:
             return False
@@ -523,6 +554,9 @@ class KernelEDREngine:
                         "metadata": {"file_path": path, "base_path": base_path, "source": "inotify", "is_temp_execution": True},
                     }
         else:
+            # Ignore Sentinel's own active vault restorations to prevent self-triggering loops
+            if self._is_self_write_suppressed(path):
+                return
             # Ignore only known editor/package-manager/systemd atomic staging artifacts in persistence dirs
             # (never ignore hidden dotfiles like authorized_keys or real persistence targets)
             is_transient_staging = (
@@ -632,6 +666,7 @@ class KernelEDREngine:
             exe = syscall.get("exe", "")
             comm = syscall.get("comm", "unknown")
             pid = syscall.get("pid", "")
+            ppid = syscall.get("ppid", "")
             uid = syscall.get("uid", "")
             auid = syscall.get("auid", "")
             cwd = recs.get("CWD", {}).get("cwd", "")
@@ -801,6 +836,13 @@ class KernelEDREngine:
                     or target_base.startswith(".#")
                 )
                 is_self_daemon = (pid == my_pid_str)
+                # Suppress Sentinel's own direct child remediation processes (e.g. cp/gnucp restoring from vault)
+                # using kernel-enforced ppid == our daemon PID + active self-write suppression window.
+                is_self_child_remediation = (
+                    ppid == my_pid_str
+                    and uid == "0"
+                    and self._is_self_write_suppressed(target_path)
+                )
                 # Genuine root-owned snapd managing snap mount/service/timer/socket units under /etc/systemd/system
                 is_genuine_snapd_unit_op = (
                     key == "sentinel_persistence"
@@ -817,6 +859,7 @@ class KernelEDREngine:
                 )
                 if (
                     not is_self_daemon
+                    and not is_self_child_remediation
                     and not is_transient_staging
                     and not is_genuine_snapd_unit_op
                     and not (key == "sentinel_persistence" and is_snap_managed_unit(target_path))

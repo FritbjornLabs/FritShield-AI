@@ -2,9 +2,14 @@
 set -euo pipefail
 
 echo "[*] Setting up Website Sentinel Agent environment..."
+PY_MM="$(python3 -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
+if [ -d venv ] && { [ ! -d "venv/lib/${PY_MM}/site-packages" ] || ! ./venv/bin/python -m pip --version >/dev/null 2>&1; }; then
+    echo "[*] Rebuilding stale venv for ${PY_MM}..."
+    rm -rf venv
+fi
 python3 -m venv venv
-./venv/bin/pip install --upgrade pip
-./venv/bin/pip install google-genai paramiko
+./venv/bin/python -m pip install --upgrade pip
+./venv/bin/python -m pip install google-genai paramiko
 
 if [ ! -f .env ]; then
     cp .env.example .env

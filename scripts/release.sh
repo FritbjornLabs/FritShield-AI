@@ -43,8 +43,23 @@ done
 run_tests() {
     echo ""
     echo "==> [Step 1] Running unit tests..."
-    local py_bin="/opt/sentinel-healer/venv/bin/python"
-    [ -x "$py_bin" ] || py_bin="python3"
+    local py_bin=""
+    for candidate in \
+        "/opt/sentinel-healer/venv/bin/python" \
+        "${REPO_DIR}/website-sentinel-agent/venv/bin/python" \
+        "python3"
+    do
+        if command -v "$candidate" >/dev/null 2>&1 || [ -x "$candidate" ]; then
+            if "$candidate" -c "import pydantic, google.genai" >/dev/null 2>&1; then
+                py_bin="$candidate"
+                break
+            fi
+        fi
+    done
+    if [ -z "$py_bin" ]; then
+        py_bin="/opt/sentinel-healer/venv/bin/python"
+        [ -x "$py_bin" ] || py_bin="python3"
+    fi
     (cd "$REPO_DIR" && "$py_bin" -m unittest discover -s tests -v)
 }
 
