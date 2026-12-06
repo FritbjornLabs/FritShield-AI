@@ -40,7 +40,7 @@ def compile_packaged_system_prompt() -> str:
             "- Knowledge-gap ledgers: /var/lib/sentinel-healer/knowledge_gaps.jsonl (daemon) "
             "and ~/.local/state/sentinel-healer/knowledge_gaps.jsonl (interactive/drills)\n"
             "- Git repository mirror path: <sentinel-stack-repo>/knowledgebank/\n"
-            "Output valid JSON or code with zero filler."
+            "OUTPUT FORMAT: When asked for structured Sentinel triage JSON, output valid JSON only with zero filler (leave remediation_commands as an empty JSON array with zero items when no action is needed). When asked a plain-English Linux administration question, answer concisely in plain text with verified Ubuntu/Linux facts."
         )
     ]
 

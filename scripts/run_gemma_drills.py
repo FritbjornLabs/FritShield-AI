@@ -146,6 +146,13 @@ def call_ollama(
             data = json.loads(resp.read().decode("utf-8"))
         content = data.get("message", {}).get("content", "")
         return content, time.monotonic() - t0, None
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()[:300]
+        except Exception:
+            pass
+        return None, time.monotonic() - t0, f"HTTP {exc.code}: {body or exc.reason}"
     except Exception as exc:
         return None, time.monotonic() - t0, str(exc)
 
@@ -254,7 +261,7 @@ def main() -> int:
         help="packaged=Modelfile skill set + routed skill examples (matches sentinel-healer); standalone=Modelfile baked skill set only",
     )
     ap.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
-    ap.add_argument("--num-ctx", type=int, default=8192)
+    ap.add_argument("--num-ctx", type=int, default=16384)
     ap.add_argument("--timeout", type=int, default=180)
     ap.add_argument("--gaps-file", default=None, help="Override path for knowledge_gaps.jsonl")
     ap.add_argument("--report-json", default=None, help="Optional path to save full JSON drill report")

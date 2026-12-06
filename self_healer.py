@@ -88,6 +88,7 @@ from sentinel_modules.security_utils import (
 )
 from sentinel_modules.triage_skill import build_local_advisor_skill_block
 from sentinel_modules.knowledge_gap import record_knowledge_gap
+from sentinel_modules.knowledge_trainer import check_escalation_threshold
 
 # AI Advisor SDK imports (graceful fallback if SDK is absent)
 try:
@@ -3522,7 +3523,7 @@ class AIAdvisorEngine:
                         if not is_safe:
                             self.logger.warning(f"AI Advisor blocked unsafe auto-remediation command: {reason}")
                             executed_results.append({"command": cmd_str, "blocked": True, "reason": reason})
-                            record_knowledge_gap(
+                            gap_path = record_knowledge_gap(
                                 topic=f"invalid_remediation:{code or comp}",
                                 what_was_unknown=f"Validator rejected command '{cmd_str}': {reason}",
                                 source="validator_blocked_command",
@@ -3533,6 +3534,8 @@ class AIAdvisorEngine:
                                 recommended_skill_update=f"Clarify valid command syntax and subsystem rules for {code} ({comp}).",
                                 gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
                             )
+                            if gap_path:
+                                self._maybe_escalate_knowledge_gaps(str(gap_path))
                             continue
                         norm_parts = cmd_parts[1:] if cmd_parts and cmd_parts[0] == "sudo" else cmd_parts
                         if (
@@ -3590,7 +3593,7 @@ class AIAdvisorEngine:
                     else:
                         self.logger.warning(f"AI Advisor blocked unsafe/invalid config rule: {cfg_msg}")
                         config_rule_result = {"applied": False, "blocked": True, "reason": cfg_msg}
-                        record_knowledge_gap(
+                        gap_path = record_knowledge_gap(
                             topic=f"invalid_config_rule:{sec}.{k}",
                             what_was_unknown=f"Validator rejected config rule ({sec}.{k}={val!r}): {cfg_msg}",
                             source="validator_blocked_config",
@@ -3601,6 +3604,8 @@ class AIAdvisorEngine:
                             recommended_skill_update=f"Document valid sentinel_config.json keys for {code} ({comp}).",
                             gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
                         )
+                        if gap_path:
+                            self._maybe_escalate_knowledge_gaps(str(gap_path))
 
                 if executed_results:
                     advice_record["execution_results"] = executed_results
@@ -3632,10 +3637,40 @@ class AIAdvisorEngine:
                     f"[Knowledge Gap] Recorded self-reported gap '{kg.get('topic')}' for {anomaly_key} -> {gap_path}"
                 )
 
+                if gap_path:
+                    self._maybe_escalate_knowledge_gaps(str(gap_path))
+
             self._append_pending_advice(advice_record)
             results.append(advice_record)
 
         return results
+
+    def _maybe_escalate_knowledge_gaps(self, gaps_file_path: str) -> None:
+        """
+        Triggers a structured Knowledge-Gap self-healing escalation packet once unique
+        unresolved Gemma gaps reach `ai_advisor.knowledge_gap_escalate_threshold` (default 3).
+        """
+        threshold = int(self.advisor_cfg.get("knowledge_gap_escalate_threshold", 3))
+        if threshold <= 0:
+            return
+        esc_file = self.config.get("global", {}).get("knowledge_gap_escalation_file")
+        if not esc_file:
+            esc_file = os.path.join(os.path.dirname(gaps_file_path) or "/var/lib/sentinel-healer", "knowledge_gap_escalation.json")
+        triggered, info = check_escalation_threshold(
+            gaps_file_path,
+            threshold=threshold,
+            escalation_file=esc_file,
+        )
+        if triggered:
+            target_mode = str(self.advisor_cfg.get("knowledge_gap_escalate_target", "agent")).strip().lower()
+            if target_mode not in ("agent", "cloud"):
+                target_mode = "agent"
+            self.logger.warning(
+                f"[Knowledge Gap Escalation] {info['unique_gap_count']} unresolved unique Gemma gap(s) "
+                f"reached threshold ({threshold}) for skills {info.get('target_skills', [])}. "
+                f"Handoff packet written to {esc_file}. "
+                f"Self-heal via: python3 scripts/train_gemma_from_gaps.py --escalate {target_mode}"
+            )
 
 
 # =============================================================================
