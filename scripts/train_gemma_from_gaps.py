@@ -40,6 +40,7 @@ from sentinel_modules.knowledge_trainer import (
     archive_resolved_gaps,
     build_agent_escalation_packet,
     default_gap_ledger_paths,
+    read_bridge_daemon_gaps,
     scoop_knowledge_gaps,
     synthesize_cloud_skill_patches,
 )
@@ -103,33 +104,39 @@ def main() -> int:
     if not kb_dir.is_dir():
         kb_dir = resolve_knowledgebank_dir() or kb_dir
 
-    ledger_paths: List[Path] = (
-        [Path(p).expanduser() for p in args.gaps_file]
-        if args.gaps_file
-        else default_gap_ledger_paths()
-    )
+    explicit_paths = [Path(p).expanduser() for p in args.gaps_file] if args.gaps_file else None
+    ledger_paths: List[Path] = explicit_paths if explicit_paths is not None else default_gap_ledger_paths()
+    bridge_path: Path | None = None
+    if explicit_paths is None and Path("/var/lib/sentinel-healer/knowledge_gaps.jsonl") not in ledger_paths:
+        bridge_path, _ = read_bridge_daemon_gaps()
+
     gaps = scoop_knowledge_gaps(
-        ledger_paths,
+        explicit_paths,
         include_benchmark_gaps=args.include_benchmark_gaps,
         kb_dir=kb_dir,
     )
 
+    scanned_labels = [str(p) for p in ledger_paths]
+    if bridge_path is not None:
+        scanned_labels.append(f"{bridge_path} (read-only daemon bridge)")
+
     summary = {
-        "ledgers_scanned": [str(p) for p in ledger_paths],
+        "ledgers_scanned": scanned_labels,
         "unique_gaps": len(gaps),
         "gaps": gaps,
     }
 
     if not args.json_output:
         print("=== Sentinel Stack Gemma Knowledge-Gap Trainer ===")
-        print(f"Ledgers scanned: {', '.join(str(p) for p in ledger_paths) or '(none)'}")
+        print(f"Ledgers scanned: {', '.join(scanned_labels) or '(none)'}")
         print(f"Unique gaps:     {len(gaps)}")
         for idx, g in enumerate(gaps, start=1):
             print(
                 f"  [{idx:02d}] ({g['count']}x) [{g['source']}] {g['anomaly_code'] or 'N/A'} -> "
                 f"skills/{g['target_skill']}.json | {g['topic']}"
             )
-            print(f"       Unknown: {g['what_was_unknown'][:180]}")
+            if g.get("what_was_unknown"):
+                print(f"       Unknown: {g['what_was_unknown'][:180]}")
 
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +216,11 @@ def main() -> int:
                 f"[OK] Archived {arch['archived_count']} knowledge-gap record(s) "
                 f"from {len(arch['ledgers_updated'])} ledger(s)."
             )
+            if bridge_path is not None and os.geteuid() != 0:
+                print(
+                    "[INFO] Root daemon gaps from the bridge snapshot require root privileges to archive: "
+                    f"pkexec {sys.executable} {Path(__file__).resolve()} --archive-gaps"
+                )
 
     if args.json_output:
         print(json.dumps(summary, indent=2))

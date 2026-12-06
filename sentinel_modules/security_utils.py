@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import tempfile
 from typing import Any, Dict, Iterable, List, Tuple
 
@@ -116,6 +117,8 @@ _IFACE_NAME_RE = re.compile(r"^[a-zA-Z0-9_.:-]+$")
 _PROTECTED_SYSTEMCTL_UNITS = frozenset(
     {
         "sentinel-healer.service",
+        "sentinel-console-bridge.service",
+        "sentinel-console-bridge.timer",
         "gdm.service",
         "gdm3.service",
         "display-manager.service",
@@ -795,3 +798,123 @@ def is_snap_managed_unit(path: str) -> bool:
                 has_exec_start = True
 
     return has_exec_start
+
+
+SENTINEL_SUITE_COMPANION_UNITS = frozenset(
+    {
+        "sentinel-console-bridge.service",
+        "sentinel-console-bridge.timer",
+    }
+)
+_SENTINEL_BRIDGE_SCRIPT = "/opt/sentinel-console-bridge/sentinel_console_bridge.py"
+_SENTINEL_BRIDGE_EXEC_PREFIX = f"/usr/bin/python3 {_SENTINEL_BRIDGE_SCRIPT}"
+
+
+def is_verified_sentinel_companion_unit(path: str) -> bool:
+    """
+    Returns True only for genuine, untampered Sentinel Suite companion systemd units
+    (currently Sentinel Console's optional read-only `sentinel-console-bridge.service`
+    and `sentinel-console-bridge.timer`):
+      - Regular non-symlink file, non-empty, <= 8192 bytes, not group/world-writable.
+      - `.timer`: must contain `[Timer]`, `Unit=sentinel-console-bridge.service`, and zero `Exec*` lines.
+      - `.service`: must contain `[Service]`, `ExecStart=`, and every `Exec*` line must
+        strictly invoke `/usr/bin/python3 /opt/sentinel-console-bridge/sentinel_console_bridge.py`
+        with no shell metacharacters or `..` traversal; if the bridge script exists on disk,
+        it must also be a regular non-symlink, non-group/world-writable file.
+    Any tampered or spoofed unit fails verification and is caught/quarantined normally.
+    """
+    if not path:
+        return False
+    base = os.path.basename(path)
+    if base not in SENTINEL_SUITE_COMPANION_UNITS:
+        return False
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if st.st_size <= 0 or st.st_size > 8192 or (st.st_mode & 0o022) != 0:
+                return False
+            raw = os.read(fd, 8193)
+            if len(raw) > 8192:
+                return False
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+    lines = [line.strip() for line in text.splitlines()]
+
+    if base == "sentinel-console-bridge.timer":
+        has_timer_section = False
+        in_timer_section = False
+        timer_unit = ""
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_timer_section = line == "[Timer]"
+                if in_timer_section:
+                    has_timer_section = True
+                continue
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key.startswith("Exec"):
+                return False
+            if in_timer_section and key == "Unit":
+                timer_unit = val
+        return has_timer_section and timer_unit == "sentinel-console-bridge.service"
+
+    # sentinel-console-bridge.service
+    has_service_section = False
+    has_exec_start = False
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            if line == "[Service]":
+                has_service_section = True
+            continue
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if key.startswith("Exec"):
+            if not val:
+                continue
+            cleaned_val = val.lstrip("-+@!:")
+            if any(tok in cleaned_val for tok in FORBIDDEN_SHELL_TOKENS) or ".." in cleaned_val:
+                return False
+            if not (
+                cleaned_val == _SENTINEL_BRIDGE_EXEC_PREFIX
+                or cleaned_val.startswith(_SENTINEL_BRIDGE_EXEC_PREFIX + " ")
+            ):
+                return False
+            if key == "ExecStart":
+                has_exec_start = True
+
+    if not (has_service_section and has_exec_start):
+        return False
+
+    # If the bridge script is present on disk, verify it is not a symlink or group/world-writable
+    if os.path.lexists(_SENTINEL_BRIDGE_SCRIPT):
+        try:
+            bst = os.lstat(_SENTINEL_BRIDGE_SCRIPT)
+            if not stat.S_ISREG(bst.st_mode) or (bst.st_mode & 0o022) != 0:
+                return False
+        except OSError:
+            return False
+
+    return True
