@@ -140,8 +140,8 @@ ai_cfg = live.setdefault("ai_advisor", {})
 if int(ai_cfg.get("timeout_seconds", 0) or 0) < 180:
     ai_cfg["timeout_seconds"] = 180
     changed = True
-if int(ai_cfg.get("ollama_num_ctx", 0) or 0) < 8192:
-    ai_cfg["ollama_num_ctx"] = 8192
+if int(ai_cfg.get("ollama_num_ctx", 0) or 0) < 16384:
+    ai_cfg["ollama_num_ctx"] = 16384
     changed = True
 if ai_cfg.get("ollama_model") == "gemma4-smart":
     vram_mib = None
