@@ -1,8 +1,8 @@
 {
   "id": "usb_and_storage",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "title": "USB Peripherals, USBGuard, Block Devices & Filesystems",
-  "prompt_block": "USB, USBGUARD & STORAGE SKILL (v2.0):\n1. SUBSYSTEM BOUNDARY (CRITICAL): USB devices use VID:PID (4 hex:4 hex, e.g., 0781:55a5), NOT network ports. NEVER emit ufw, iptables, clamdscan, or blocked_listening_ports for USB alerts!\n2. TWO-LAYER USB AUTHORIZATION:\n   - Layer 1 (Kernel): usbguard.service (/etc/usbguard/rules.conf). Inspect via 'usbguard list-devices' and 'lsusb'. Block rogue devices ONLY with 'usbguard block-device <numeric_id>' or 'usbguard reject-device <numeric_id>'.\n   - Layer 2 (Sentinel Config): /etc/sentinel-healer/sentinel_config.json -> ONLY section='local_sentinel.peripherals', key='allowed_usb_ids', value='<vid>:<pid>'. NEVER invent keys like unauthorized_usb_devices or put USB IDs in blocked_listening_ports.\n3. TRIAGE FOR UNAUTHORIZED_USB_DEVICE / USBGUARD_DEVICE_BLOCKED:\n   - Internal motherboard USB hubs & built-in controllers (e.g., 8087:0024 Intel Integrated Rate Matching Hub, 0a5c:4500 Broadcom BCM2046B1 Bluetooth Hub, 1d6b:0002/0003 Linux Root Hubs, interface 09:00:00) often get blocked after a reboot when /etc/usbguard/rules.conf hardcodes 'via-port' and Linux renumbers USB buses (e.g., 2-1.5 -> 3-1.5). Treat this as verdict='policy_drift', risk_level='low', remediation_commands=[], escalate_to_cloud=false (operator should remove hardcoded via-port in /etc/usbguard/rules.conf).\n   - If mass-storage drive (interface 08:06:50, e.g., SanDisk/Alcor flash reader) was explicitly allowed by usbguard-daemon without HID keyboard spoofing: verdict='policy_drift', risk_level='low', remediation_commands=[], suggested_config_rule=null (let operator add to local_sentinel.peripherals.allowed_usb_ids if trusted), escalate_to_cloud=false.\n   - If USBGuard already blocked it (USBGUARD_DEVICE_BLOCKED): DO NOT re-run 'usbguard block-device' (already blocked!). Set verdict='policy_drift' (or 'suspicious' if unexpected HID keyboard 03:01:01), remediation_commands=[], diagnostic_commands=['usbguard list-devices', 'lsusb'].\n   - If unexpected HID keyboard (03:01:01) or rogue USB network interface appears (BadUSB indicator): verdict='malicious', risk_level='high', remediation_commands=['usbguard block-device <numeric_id>'], escalate_to_cloud=true.\n   - If USBGUARD_INACTIVE: verdict='policy_drift', remediation_commands=['systemctl start usbguard.service'], escalate_to_cloud=false.\n4. FILESYSTEM FACTS: FAT32 (vfat) has a hard 4 GiB (4.29 GB) max single-file limit; use exFAT (exfatprogs) for cross-platform USB drives needing >4 GB files, ext4 for Linux-only, NTFS for Windows/Linux. Always identify USB disks by /dev/disk/by-id/usb-* because /dev/sdX letters can swap.",
+  "prompt_block": "USB, USBGUARD & STORAGE SKILL (v2.1):\n1. SUBSYSTEM BOUNDARY (CRITICAL): USB devices use VID:PID (4 hex:4 hex, e.g., 0781:55a5), NOT network ports. NEVER emit ufw, iptables, clamdscan, or blocked_listening_ports for USB alerts! NEVER put English prose sentences inside remediation_commands — ONLY valid single-binary CLI commands or [].\n2. TWO-LAYER USB AUTHORIZATION:\n   - Layer 1 (Kernel): usbguard.service (/etc/usbguard/rules.conf). Inspect via 'usbguard list-devices' and 'lsusb'. Block rogue devices ONLY with 'usbguard block-device <numeric_id>' or 'usbguard reject-device <numeric_id>'.\n   - Layer 2 (Sentinel Config): /etc/sentinel-healer/sentinel_config.json -> ONLY section='local_sentinel.peripherals', key='allowed_usb_ids', value='<vid>:<pid>'. NEVER invent keys like unauthorized_usb_devices or put USB IDs in blocked_listening_ports.\n3. STRICT PRIORITY TRIAGE FOR UNAUTHORIZED_USB_DEVICE / USBGUARD_DEVICE_BLOCKED (EVALUATE IN THIS EXACT ORDER!):\n   - PRIORITY 1 — BADUSB / ROGUE HID KEYBOARD (03:01:01): Check the with-interface list FIRST! If an unrecognized or composite USB device (e.g., unknown flash drive with BOTH 08:06:50 AND 03:01:01) exposes HID keyboard interface 03:01:01 — EVEN IF usbguard currently says 'allow' — classify as verdict='malicious', risk_level='high', confidence>=0.90, remediation_commands=['usbguard block-device <numeric_id>'], suggested_config_rule=null, escalate_to_cloud=true, knowledge_gap=null.\n   - PRIORITY 2 — ALREADY BLOCKED BY USBGUARD (USBGUARD_DEVICE_BLOCKED): DO NOT re-run 'usbguard block-device' (device is already blocked!). Internal motherboard hubs/controllers (8087:0024 Intel Integrated Rate Matching Hub, 0a5c:4500 Broadcom BCM2046B1 Bluetooth Hub, 1d6b:0002/0003 Root Hubs, interface 09:00:00) blocked after reboot usually indicate hardcoded 'via-port' bus-renumbering drift (e.g., 2-1.5 -> 3-1.5) in /etc/usbguard/rules.conf -> verdict='policy_drift', risk_level='low', remediation_commands=[], suggested_config_rule=null, escalate_to_cloud=false, diagnostic_commands=['usbguard list-devices', 'lsusb'], knowledge_gap=null.\n   - PRIORITY 3 — BENIGN MASS STORAGE ALREADY ALLOWED BY USBGUARD (08:06:50 ONLY, NO 03:01:01): e.g., SanDisk Cruzer U (0781:55a5) or Alcor Micro Multi Flash Reader (058f:6366) permitted by usbguard-daemon but not yet in Sentinel allowed_usb_ids -> verdict='policy_drift', risk_level='low', confidence>=0.90, remediation_commands=[], suggested_config_rule=null, escalate_to_cloud=false, diagnostic_commands=['lsusb', 'usbguard list-devices'], knowledge_gap=null.\n   - PRIORITY 4 — USBGUARD_INACTIVE: verdict='policy_drift', remediation_commands=['systemctl start usbguard.service'], escalate_to_cloud=false, knowledge_gap=null.\n4. FILESYSTEM FACTS: FAT32 (vfat) has a hard 4 GiB (4.29 GB) max single-file limit; use exFAT (exfatprogs) for cross-platform USB drives needing >4 GB files, ext4 for Linux-only, NTFS for Windows/Linux. Always identify USB disks by /dev/disk/by-id/usb-* because /dev/sdX letters can swap.",
   "valid_commands": [
     "lsusb",
     "lsblk -o NAME,MODEL,TRAN,SIZE,FSTYPE,LABEL,MOUNTPOINT",
@@ -22,13 +22,15 @@
     "NEVER emit 'ufw deny <vid>:<pid>/usb' or 'ufw deny 32768/udp' on a USB alert.",
     "NEVER write USB IDs into local_sentinel.process_guard.blocked_listening_ports.",
     "NEVER invent local_sentinel.process_guard.unauthorized_usb_devices.",
-    "NEVER emit bare 'clamdscan' for USB peripheral policy drift."
+    "NEVER emit bare 'clamdscan' for USB peripheral policy drift.",
+    "NEVER put English advice sentences inside remediation_commands.",
+    "NEVER repeat 'usbguard block-device' when code is already USBGUARD_DEVICE_BLOCKED."
   ],
   "few_shot_examples": [
     {
-      "scenario": "UNAUTHORIZED_USB_DEVICE usb:0781:55a5 (SanDisk Corp. Cruzer U, interface 08:06:50) already allowed in usbguard-daemon logs",
+      "scenario": "UNAUTHORIZED_USB_DEVICE usb:0781:55a5 (SanDisk Corp. Cruzer U, interface 08:06:50 only) already allowed in usbguard-daemon logs",
       "output": {
-        "root_cause": "Mass-storage USB flash drive 0781:55a5 (SanDisk Cruzer U) is permitted in USBGuard but not yet listed in local_sentinel.peripherals.allowed_usb_ids.",
+        "root_cause": "Mass-storage USB flash drive 0781:55a5 (SanDisk Cruzer U) is permitted in USBGuard without HID keyboard interfaces, representing policy drift with local_sentinel.peripherals.allowed_usb_ids.",
         "confidence": 0.94,
         "risk_level": "low",
         "verdict": "policy_drift",
@@ -39,14 +41,15 @@
         "remediation_commands": [],
         "suggested_config_rule": null,
         "escalate_to_cloud": false,
-        "escalation_reason": null
+        "escalation_reason": null,
+        "knowledge_gap": null
       }
     },
     {
-      "scenario": "UNAUTHORIZED_USB_DEVICE usb:1337:beef presenting HID keyboard interface 03:01:01 alongside mass storage (usbguard device id 52)",
+      "scenario": "UNAUTHORIZED_USB_DEVICE usb:1337:beef (61: allow id 1337:beef with-interface { 08:06:50 03:01:01 }) presenting HID keyboard interface 03:01:01 alongside mass storage",
       "output": {
-        "root_cause": "Unrecognized USB device 1337:beef exposes an unexpected HID keyboard interface (03:01:01), consistent with a potential BadUSB keystroke-injection attack.",
-        "confidence": 0.92,
+        "root_cause": "Unrecognized composite USB device 1337:beef exposes an unexpected HID keyboard interface (03:01:01) alongside mass storage, consistent with a BadUSB keystroke-injection attack.",
+        "confidence": 0.95,
         "risk_level": "high",
         "verdict": "malicious",
         "diagnostic_commands": [
@@ -54,11 +57,30 @@
           "lsusb"
         ],
         "remediation_commands": [
-          "usbguard block-device 52"
+          "usbguard block-device 61"
         ],
         "suggested_config_rule": null,
         "escalate_to_cloud": true,
-        "escalation_reason": "Unexpected USB HID keyboard interface indicates possible BadUSB attack."
+        "escalation_reason": "Unexpected USB HID keyboard interface 03:01:01 on composite flash device indicates BadUSB attack.",
+        "knowledge_gap": null
+      }
+    },
+    {
+      "scenario": "USBGUARD_DEVICE_BLOCKED usbguard:blocked:0a5c:4500 (28: block id 0a5c:4500 name BCM2046B1 via-port 3-1.5 with-interface 09:00:00, already in allowed_usb_ids)",
+      "output": {
+        "root_cause": "Built-in Broadcom BCM2046B1 USB hub (0a5c:4500, interface 09:00:00) was blocked by USBGuard due to hardcoded via-port bus-number drift across reboot.",
+        "confidence": 0.94,
+        "risk_level": "low",
+        "verdict": "policy_drift",
+        "diagnostic_commands": [
+          "usbguard list-devices",
+          "lsusb"
+        ],
+        "remediation_commands": [],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": false,
+        "escalation_reason": null,
+        "knowledge_gap": null
       }
     }
   ]

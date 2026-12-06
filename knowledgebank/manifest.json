@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0.0",
+  "schema_version": "2.1.0",
   "target_os": "Ubuntu 24.04 LTS (Linux)",
   "target_models": [
     "gemma4-fast",
@@ -48,6 +48,10 @@
           "MONITORED_FILE_DELETED",
           "FILE_INTEGRITY_COMPROMISED",
           "UNAUTHORIZED_PERSISTENCE_FILE_CREATED",
+          "EDR_PERSISTENCE_MODIFIED_REALTIME",
+          "EDR_PERSISTENCE_WRITE",
+          "EDR_IDENTITY_FILE_MODIFIED",
+          "EDR_SENTINEL_TAMPERING",
           "HIGH_DISK_USAGE"
         ],
         "component_prefixes": [
@@ -157,6 +161,13 @@
           "FILELESS_MEMFD_PROCESS_DETECTED",
           "ROGUE_TEMP_PROCESS_DETECTED",
           "ROGUE_TEMP_SCRIPT_DETECTED",
+          "EDR_TEMP_EXECUTABLE_DROPPED",
+          "EDR_AUDIT_TEMP_EXEC",
+          "EDR_AUDIT_TEMP_SCRIPT_EXEC",
+          "EDR_FILELESS_MEMFD_EXEC",
+          "EDR_SUSPICIOUS_SHELL_CRADLE",
+          "EDR_KERNEL_MODULE_ACTIVITY",
+          "EDR_PROCESS_INJECTION_PTRACE",
           "UNAUTHORIZED_HIGH_RESOURCE_PROCESS",
           "SSH_BRUTE_FORCE_DETECTED",
           "CLAMAV_DB_STALE",
@@ -167,6 +178,8 @@
           "process:",
           "pid:",
           "edr:",
+          "edr_inotify:",
+          "edr_audit:",
           "auth:",
           "ssh:",
           "clamav:"

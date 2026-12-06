@@ -9,6 +9,7 @@
     "baseline_storage_path": "/var/lib/sentinel-healer/sentinel_baseline.json",
     "forensic_ledger_path": "/var/lib/sentinel-healer/forensic_ledger.jsonl",
     "knowledge_gaps_file": "/var/lib/sentinel-healer/knowledge_gaps.jsonl",
+    "knowledge_gap_escalation_file": "/var/lib/sentinel-healer/knowledge_gap_escalation.json",
     "require_interactive_confirmation": true
   },
   "local_sentinel": {
@@ -329,6 +330,8 @@
     "auto_execute_min_confidence": 0.7,
     "auto_apply_config_rules": true,
     "auto_execute_low_risk_advice": false,
+    "knowledge_gap_escalate_threshold": 3,
+    "knowledge_gap_escalate_target": "agent",
     "pending_advice_file": "/var/lib/sentinel-healer/pending_advice.json"
   }
 }

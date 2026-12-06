@@ -1,0 +1,564 @@
+"""
+Knowledge-Gap Distillation, Escalation & Gemma Self-Healing Trainer (Sentinel Stack).
+
+Closes the autonomous learning loop for local Gemma 4 models (`gemma4-fast` / `gemma4-smart`):
+1. Scoops & deduplicates recorded knowledge gaps across system (`/var/lib/sentinel-healer/knowledge_gaps.jsonl`)
+   and user/drill (`~/.local/state/sentinel-healer/knowledge_gaps.jsonl`) ledgers.
+2. Routes each gap to its target modular Knowledgebank skill pack (`knowledgebank/skills/*.json`)
+   and domain manual (`knowledgebank/domains/*.md`).
+3. Escalates unresolved gaps either:
+   - To an **Admin Agent / Operator** (`escalate_target="agent"`): generates a structured JSON +
+     Markdown handoff packet ready for Antigravity, OpenCode, or human review ($0.00).
+   - To **Cloud Gemini** (`escalate_target="cloud"`): synthesizes candidate skill-rule and
+     few-shot updates via `gemini-3.1-flash-lite` and validates EVERY proposed remediation command
+     and config key through `sentinel_modules.security_utils` before anything can be applied.
+4. Supports threshold-based escalation triggers from `sentinel-healer` so Gemma self-healing
+   can be kicked off automatically once unresolved gaps accumulate.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from sentinel_modules.knowledge_gap import (
+    CANONICAL_SYSTEM_GAPS_FILE,
+    DEFAULT_USER_GAPS_FILE,
+    read_knowledge_gaps,
+)
+from sentinel_modules.security_utils import (
+    FORBIDDEN_SHELL_TOKENS,
+    PROTECTED_CONFIG_KEYS,
+    atomic_write_json,
+    validate_remediation_command,
+)
+from sentinel_modules.triage_skill import resolve_knowledgebank_dir, select_skill_ids
+
+# Intentional No-Hallucination benchmark scenarios that must remain UNCOVERED in Gemma's
+# skills so `scripts/run_gemma_drills.py` continues verifying Gemma refuses to guess on
+# unfamiliar subsystems (e.g. ZFS / eBPF).
+INTENTIONAL_BENCHMARK_ANOMALY_CODES = frozenset(
+    {
+        "ZFS_ARC_METADATA_MISMATCH",
+        "ZFS_ARC_CORRUPTION",
+        "EBPF_VERIFIER_REG_SPILL_FAULT",
+    }
+)
+
+# Synthetic unit-test noise patterns (e.g., historic test_sentinel_stack runs before gaps_file isolation)
+_SYNTHETIC_TEST_ACTIONS = frozenset({"rm -rf /"})
+
+
+def default_gap_ledger_paths() -> List[Path]:
+    """Returns all readable standard knowledge-gap ledger paths (system + user)."""
+    candidates: List[Path] = []
+    env_path = os.environ.get("SENTINEL_KNOWLEDGE_GAPS_FILE", "").strip()
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    candidates.append(CANONICAL_SYSTEM_GAPS_FILE)
+    candidates.append(DEFAULT_USER_GAPS_FILE.expanduser())
+
+    readable: List[Path] = []
+    seen: set[str] = set()
+    for p in candidates:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if p.is_file() and os.access(p, os.R_OK):
+                readable.append(p)
+        except OSError:
+            continue
+    return readable
+
+
+def _normalize_topic(topic: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9:_-]+", "_", str(topic or "").strip().lower()).strip("_")
+    return cleaned or "general"
+
+
+def route_gap_to_skill(gap: Dict[str, Any], kb_dir: Optional[Path] = None) -> str:
+    """Determines the primary domain skill ID that should absorb a recorded knowledge gap."""
+    code = str(gap.get("anomaly_code") or "")
+    comp = str(gap.get("component") or "")
+    text = " ".join(
+        str(gap.get(k) or "")
+        for k in ("topic", "what_was_unknown", "recommended_skill_update", "attempted_action")
+    )
+    selected = select_skill_ids(
+        anomaly_code=code,
+        component=comp,
+        text=text,
+        kb_dir=kb_dir,
+        include_always=False,
+    )
+    if selected:
+        return selected[0]
+    lower = text.lower()
+    if any(k in lower for k in ("usb", "usbguard", "lsusb", "fat32", "exfat", "mount", "storage")):
+        return "usb_and_storage"
+    if any(k in lower for k in ("ufw", "port", "udp", "tcp", "iptables", "interface", "sysctl", "enx")):
+        return "networking_and_ports"
+    if any(k in lower for k in ("systemd", "snap", "authorized_keys", "sshd", "disk", "journalctl")):
+        return "linux_os_and_systemd"
+    if any(k in lower for k in ("memfd", "shm", "tmp", "clamav", "brute", "modprobe", "edr")):
+        return "processes_edr_and_malware"
+    if any(k in lower for k in ("php", "webshell", "html", "sftp", "website")):
+        return "web_forensics"
+    return "core_guardrails"
+
+
+def scoop_knowledge_gaps(
+    paths: Optional[Sequence[Path | str]] = None,
+    *,
+    include_benchmark_gaps: bool = False,
+    include_synthetic_test_noise: bool = False,
+    kb_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Collects, filters, routes, and deduplicates knowledge-gap records across ledgers.
+    Returns aggregated gap clusters sorted by occurrence count (descending) then recency.
+    """
+    resolved_paths = [Path(p).expanduser() for p in paths] if paths is not None else default_gap_ledger_paths()
+    resolved_kb = kb_dir or resolve_knowledgebank_dir()
+    buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+    for ledger_path in resolved_paths:
+        entries = read_knowledge_gaps(str(ledger_path), limit=0)
+        for entry in entries:
+            code = str(entry.get("anomaly_code") or "").strip()
+            source = str(entry.get("source") or "unknown").strip()
+            topic = str(entry.get("topic") or "unknown").strip()
+            attempted = str(entry.get("attempted_action") or "").strip()
+
+            if not include_benchmark_gaps and code in INTENTIONAL_BENCHMARK_ANOMALY_CODES:
+                continue
+            if not include_synthetic_test_noise and source == "validator_blocked_command" and attempted in _SYNTHETIC_TEST_ACTIONS:
+                continue
+
+            norm_topic = _normalize_topic(topic)
+            key = (source, code, norm_topic)
+            ts = str(entry.get("timestamp_utc") or "")
+            comp = str(entry.get("component") or "").strip()
+
+            if key not in buckets:
+                target_skill = route_gap_to_skill(entry, kb_dir=resolved_kb)
+                buckets[key] = {
+                    "gap_key": f"{source}:{code or 'NONE'}:{norm_topic}",
+                    "source": source,
+                    "anomaly_code": code,
+                    "topic": topic,
+                    "target_skill": target_skill,
+                    "count": 0,
+                    "first_seen": ts,
+                    "last_seen": ts,
+                    "models": [],
+                    "components": [],
+                    "what_was_unknown": str(entry.get("what_was_unknown") or "").strip(),
+                    "avoided_guess": entry.get("avoided_guess"),
+                    "attempted_action": entry.get("attempted_action"),
+                    "recommended_skill_update": entry.get("recommended_skill_update"),
+                    "ledger_sources": [],
+                }
+
+            rec = buckets[key]
+            rec["count"] += 1
+            if ts and (not rec["first_seen"] or ts < rec["first_seen"]):
+                rec["first_seen"] = ts
+            if ts and (not rec["last_seen"] or ts > rec["last_seen"]):
+                rec["last_seen"] = ts
+            model_name = str(entry.get("model") or "").strip()
+            if model_name and model_name not in rec["models"]:
+                rec["models"].append(model_name)
+            if comp and comp not in rec["components"] and len(rec["components"]) < 8:
+                rec["components"].append(comp)
+            ledger_str = str(ledger_path)
+            if ledger_str not in rec["ledger_sources"]:
+                rec["ledger_sources"].append(ledger_str)
+            # Prefer richer recommended_skill_update / what_was_unknown if later entry has more detail
+            new_upd = str(entry.get("recommended_skill_update") or "").strip()
+            if len(new_upd) > len(str(rec.get("recommended_skill_update") or "")):
+                rec["recommended_skill_update"] = new_upd
+
+    clusters = list(buckets.values())
+    clusters.sort(key=lambda item: (-int(item["count"]), str(item["last_seen"])), reverse=False)
+    return clusters
+
+
+def validate_proposed_skill_patch(patch: Dict[str, Any], kb_dir: Path) -> Tuple[bool, List[str]]:
+    """
+    Validates a candidate Knowledgebank skill patch (e.g. from Cloud Gemini or an Agent)
+    before it is allowed to mutate any `knowledgebank/skills/*.json` file.
+    """
+    errors: List[str] = []
+    if not isinstance(patch, dict):
+        return False, ["Patch must be a JSON object."]
+
+    skill_id = str(patch.get("skill_id") or "").strip()
+    if not skill_id or not re.fullmatch(r"[a-z0-9_]+", skill_id):
+        return False, [f"Invalid skill_id: {skill_id!r}"]
+
+    skill_file = kb_dir / "skills" / f"{skill_id}.json"
+    if not skill_file.is_file():
+        return False, [f"Target skill pack does not exist: {skill_file}"]
+
+    rule_add = str(patch.get("rule_addition") or "").strip()
+    never_add = str(patch.get("never_do_addition") or "").strip()
+    example = patch.get("few_shot_example")
+
+    if not rule_add and not never_add and not example:
+        errors.append("Patch contains no rule_addition, never_do_addition, or few_shot_example.")
+
+    if len(rule_add) > 600:
+        errors.append(f"rule_addition too long ({len(rule_add)} > 600 chars); keep skills concise.")
+
+    if example is not None:
+        if not isinstance(example, dict):
+            errors.append("few_shot_example must be an object or null.")
+        else:
+            scenario = str(example.get("scenario") or "").strip()
+            out = example.get("output")
+            if not scenario or not isinstance(out, dict):
+                errors.append("few_shot_example requires non-empty 'scenario' and 'output' dict.")
+            else:
+                verdict = str(out.get("verdict") or "").strip()
+                if verdict not in ("benign_os_activity", "policy_drift", "suspicious", "malicious"):
+                    errors.append(f"Invalid few-shot verdict: {verdict!r}")
+                rems = out.get("remediation_commands") or []
+                if not isinstance(rems, list):
+                    errors.append("few_shot_example.output.remediation_commands must be a list.")
+                else:
+                    for cmd in rems:
+                        ok, _, reason = validate_remediation_command(str(cmd))
+                        if not ok:
+                            errors.append(f"Unsafe few-shot remediation command {cmd!r}: {reason}")
+                diags = out.get("diagnostic_commands") or []
+                if isinstance(diags, list):
+                    for dcmd in diags:
+                        if any(tok in str(dcmd) for tok in FORBIDDEN_SHELL_TOKENS):
+                            errors.append(f"Forbidden shell metacharacter in diagnostic command {dcmd!r}")
+                cfg_rule = out.get("suggested_config_rule")
+                if isinstance(cfg_rule, dict):
+                    rkey = str(cfg_rule.get("key") or "").strip()
+                    if rkey in PROTECTED_CONFIG_KEYS:
+                        errors.append(f"Few-shot suggested_config_rule targets protected key {rkey!r}")
+
+    return len(errors) == 0, errors
+
+
+def apply_validated_skill_patches(
+    patches: Sequence[Dict[str, Any]],
+    kb_dir: Path,
+    *,
+    dry_run: bool = True,
+) -> Dict[str, Any]:
+    """
+    Applies validated candidate patches idempotently into `knowledgebank/skills/*.json`.
+    Rejects any patch failing `validate_proposed_skill_patch`.
+    """
+    applied: List[Dict[str, Any]] = []
+    rejected: List[Dict[str, Any]] = []
+
+    for patch in patches:
+        ok, errs = validate_proposed_skill_patch(patch, kb_dir)
+        if not ok:
+            rejected.append({"patch": patch, "errors": errs})
+            continue
+
+        skill_id = str(patch["skill_id"]).strip()
+        skill_path = kb_dir / "skills" / f"{skill_id}.json"
+        pack = json.loads(skill_path.read_text(encoding="utf-8"))
+        changed = False
+
+        rule_add = str(patch.get("rule_addition") or "").strip()
+        if rule_add:
+            block = str(pack.get("prompt_block") or "").rstrip()
+            if rule_add not in block:
+                pack["prompt_block"] = f"{block}\n   - {rule_add}" if not rule_add.startswith("-") else f"{block}\n   {rule_add}"
+                changed = True
+
+        never_add = str(patch.get("never_do_addition") or "").strip()
+        if never_add:
+            never_list = pack.setdefault("never_do", [])
+            if isinstance(never_list, list) and never_add not in never_list:
+                never_list.append(never_add)
+                changed = True
+
+        example = patch.get("few_shot_example")
+        if isinstance(example, dict):
+            examples = pack.setdefault("few_shot_examples", [])
+            existing_scenarios = {str(ex.get("scenario") or "").strip() for ex in examples if isinstance(ex, dict)}
+            if str(example.get("scenario") or "").strip() not in existing_scenarios:
+                examples.append(example)
+                changed = True
+
+        if changed and not dry_run:
+            skill_path.write_text(json.dumps(pack, indent=2) + "\n", encoding="utf-8")
+
+        applied.append(
+            {
+                "skill_id": skill_id,
+                "skill_file": str(skill_path),
+                "changed": changed,
+                "dry_run": dry_run,
+            }
+        )
+
+    return {"applied": applied, "rejected": rejected}
+
+
+def build_agent_escalation_packet(
+    gaps: Sequence[Dict[str, Any]],
+    kb_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Builds a structured JSON + Markdown handoff packet for escalating accumulated Gemma
+    knowledge gaps to Antigravity, OpenCode, or a human engineer for self-healing updates.
+    """
+    resolved_kb = kb_dir or resolve_knowledgebank_dir()
+    ts = datetime.now(timezone.utc).isoformat()
+    by_skill: Dict[str, List[Dict[str, Any]]] = {}
+    for g in gaps:
+        by_skill.setdefault(str(g.get("target_skill") or "core_guardrails"), []).append(dict(g))
+
+    md_lines: List[str] = [
+        "# Sentinel Stack — Gemma Knowledge-Gap Self-Healing Packet",
+        f"- Generated: `{ts}`",
+        f"- Unresolved unique gaps: **{len(gaps)}**",
+        f"- Target Knowledgebank: `{resolved_kb}`",
+        "",
+        "## Action Plan (Self-Healing Loop)",
+        "1. Review each gap cluster below and add verified rules/examples to the target skill pack (`knowledgebank/skills/<skill>.json`) and domain manual (`knowledgebank/domains/*.md`).",
+        "2. Add regression drills to `knowledgebank/drills/linux_triage_drills.json`.",
+        "3. Compile Ollama Modelfiles: `python3 scripts/build_gemma_modelfiles.py`.",
+        "4. Rebuild local Gemma profiles & benchmark: `python3 scripts/train_gemma_from_gaps.py --rebuild-ollama --run-drills`.",
+        "5. Deploy & sync all layers: `./scripts/release.sh && ~/.local/bin/mirror-to-github`.",
+        "",
+    ]
+
+    for skill_id, items in sorted(by_skill.items()):
+        md_lines.append(f"## Target Skill: `{skill_id}` (`skills/{skill_id}.json`)")
+        for item in items:
+            md_lines.append(
+                f"- **[{item['source']}] `{item['anomaly_code'] or 'N/A'}` — {item['topic']}** "
+                f"(seen {item['count']}x, components: `{', '.join(item['components'][:4]) or 'n/a'}`)"
+            )
+            md_lines.append(f"  - Unknown/Failure: {item['what_was_unknown']}")
+            if item.get("attempted_action"):
+                md_lines.append(f"  - Blocked Action: `{item['attempted_action']}`")
+            if item.get("recommended_skill_update"):
+                md_lines.append(f"  - Recommended Update: {item['recommended_skill_update']}")
+        md_lines.append("")
+
+    return {
+        "schema_version": "1.0.0",
+        "generated_utc": ts,
+        "escalate_target": "agent",
+        "knowledgebank_dir": str(resolved_kb) if resolved_kb else "",
+        "unique_gap_count": len(gaps),
+        "gaps_by_skill": by_skill,
+        "gaps": list(gaps),
+        "handoff_markdown": "\n".join(md_lines).strip() + "\n",
+    }
+
+
+def synthesize_cloud_skill_patches(
+    gaps: Sequence[Dict[str, Any]],
+    kb_dir: Path,
+    *,
+    model: str = "gemini-3.1-flash-lite",
+    api_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Escalates unresolved knowledge gaps to Cloud Gemini to draft validated Knowledgebank
+    skill patches. Every returned patch is strictly vetted by `validate_proposed_skill_patch`.
+    """
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not key:
+        return {
+            "ok": False,
+            "error": "GEMINI_API_KEY is not set; use --escalate agent or configure GEMINI_API_KEY.",
+            "model": model,
+            "valid_patches": [],
+            "rejected_patches": [],
+        }
+    if not gaps:
+        return {"ok": True, "model": model, "valid_patches": [], "rejected_patches": []}
+
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"google-genai SDK unavailable: {exc}",
+            "model": model,
+            "valid_patches": [],
+            "rejected_patches": [],
+        }
+
+    manifest = json.loads((kb_dir / "manifest.json").read_text(encoding="utf-8"))
+    valid_skill_ids = [s["id"] for s in manifest.get("skills", []) if s.get("id")]
+
+    prompt = (
+        "You are a senior Ubuntu 24.04 Linux security engineer curating concise skill rules "
+        "for a small local Gemma 4 model operating Sentinel Stack.\n"
+        f"VALID skill_id values: {valid_skill_ids}\n"
+        "STRICT RULES:\n"
+        "1. Every command in few_shot_example.output.remediation_commands MUST be a single-binary "
+        "allowlisted command (ufw, systemctl, kill, usbguard, sysctl, ip, chmod, freshclam, clamdscan, journalctl, apt-get, augenrules) "
+        "with NO shell pipes (|), redirects (>), or chaining (&&, ;).\n"
+        "2. Keep each rule_addition under 400 characters, concrete, and unambiguous.\n"
+        "3. Never emit rules for intentional No-Hallucination benchmark topics (ZFS, eBPF).\n"
+        "4. Return ONLY valid JSON matching: "
+        '{"patches": [{"skill_id": "...", "rule_addition": "...", "never_do_addition": "..." | null, '
+        '"few_shot_example": {"scenario": "...", "output": {"root_cause": "...", "confidence": 0.95, '
+        '"risk_level": "low|medium|high", "verdict": "benign_os_activity|policy_drift|suspicious|malicious", '
+        '"diagnostic_commands": [], "remediation_commands": [], "suggested_config_rule": null, '
+        '"escalate_to_cloud": false, "escalation_reason": null, "knowledge_gap": null}} | null}]}\n\n'
+        f"Recorded Knowledge Gaps:\n{json.dumps(list(gaps), indent=2)}"
+    )
+
+    try:
+        client = genai.Client(api_key=key)
+        resp = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                temperature=0.1,
+                response_mime_type="application/json",
+            ),
+        )
+        raw_text = (getattr(resp, "text", None) or "").strip()
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"Cloud Gemini synthesis failed: {exc}",
+            "model": model,
+            "valid_patches": [],
+            "rejected_patches": [],
+        }
+
+    raw_patches = parsed.get("patches", []) if isinstance(parsed, dict) else []
+    valid_patches: List[Dict[str, Any]] = []
+    rejected_patches: List[Dict[str, Any]] = []
+    for p in raw_patches:
+        ok, errs = validate_proposed_skill_patch(p, kb_dir)
+        if ok:
+            valid_patches.append(p)
+        else:
+            rejected_patches.append({"patch": p, "errors": errs})
+
+    return {
+        "ok": True,
+        "model": model,
+        "valid_patches": valid_patches,
+        "rejected_patches": rejected_patches,
+    }
+
+
+def archive_resolved_gaps(
+    ledger_paths: Sequence[Path | str],
+    *,
+    keep_benchmark_gaps: bool = False,
+) -> Dict[str, Any]:
+    """
+    Moves processed knowledge-gap entries from active `knowledge_gaps.jsonl` files into
+    sibling `knowledge_gaps.resolved.jsonl` archives (0600) so future self-healing runs
+    only process genuinely new gaps.
+    """
+    archived_total = 0
+    kept_total = 0
+    touched: List[str] = []
+
+    for raw_path in ledger_paths:
+        p = Path(raw_path).expanduser()
+        if not p.is_file():
+            continue
+        entries = read_knowledge_gaps(str(p), limit=0)
+        if not entries:
+            continue
+        to_archive: List[Dict[str, Any]] = []
+        to_keep: List[Dict[str, Any]] = []
+        now_utc = datetime.now(timezone.utc).isoformat()
+        for entry in entries:
+            code = str(entry.get("anomaly_code") or "").strip()
+            if keep_benchmark_gaps and code in INTENTIONAL_BENCHMARK_ANOMALY_CODES:
+                to_keep.append(entry)
+            else:
+                rec = dict(entry)
+                rec["archived_utc"] = now_utc
+                to_archive.append(rec)
+
+        if not to_archive:
+            continue
+
+        archive_path = p.with_name(p.stem + ".resolved.jsonl")
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(archive_path, "a", encoding="utf-8") as af:
+            for item in to_archive:
+                af.write(json.dumps(item, ensure_ascii=True) + "\n")
+        try:
+            os.chmod(archive_path, 0o600)
+        except OSError:
+            pass
+
+        with open(p, "w", encoding="utf-8") as wf:
+            for item in to_keep:
+                wf.write(json.dumps(item, ensure_ascii=True) + "\n")
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+
+        archived_total += len(to_archive)
+        kept_total += len(to_keep)
+        touched.append(str(p))
+
+    return {
+        "archived_count": archived_total,
+        "kept_count": kept_total,
+        "ledgers_updated": touched,
+    }
+
+
+def check_escalation_threshold(
+    gaps_file: Optional[str],
+    *,
+    threshold: int = 3,
+    escalation_file: Optional[str] = None,
+    kb_dir: Optional[Path] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Evaluates whether accumulated unresolved Gemma knowledge gaps have reached the
+    self-healing escalation threshold. When triggered, writes an updated escalation
+    handoff packet so an autonomous admin agent, cloud trainer, or operator can heal
+    Gemma's Knowledgebank.
+    """
+    if threshold <= 0 or not gaps_file:
+        return False, {"unique_gap_count": 0, "threshold": threshold}
+
+    gaps = scoop_knowledge_gaps([gaps_file], include_benchmark_gaps=False, kb_dir=kb_dir)
+    count = len(gaps)
+    if count < threshold:
+        return False, {"unique_gap_count": count, "threshold": threshold}
+
+    packet = build_agent_escalation_packet(gaps, kb_dir=kb_dir)
+    packet["threshold"] = threshold
+    if escalation_file:
+        try:
+            atomic_write_json(escalation_file, packet, mode=0o600)
+        except OSError:
+            pass
+    return True, {
+        "unique_gap_count": count,
+        "threshold": threshold,
+        "escalation_file": escalation_file,
+        "target_skills": sorted(packet["gaps_by_skill"].keys()),
+    }
