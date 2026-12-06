@@ -2744,7 +2744,7 @@ class AIAdvisorEngine:
         self.provider = self.advisor_cfg.get("provider", "ollama_first")
         self.ollama_url = self.advisor_cfg.get("ollama_url", "http://127.0.0.1:11434/api/chat")
         self.ollama_model = self.advisor_cfg.get("ollama_model", "gemma4-fast")
-        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 8192))
+        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 16384))
         self.ollama_num_predict = int(self.advisor_cfg.get("ollama_num_predict", 512))
         self.cloud_fallback_enabled = bool(self.advisor_cfg.get("cloud_fallback_enabled", True))
 
@@ -3094,6 +3094,15 @@ class AIAdvisorEngine:
                     return None
                 validated = AIAdviceSchema.model_validate_json(content)
                 return validated.model_dump()
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="replace").strip()[:300]
+            except Exception:
+                pass
+            detail = f" ({err_body})" if err_body else ""
+            self.logger.warning(f"Ollama HTTP error {e.code} at {self.ollama_url}{detail}")
+            return None
         except urllib.error.URLError as e:
             self.logger.warning(f"Ollama instance unreachable at {self.ollama_url}: {e}")
             return None
