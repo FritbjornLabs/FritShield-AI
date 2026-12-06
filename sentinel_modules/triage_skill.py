@@ -182,7 +182,41 @@ def _select_skill_ids(
     return selected
 
 
-def _format_skill_pack(pack: Dict[str, Any], include_examples: bool = True, max_examples: int = 1) -> str:
+def select_skill_ids(
+    anomaly_code: str = "",
+    component: str = "",
+    text: str = "",
+    *,
+    kb_dir: Optional[Path] = None,
+    include_always: bool = True,
+    max_domain_packs: int = 2,
+) -> List[str]:
+    """Public domain-router helper returning matching Knowledgebank skill IDs."""
+    resolved = kb_dir or resolve_knowledgebank_dir()
+    if resolved is None:
+        return []
+    try:
+        manifest, _ = _load_manifest_and_skills(str(resolved))
+    except Exception:
+        return []
+    selected = _select_skill_ids(
+        manifest,
+        anomaly_code=anomaly_code,
+        component=component,
+        text=text,
+        max_domain_packs=max_domain_packs,
+    )
+    if include_always:
+        return selected
+    always_set = {
+        str(entry.get("id", "")).strip()
+        for entry in manifest.get("skills", [])
+        if entry.get("always_load")
+    }
+    return [sid for sid in selected if sid not in always_set]
+
+
+def _format_skill_pack(pack: Dict[str, Any], include_examples: bool = True, max_examples: int = 3) -> str:
     parts: List[str] = []
     block = str(pack.get("prompt_block", "")).strip()
     if block:
@@ -258,7 +292,7 @@ def build_local_advisor_skill_block(
             _format_skill_pack(
                 pack,
                 include_examples=(include_examples and sid != "core_guardrails"),
-                max_examples=1,
+                max_examples=3,
             )
         )
     return "\n\n".join(rendered_sections)

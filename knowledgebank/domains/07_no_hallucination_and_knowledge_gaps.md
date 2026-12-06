@@ -37,8 +37,11 @@ Sentinel Stack records gaps from **three sources**:
 2. `validator_blocked_command` / `validator_blocked_config` — Sentinel's safety validators caught and blocked a hallucinated command or invalid config key.
 3. `drill_failure` — The Gemma drill harness recorded a failed scenario during a learning/benchmark session.
 
-## 3. Closing Recorded Gaps (Feedback Loop)
-1. Inspect recorded gaps in `knowledge_gaps.jsonl`.
-2. Add the verified Linux fact or Sentinel rule to the matching manual (`knowledgebank/domains/*.md`) and skill pack (`knowledgebank/skills/*.json`).
-3. Add a regression drill to `knowledgebank/drills/linux_triage_drills.json`.
-4. Rebuild Gemma (`./scripts/release.sh`) and re-run `scripts/run_gemma_drills.py` to confirm the gap is closed.
+## 3. Closing Recorded Gaps (Automated & Agent Self-Healing Feedback Loop)
+1. **Automatic threshold escalation**: Whenever unique unresolved gaps in `knowledge_gaps.jsonl` reach `ai_advisor.knowledge_gap_escalate_threshold` (default `3`), `sentinel-healer` automatically writes a structured handoff packet to `/var/lib/sentinel-healer/knowledge_gap_escalation.json` and logs a self-healing notice.
+2. **Scoop & escalate gaps** via `scripts/train_gemma_from_gaps.py`:
+   - Inspect unique gaps routed by target skill: `python3 scripts/train_gemma_from_gaps.py`
+   - Escalate to an Admin Agent / Antigravity / OpenCode (`$0.00`): `python3 scripts/train_gemma_from_gaps.py --escalate agent`
+   - Escalate to Cloud Gemini (`gemini-3.1-flash-lite`) with strict command/config validation: `python3 scripts/train_gemma_from_gaps.py --escalate cloud` (add `--apply --rebuild-ollama --run-drills --archive-gaps` once ready to promote).
+3. **Verify & deploy**:
+   - Recompile Modelfiles (`python3 scripts/build_gemma_modelfiles.py`), run drills (`python3 scripts/run_gemma_drills.py`), and sync all layers (`./scripts/release.sh && ~/.local/bin/mirror-to-github`).

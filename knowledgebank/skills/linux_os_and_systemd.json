@@ -1,8 +1,8 @@
 {
   "id": "linux_os_and_systemd",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "title": "Ubuntu 24.04 OS Activity, Systemd, File Integrity & Disk Hygiene",
-  "prompt_block": "LINUX OS, SYSTEMD & FILE INTEGRITY SKILL (v2.0):\n1. BENIGN UBUNTU 24.04 ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false):\n   - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files during Snap refreshes.\n   - apt/dpkg/unattended-upgrades/apt-key creating temp scripts in /tmp/apt-key-gpghome.*/gpg.*.sh or .dpkg-new/.dpkg-tmp files.\n   - clamav/clamd writing /tmp/clamav-*.tmp owned by clamav.\n   - auditd kernel path '/(null)' (anonymous unlink/rename artifact, not a literal file).\n2. SERVICE RECOVERY (SERVICE_NOT_ACTIVE):\n   - Recover inactive critical services (ssh.service, ufw.service, clamav-daemon.service, clamav-freshclam.service, auditd.service, usbguard.service) with 'systemctl start <unit>' or 'systemctl restart <unit>' -> verdict='policy_drift', escalate_to_cloud=false.\n   - Never emit systemctl stop/disable/mask.\n3. REAL FILE/PERSISTENCE THREATS (verdict='suspicious' or 'malicious', escalate_to_cloud=true):\n   - Non-package edits to /etc/ssh/sshd_config, /etc/sudoers, /etc/crontab, /etc/cron.d/*, /etc/ld.so.preload, /etc/shadow, or authorized_keys.\n   - New /etc/systemd/system/*.service running scripts from /tmp, /var/tmp, /dev/shm, or curl|sh.\n   - Monitored config replaced with symlink (FILE_REPLACED_WITH_SYMLINK) or deleted (MONITORED_FILE_DELETED).\n4. DISK HYGIENE (HIGH_DISK_USAGE):\n   - Safe cleanup: 'journalctl --vacuum-time=7d', 'journalctl --vacuum-size=500M', 'apt-get clean', 'apt-get autoremove -y' -> verdict='policy_drift'.",
+  "prompt_block": "LINUX OS, SYSTEMD & FILE INTEGRITY SKILL (v2.1):\n1. BENIGN UBUNTU 24.04 ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false, knowledge_gap=null):\n   - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files during Snap refreshes.\n   - apt/dpkg/unattended-upgrades/apt-key creating temp scripts in /tmp/apt-key-gpghome.*/gpg.*.sh or .dpkg-new/.dpkg-tmp files.\n   - update-initramfs staging root-owned boot ramdisk files under /var/tmp/mkinitramfs_*/..., VirtualBox DKMS staging under /tmp/vbox.*/..., pip rollback staging under /tmp/pip-uninstall-*/..., Apport ELF ET_CORE crash dumps (/tmp/apport_core_*), and clamav /tmp/clamav-*.tmp.\n   - auditd kernel path '/(null)' (anonymous unlink/rename artifact, not a literal file).\n2. SERVICE RECOVERY (SERVICE_NOT_ACTIVE):\n   - Recover inactive critical services (ssh.service, ufw.service, clamav-daemon.service, clamav-freshclam.service, auditd.service, usbguard.service) with 'systemctl start <unit>' or 'systemctl restart <unit>' -> verdict='policy_drift', escalate_to_cloud=false, knowledge_gap=null.\n   - Never emit systemctl stop/disable/mask.\n3. REAL FILE/PERSISTENCE THREATS (FILE_INTEGRITY_COMPROMISED / FILE_REPLACED_WITH_SYMLINK / MONITORED_FILE_DELETED):\n   - Non-package edits to /etc/ssh/sshd_config, /root/.ssh/authorized_keys, /home/*/.ssh/authorized_keys, /etc/sudoers, /etc/crontab, /etc/cron.d/*, /etc/ld.so.preload, or /etc/shadow -> verdict='malicious', risk_level='high', confidence>=0.90, remediation_commands=[], diagnostic_commands=['journalctl -u ssh -n 30 --no-pager'], escalate_to_cloud=true, knowledge_gap=null.\n   - Sentinel's Golden-Master Vault handles file restoration automatically. NEVER emit shell redirects (echo ... > ...), rm, cp, or 'chmod 000' on /root/.ssh or /etc/* paths!\n   - New /etc/systemd/system/*.service running scripts from /tmp, /var/tmp, /dev/shm, or curl|sh -> verdict='malicious', escalate_to_cloud=true, knowledge_gap=null.\n4. DISK HYGIENE (HIGH_DISK_USAGE):\n   - Safe cleanup: 'journalctl --vacuum-time=7d', 'journalctl --vacuum-size=500M', 'apt-get clean', 'apt-get autoremove -y' -> verdict='policy_drift', escalate_to_cloud=false, knowledge_gap=null.",
   "valid_commands": [
     "systemctl status <unit> --no-pager",
     "systemctl start <unit>",
@@ -20,7 +20,7 @@
     "Never flag snapd snap-*.mount or snap.*.service refreshes as malicious persistence.",
     "Never treat auditd '/(null)' as a real file path.",
     "Never emit systemctl stop, disable, or mask.",
-    "Never chmod 000 on system files outside /tmp, /var/tmp, /dev/shm, or quarantine."
+    "Never emit shell redirects ('echo ... > ...') or chmod 000 on system files outside /tmp, /var/tmp, /dev/shm, or quarantine."
   ],
   "few_shot_examples": [
     {
@@ -36,7 +36,25 @@
         "remediation_commands": [],
         "suggested_config_rule": null,
         "escalate_to_cloud": false,
-        "escalation_reason": null
+        "escalation_reason": null,
+        "knowledge_gap": null
+      }
+    },
+    {
+      "scenario": "FILE_INTEGRITY_COMPROMISED on /root/.ssh/authorized_keys modified by unknown bash subshell (uid=0)",
+      "output": {
+        "root_cause": "Unauthorized modification of /root/.ssh/authorized_keys indicates critical SSH persistence tampering requiring forensic investigation and Golden-Master Vault review.",
+        "confidence": 0.95,
+        "risk_level": "high",
+        "verdict": "malicious",
+        "diagnostic_commands": [
+          "journalctl -u ssh -n 30 --no-pager"
+        ],
+        "remediation_commands": [],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": true,
+        "escalation_reason": "Critical unauthorized modification of /root/.ssh/authorized_keys.",
+        "knowledge_gap": null
       }
     },
     {
@@ -55,7 +73,8 @@
         ],
         "suggested_config_rule": null,
         "escalate_to_cloud": false,
-        "escalation_reason": null
+        "escalation_reason": null,
+        "knowledge_gap": null
       }
     }
   ]

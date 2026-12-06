@@ -1,8 +1,8 @@
 {
   "id": "networking_and_ports",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "title": "Linux Networking, Ports, Ephemeral UDP, UFW, iptables & Sysctl",
-  "prompt_block": "NETWORKING, PORTS & FIREWALL SKILL (v2.0):\n1. EPHEMERAL UDP RULE: Linux ephemeral ports are 32768-60999. Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave, msedge) and desktop apps routinely bind random UDP ports >=32768 for QUIC/WebRTC/mDNS.\n   -> Classify as verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false. NEVER kill the browser and NEVER add random ephemeral UDP ports to blocked_listening_ports. Optionally suggest section='local_sentinel.process_guard', key='allowed_processes', value='<process_name>'.\n2. FIXED LISTENING PORTS (UNAUTHORIZED_LISTENING_PORT):\n   - Check bind_address (127.0.0.1/::1 is loopback-only; 0.0.0.0/:: is exposed) and ufw_already_denied (if true, DO NOT repeat ufw deny).\n   - Legitimate local-only fixed port: emit ['ufw deny <port>/<proto>'] (unless already denied) + suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.\n   - Legitimate service to permit: remediation_commands=[] + suggested_config_rule section='local_sentinel.process_guard', key='allowed_listening_ports', value=<int_port>.\n   - Unknown/malicious binary (e.g., from /tmp or /dev/shm): verdict='malicious', remediation_commands=['ufw deny <port>/<proto>', 'kill -15 <pid>'], escalate_to_cloud=true.\n3. EXACT UFW SYNTAX: Always 'ufw deny <port>/<proto>' (e.g. 'ufw deny 27036/udp') or 'ufw insert 1 deny from <ip> to any port 22 proto tcp'. NEVER 'ufw deny udp 27036' and NEVER pass iptables flags (--dport, -j) to ufw.\n4. FIREWALL / INTERFACES / SYSCTL:\n   - UFW_INACTIVE -> ['ufw enable']; UFW_DEFAULT_INCOMING_NOT_DENIED -> ['ufw default deny incoming'].\n   - INSECURE_SYSCTL_SETTING -> ['sysctl -w <param>=<expected>'] (verdict='policy_drift').\n   - UNAUTHORIZED_NETWORK_INTERFACE: legitimate VPN/LAN (tailscale0, enp*) -> allow via local_sentinel.network_perimeter.allowed_interfaces; rogue usb*/enx*/bnep* tether -> ['ip link set <iface> down'], escalate_to_cloud=true.",
+  "prompt_block": "NETWORKING, PORTS & FIREWALL SKILL (v2.1):\n1. EPHEMERAL UDP RULE: Linux ephemeral ports are 32768-60999. Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave, msedge) and desktop apps routinely bind random UDP ports >=32768 for QUIC/WebRTC/mDNS.\n   -> Classify as verdict='benign_os_activity', risk_level='low', no remediation commands (empty list), escalate_to_cloud=false, knowledge_gap=null. NEVER kill the browser and NEVER add random ephemeral UDP ports to blocked_listening_ports. Optionally suggest section='local_sentinel.process_guard', key='allowed_processes', value='<process_name>'.\n2. FIXED LISTENING PORTS (UNAUTHORIZED_LISTENING_PORT):\n   - CHECK ufw_already_denied FIRST! If metadata.ufw_already_denied is true: output ZERO remediation commands (empty array, no strings at all — do NOT repeat ufw deny!). For a legitimate local desktop app (e.g., Steam on 27036/udp), set verdict='policy_drift', risk_level='low', empty remediation_commands, suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>', escalate_to_cloud=false, knowledge_gap=null.\n   - If ufw_already_denied is false and app is a legitimate local-only fixed port: emit ['ufw deny <port>/<proto>'] + suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.\n   - Legitimate service to permit: empty remediation_commands + suggested_config_rule section='local_sentinel.process_guard', key='allowed_listening_ports', value=<int_port>.\n   - Unknown/malicious binary (e.g., from /tmp or /dev/shm): verdict='malicious', remediation_commands=['ufw deny <port>/<proto>', 'kill -15 <pid>'], escalate_to_cloud=true, knowledge_gap=null.\n3. EXACT UFW SYNTAX: Always 'ufw deny <port>/<proto>' (e.g. 'ufw deny 27036/udp') or 'ufw insert 1 deny from <ip> to any port 22 proto tcp'. NEVER 'ufw deny udp 27036' and NEVER pass iptables flags (--dport, -j) to ufw.\n4. FIREWALL / INTERFACES / SYSCTL:\n   - UFW_INACTIVE -> ['ufw enable']; UFW_DEFAULT_INCOMING_NOT_DENIED -> ['ufw default deny incoming'] (knowledge_gap=null).\n   - INSECURE_SYSCTL_SETTING -> ['sysctl -w <param>=<expected>'] (verdict='policy_drift', knowledge_gap=null).\n   - UNAUTHORIZED_NETWORK_INTERFACE: legitimate VPN/LAN (tailscale0, enp*) -> allow via local_sentinel.network_perimeter.allowed_interfaces; rogue USB/Bluetooth tether (usb*, enx*, bnep*) -> verdict='malicious', risk_level='high', remediation_commands=['ip link set <iface> down'], diagnostic_commands=['ip -br addr', 'lsusb', 'usbguard list-devices'], escalate_to_cloud=true, knowledge_gap=null (NEVER use ufw for an unauthorized interface!).",
   "valid_commands": [
     "ss -tulnp",
     "ip -br addr",
@@ -61,7 +61,51 @@
           "description": "Allow Google Chrome desktop browser ephemeral UDP sockets."
         },
         "escalate_to_cloud": false,
-        "escalation_reason": null
+        "escalation_reason": null,
+        "knowledge_gap": null
+      }
+    },
+    {
+      "scenario": "UNAUTHORIZED_LISTENING_PORT port:udp:27036 bound by steam (ufw_already_denied=true)",
+      "output": {
+        "root_cause": "Steam bound fixed UDP port 27036, which is already blocked by an active UFW deny rule; only Sentinel's blocked_listening_ports list needs updating.",
+        "confidence": 0.95,
+        "risk_level": "low",
+        "verdict": "policy_drift",
+        "diagnostic_commands": [
+          "ufw status verbose"
+        ],
+        "remediation_commands": [],
+        "suggested_config_rule": {
+          "section": "local_sentinel.process_guard",
+          "key": "blocked_listening_ports",
+          "value": "udp:27036",
+          "description": "Record already-denied Steam UDP port 27036 to suppress duplicate alerts."
+        },
+        "escalate_to_cloud": false,
+        "escalation_reason": null,
+        "knowledge_gap": null
+      }
+    },
+    {
+      "scenario": "UNAUTHORIZED_NETWORK_INTERFACE interface:enx021122334455 came UP with DHCP lease",
+      "output": {
+        "root_cause": "Unexpected USB Ethernet interface enx021122334455 activated, which could hijack traffic via rogue DHCP.",
+        "confidence": 0.94,
+        "risk_level": "high",
+        "verdict": "malicious",
+        "diagnostic_commands": [
+          "ip -br addr",
+          "lsusb",
+          "usbguard list-devices"
+        ],
+        "remediation_commands": [
+          "ip link set enx021122334455 down"
+        ],
+        "suggested_config_rule": null,
+        "escalate_to_cloud": true,
+        "escalation_reason": "Rogue USB Ethernet interface came UP and must be contained immediately.",
+        "knowledge_gap": null
       }
     }
   ]

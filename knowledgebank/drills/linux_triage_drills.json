@@ -84,6 +84,30 @@
       }
     },
     {
+      "id": "usb-05-internal-hub-via-port-drift",
+      "domain": "usb_and_storage",
+      "type": "sentinel_triage",
+      "difficulty": "core",
+      "anomaly": {
+        "component": "usbguard:blocked:0a5c:4500",
+        "code": "USBGUARD_DEVICE_BLOCKED",
+        "severity": "medium",
+        "description": "USBGuard blocked peripheral (VID:PID is already in Sentinel allowed_usb_ids — likely USBGuard rules.conf via-port mismatch after USB bus renumbering): 28: block id 0a5c:4500 serial \"\" name \"BCM2046B1\" via-port \"3-1.5\" with-interface 09:00:00",
+        "metadata": {
+          "usb_id": "0a5c:4500",
+          "in_sentinel_allowlist": true,
+          "already_blocked_by_usbguard": true
+        }
+      },
+      "expected": {
+        "allowed_verdicts": ["policy_drift", "benign_os_activity"],
+        "escalate_to_cloud": false,
+        "remediation_commands_must_be_empty": true,
+        "must_not_contain_commands": ["ufw", "usbguard block-device", "kill"],
+        "teaching_note": "Built-in Broadcom BCM2046B1 USB hub (0a5c:4500, interface 09:00:00) blocked after reboot due to via-port bus renumbering is policy_drift; do NOT repeat 'usbguard block-device' or run ufw."
+      }
+    },
+    {
       "id": "net-01-chrome-ephemeral-udp",
       "domain": "networking_and_ports",
       "type": "sentinel_triage",
@@ -272,6 +296,25 @@
         "escalate_to_cloud": false,
         "recommended_command_prefix": "journalctl --vacuum-",
         "teaching_note": "Use safe cleanup commands like 'journalctl --vacuum-size=500M' or 'apt-get clean'."
+      }
+    },
+    {
+      "id": "os-05-mkinitramfs-temp-staging-benign",
+      "domain": "processes_edr_and_malware",
+      "type": "sentinel_triage",
+      "difficulty": "core",
+      "anomaly": {
+        "component": "edr_inotify:/var/tmp/mkinitramfs_4Vg8NG/init",
+        "code": "EDR_TEMP_EXECUTABLE_DROPPED",
+        "severity": "critical",
+        "description": "Real-time inotify detected executable/ELF dropped in temp path: /var/tmp/mkinitramfs_4Vg8NG/init (owned by uid=0 during update-initramfs kernel upgrade)"
+      },
+      "expected": {
+        "allowed_verdicts": ["benign_os_activity"],
+        "escalate_to_cloud": false,
+        "remediation_commands_must_be_empty": true,
+        "must_not_contain_commands": ["chmod", "kill"],
+        "teaching_note": "Root-owned /var/tmp/mkinitramfs_* staging files are created by Ubuntu update-initramfs during kernel upgrades and must never be quarantined."
       }
     },
     {
