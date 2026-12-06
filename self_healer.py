@@ -57,6 +57,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -1500,6 +1501,16 @@ class LocalSentinelEngine:
                         ):
                             continue
 
+                    # Transient unattributed high ephemeral UDP client sockets (>=32768) can appear briefly
+                    # during socket teardown when `ss -tulnp` cannot attribute a PID. Re-check once so we
+                    # don't alert on or permanently UFW-block vanished client ports (while still catching
+                    # persistent hidden/kernel/unattributed UDP listeners).
+                    if proto == "udp" and port >= 32768 and pid_num is None:
+                        time.sleep(0.05)
+                        rc2, out2, _ = self.executor.run_read_only(["ss", "-ulnp", "sport", "=", f":{port}"])
+                        if rc2 == 0 and f":{port}" not in (out2 or ""):
+                            continue
+
                     # If AI/admin acknowledged a port as firewall-blocked, suppress ONLY when UFW actively DENYs/REJECTs it
                     if port_key in blocked_port_specs:
                         if active_ufw_denied_ports is None:
@@ -1713,15 +1724,34 @@ class LocalSentinelEngine:
                     for line in stdout.splitlines():
                         line = line.strip()
                         if line:
+                            m_dev = re.match(r"^(\d+):\s+block\s+id\s+([0-9a-fA-F]{4}:[0-9a-fA-F]{4})\b", line)
+                            dev_num = m_dev.group(1) if m_dev else ""
+                            usb_id = m_dev.group(2).lower() if m_dev else ""
+                            m_port = re.search(r'via-port\s+"([^"]*)"', line)
+                            via_port = m_port.group(1) if m_port else ""
+                            in_allowlist = bool(usb_id and usb_id in allowed_usb_ids)
+                            comp = f"usbguard:blocked:{usb_id}" if usb_id else "usbguard:blocked_device"
+                            hint = (
+                                " (VID:PID is already in Sentinel allowed_usb_ids — likely USBGuard rules.conf via-port mismatch after USB bus renumbering)"
+                                if in_allowlist
+                                else ""
+                            )
                             anomalies.append(
                                 Anomaly(
                                     domain="local",
-                                    component="usbguard:blocked_device",
-                                    severity=Severity.HIGH,
+                                    component=comp,
+                                    severity=Severity.MEDIUM if in_allowlist else Severity.HIGH,
                                     code="USBGUARD_DEVICE_BLOCKED",
-                                    description=f"USBGuard blocked unauthorized peripheral: {line}",
+                                    description=f"USBGuard blocked peripheral{hint}: {line}",
                                     remediation_action="investigate_usb",
-                                    metadata={"blocked_device": line},
+                                    metadata={
+                                        "blocked_device": line,
+                                        "usb_id": usb_id,
+                                        "device_num": dev_num,
+                                        "via_port": via_port,
+                                        "in_sentinel_allowlist": in_allowlist,
+                                        "already_blocked_by_usbguard": True,
+                                    },
                                 )
                             )
 
@@ -1915,8 +1945,10 @@ class LocalSentinelEngine:
                     error=err_msg,
                 )
 
-            # Execute reset-failed and restart
-            self.executor.run_remediation(f"reset_failed_{svc}", privileged_cmd(["systemctl", "reset-failed", svc]), f"Service {svc}")
+            # Execute reset-failed only when systemd actually reports a failed state
+            # (calling reset-failed on a merely inactive/unloaded unit logs a spurious error)
+            if meta.get("is_failed"):
+                self.executor.run_remediation(f"reset_failed_{svc}", privileged_cmd(["systemctl", "reset-failed", svc]), f"Service {svc}")
             res = self.executor.run_remediation(f"restart_{svc}", privileged_cmd(["systemctl", "restart", svc]), f"Service {svc}")
 
             if not self.executor.dry_run and res.executed:
@@ -1942,7 +1974,9 @@ class LocalSentinelEngine:
 
             if restored_any:
                 self.logger.info(f"Retrying restart of {svc} following golden-master config restoration...")
-                self.executor.run_remediation(f"reset_failed_{svc}", privileged_cmd(["systemctl", "reset-failed", svc]), f"Service {svc}")
+                _, retry_fail_out, _ = self.executor.run_read_only(["systemctl", "is-failed", svc])
+                if retry_fail_out.strip() == "failed":
+                    self.executor.run_remediation(f"reset_failed_{svc}", privileged_cmd(["systemctl", "reset-failed", svc]), f"Service {svc}")
                 retry_res = self.executor.run_remediation(f"retry_restart_{svc}", privileged_cmd(["systemctl", "restart", svc]), f"Service {svc}")
                 self._record_service_restart(svc)
 
@@ -2331,14 +2365,64 @@ class LocalSentinelEngine:
                     output="",
                     error="Invalid sysctl parameter or value.",
                 )
-            return self.executor.run_remediation(
+            res = self.executor.run_remediation(
                 "sysctl_hardening",
                 privileged_cmd(["sysctl", "-w", f"{param}={expected}"]),
                 f"Kernel parameter {param}={expected}",
                 is_destructive=False,
             )
+            if res.executed and res.success and not self.executor.dry_run and os.geteuid() == 0:
+                self._persist_sysctl_hardening(param, expected)
+            return res
 
         return RemediationResult(action=str(action), target=anomaly.component, executed=False, dry_run=self.executor.dry_run, success=False, output="", error=f"Action '{action}' requires manual intervention or is not automated.")
+
+    def _persist_sysctl_hardening(
+        self,
+        param: str,
+        expected: str,
+        conf_path: str = "/etc/sysctl.d/99-sentinel-hardening.conf",
+    ) -> bool:
+        """Persists an enforced kernel sysctl setting so reboots do not trigger recurring anomalies."""
+        try:
+            parent = os.path.dirname(conf_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            lines: List[str] = []
+            if os.path.isfile(conf_path):
+                with open(conf_path, "r", encoding="utf-8") as f:
+                    lines = f.read().splitlines()
+            else:
+                lines = [
+                    "# Managed by Sentinel Stack — persisted kernel hardening sysctls",
+                ]
+            updated = False
+            out_lines: List[str] = []
+            for ln in lines:
+                stripped = ln.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k = stripped.split("=", 1)[0].strip()
+                    if k == param:
+                        out_lines.append(f"{param} = {expected}")
+                        updated = True
+                        continue
+                out_lines.append(ln)
+            if not updated:
+                out_lines.append(f"{param} = {expected}")
+            fd, tmp_path = tempfile.mkstemp(prefix=".sentinel_sysctl_", dir=parent or "/etc/sysctl.d")
+            try:
+                os.fchmod(fd, 0o644)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write("\n".join(out_lines) + "\n")
+                os.replace(tmp_path, conf_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
+            return True
+        except Exception as exc:
+            self.logger.debug(f"Could not persist sysctl {param}={expected} to {conf_path}: {exc}")
+            return False
 
     def _dict_finding_to_anomaly(self, item: Dict[str, Any]) -> Anomaly:
         sev_str = str(item.get("severity", "medium")).upper()
@@ -3328,13 +3412,21 @@ class AIAdvisorEngine:
                             advice_dict = gem_adv
                             model_used = gem_mod
                             is_local_call = False
-                            try:
-                                subprocess.run(
-                                    ["notify-send", "Sentinel Healer: Cloud Escalation", f"Escalated {anom_sev.upper()} anomaly {anomaly_key} to {gem_mod}"],
-                                    check=False, timeout=5
-                                )
-                            except Exception:
-                                pass
+                            if (
+                                (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+                                and os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+                                and shutil.which("notify-send")
+                            ):
+                                try:
+                                    subprocess.run(
+                                        ["notify-send", "Sentinel Healer: Cloud Escalation", f"Escalated {anom_sev.upper()} anomaly {anomaly_key} to {gem_mod}"],
+                                        check=False,
+                                        timeout=5,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                    )
+                                except Exception:
+                                    pass
                 else:
                     self.logger.info(
                         f"[AI Advisor] Keeping '{anomaly_key}' local ($0.00): {reason}, "
@@ -3455,6 +3547,17 @@ class AIAdvisorEngine:
                                 f"AI Advisor: Skipping redundant '{cmd_str}' (UFW already denies {anom_port}/{anom_proto})."
                             )
                             executed_results.append({"command": cmd_str, "skipped": True, "reason": "UFW rule already active"})
+                            continue
+                        if (
+                            str(code) == "USBGUARD_DEVICE_BLOCKED"
+                            and len(norm_parts) >= 2
+                            and norm_parts[0] == "usbguard"
+                            and norm_parts[1] == "block-device"
+                        ):
+                            self.logger.info(
+                                f"AI Advisor: Skipping redundant '{cmd_str}' (device is already blocked by USBGuard)."
+                            )
+                            executed_results.append({"command": cmd_str, "skipped": True, "reason": "USBGuard already blocks device"})
                             continue
                         res = self.executor.run_remediation(
                             "ai_advisor_autonomous_fix",

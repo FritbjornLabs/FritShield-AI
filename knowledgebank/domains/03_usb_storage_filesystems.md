@@ -9,6 +9,8 @@ USB peripherals are governed by the **Linux USB subsystem + USBGuard + Sentinel'
   - `413c:2113` — Dell KB216 Wired Keyboard
   - `413c:301a` — Dell MS116 Optical Mouse
   - `1d6b:0002` / `1d6b:0003` — Linux Foundation USB 2.0 / 3.0 Root Hubs
+  - `8087:0024` — Intel Corp. Integrated Rate Matching Hub (internal motherboard USB 2.0 hub, interface `09:00:00`, `with-connect-type "hardwired"`)
+  - `0a5c:4500` — Broadcom Corp. BCM2046B1 USB 2.0 Hub (built-in Bluetooth controller hub, interface `09:00:00`)
 - **USB Interface Class Codes** (shown in `usbguard list-devices`):
   - `08:06:50` — USB Mass Storage (flash drives, SD card readers, external drives)
   - `03:01:01` — HID Keyboard (high-risk for BadUSB if unexpected!)
@@ -42,7 +44,8 @@ On Sentinel Stack hosts, USB authorization has **two distinct layers**:
   - If an **unexpected HID keyboard (`03:01:01`) or rogue USB network adapter** appears alongside a mass-storage device (classic BadUSB/Rubber Ducky indicator):
     - Verdict: `malicious`, `risk_level="high"`, `remediation_commands=["usbguard block-device <id>"]` (using the exact numeric ID from `usbguard list-devices`), `escalate_to_cloud=true`.
 - **`USBGUARD_DEVICE_BLOCKED`**:
-  - USBGuard already blocked the device at the kernel level. Do NOT invent `ufw` rules. Inspect with `usbguard list-devices --blocked` and `lsusb`.
+  - USBGuard already blocked the device at the kernel level. Do NOT invent `ufw` rules and do NOT emit redundant `usbguard block-device` commands. Inspect with `usbguard list-devices --blocked` and `lsusb`.
+  - **Common benign root cause (`via-port` bus renumbering)**: On Linux, EHCI/xHCI USB bus numbers (`2-1.5` vs `3-1.5`) can swap between reboots. If an internal hub/controller (`8087:0024`, `0a5c:4500`) or trusted peripheral is already in `local_sentinel.peripherals.allowed_usb_ids` and matches its `hash`/`parent-hash` in `/etc/usbguard/rules.conf` except for `via-port`, classify as `policy_drift` (low risk, `remediation_commands=[]`, `escalate_to_cloud=false`) so the operator can drop the hardcoded `via-port` clause from `/etc/usbguard/rules.conf`.
 - **`USBGUARD_INACTIVE`**:
   - Verdict: `policy_drift`, `remediation_commands=["systemctl start usbguard.service"]`.
 

@@ -41,6 +41,7 @@ chmod 700 /var/lib/sentinel-healer
 # Install bundled modular security & automation engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel, Telegram Channel Admin, Triage Skill Loader)
 rm -rf /opt/sentinel-healer/sentinel_modules
 cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
+python3 -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
 
@@ -127,7 +128,27 @@ if isinstance(remed.get("allowed_service_restarts"), list) and "auditd.service" 
     changed = True
 pg = ls.setdefault("process_guard", {})
 if isinstance(pg.get("allowed_processes"), list):
-    for _proc in ("auditd", "chrome", "chromium", "chromium-browse", "firefox", "firefox-esr", "brave"):
+    for _proc in (
+        "auditd",
+        "chrome",
+        "chromium",
+        "chromium-browse",
+        "firefox",
+        "firefox-esr",
+        "brave",
+        "apt",
+        "apt-get",
+        "dpkg",
+        "gnome-shell",
+        "localsearch-3",
+        "mkinitramfs",
+        "nautilus",
+        "snapd",
+        "tracker-miner-fs-3",
+        "unattended-upgr",
+        "update-initramf",
+        "usbguard-daemon",
+    ):
         if _proc not in pg["allowed_processes"]:
             pg["allowed_processes"].append(_proc)
             changed = True
@@ -205,6 +226,9 @@ fi
 python3 -m venv /opt/sentinel-healer/venv
 /opt/sentinel-healer/venv/bin/python -m pip install -q --upgrade pip
 /opt/sentinel-healer/venv/bin/python -m pip install -q google-genai pyautogui pillow pydantic
+/opt/sentinel-healer/venv/bin/python -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
+chown -R root:root /opt/sentinel-healer/sentinel_modules
+chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
 
 # Keep website-sentinel-agent venv aligned with the active OS Python version when present
 WS_VENV="${SCRIPT_DIR}/website-sentinel-agent/venv"
@@ -306,6 +330,34 @@ else
         fi
     done
     [ "$BASHRC_CHANGED" -eq 1 ] && chown "${TARGET_USER}:${TARGET_USER}" "$BASHRC"
+fi
+
+# Ensure monitored critical OS security services are enabled at boot so fresh reboots don't trip false alarms
+for _svc in ufw.service clamav-freshclam.service; do
+    if systemctl list-unit-files "${_svc}" 2>/dev/null | grep -q "^${_svc}"; then
+        systemctl enable "${_svc}" >/dev/null 2>&1 || true
+    fi
+done
+
+# Persist configured kernel hardening sysctls across reboots
+if [ -f /etc/sentinel-healer/sentinel_config.json ] && [ -d /etc/sysctl.d ]; then
+    python3 - << 'PY' || true
+import json, os, re
+with open("/etc/sentinel-healer/sentinel_config.json", "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+sysctls = cfg.get("local_sentinel", {}).get("network_perimeter", {}).get("hardening_sysctls", {})
+if isinstance(sysctls, dict) and sysctls:
+    lines = ["# Managed by Sentinel Stack — persisted kernel hardening sysctls"]
+    for k, v in sorted(sysctls.items()):
+        ks, vs = str(k).strip(), str(v).strip()
+        if re.fullmatch(r"^[a-z0-9_.-]+$", ks) and re.fullmatch(r"^[0-9a-zA-Z_., -]+$", vs):
+            lines.append(f"{ks} = {vs}")
+    out_path = "/etc/sysctl.d/99-sentinel-hardening.conf"
+    with open(out_path, "w", encoding="utf-8") as out_f:
+        out_f.write("\n".join(lines) + "\n")
+    os.chmod(out_path, 0o644)
+PY
+    sysctl --system >/dev/null 2>&1 || true
 fi
 
 # Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
