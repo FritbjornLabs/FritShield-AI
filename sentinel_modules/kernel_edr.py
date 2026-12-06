@@ -80,10 +80,33 @@ EXECUTABLE_SCRIPT_EXTENSIONS = (
 )
 _CLAMAV_TMP_PATH_RE = re.compile(r"^/tmp/clamav-[0-9a-f]{32}\.tmp(?:/.*)?$")
 _APT_KEY_GPG_HELPER_RE = re.compile(r"^/tmp/apt-key-gpghome\.[A-Za-z0-9]{10}/gpg\.[0-9]+\.sh$")
+_MKINITRAMFS_TMP_PATH_RE = re.compile(r"^/var/tmp/mkinitramfs_[A-Za-z0-9]{6}/.+$")
+_VBOX_DKMS_TMP_PATH_RE = re.compile(r"^/tmp/vbox\.[0-9]+/.+$")
+_PIP_UNINSTALL_TMP_PATH_RE = re.compile(r"^/tmp/pip-uninstall-[A-Za-z0-9_]{8}/.+$")
 _SNAP_SYSTEMD_UNIT_NAME_RE = re.compile(
     r"^(?:snap-[A-Za-z0-9\\._-]+\.mount|snap\.[A-Za-z0-9._-]+\.(?:service|timer|socket))$"
 )
 _APT_KEY_FORBIDDEN_TOKENS = (";", "|", "&&", "||", "`", "$(", "curl", "wget", "/dev/tcp", "base64", "python", "perl", "nc ", "ncat")
+_PIP_SCRIPT_FORBIDDEN_TOKENS = (
+    ";",
+    "|",
+    "&&",
+    "||",
+    "`",
+    "$(",
+    "curl",
+    "wget",
+    "/dev/tcp",
+    "socket",
+    "subprocess",
+    "os.system",
+    "eval(",
+    "exec(",
+    "base64",
+    "urllib",
+    "pty.spawn",
+)
+_KMOD_ROUTINE_SYSCALLS = frozenset({"313", "350", "176", "129"})  # finit_module / delete_module (b64/b32)
 MAX_DYNAMIC_TEMP_WATCHES = 256
 
 
@@ -276,6 +299,8 @@ class KernelEDREngine:
         self.rules_file = self.edr_cfg.get("rules_file", "/etc/audit/rules.d/99-sentinel-edr.rules")
         self.max_audit_lines_per_cycle = int(self.edr_cfg.get("max_audit_lines_per_cycle", 25000))
         self.realtime_inotify_enabled = bool(self.edr_cfg.get("realtime_inotify", True))
+        self.ignore_routine_kmod_modprobe = bool(self.edr_cfg.get("ignore_routine_kmod_modprobe", True))
+        self._root_uid: int = 0
 
         self.watched_dirs = list(
             self.edr_cfg.get(
@@ -419,6 +444,101 @@ class KernelEDREngine:
             return False
         return True
 
+    def _is_root_temp_build_staging_file(self, path: str) -> bool:
+        """
+        Returns True only for genuine root-owned OS/kernel build staging files under:
+        - /var/tmp/mkinitramfs_<6alnum>/... (Ubuntu update-initramfs ramdisk builder)
+        - /tmp/vbox.<digits>/... (VirtualBox DKMS kernel module compilation)
+        Verifies the staging root directory is a non-symlink directory owned by root
+        without group/world write bits, and the target file is a root-owned regular file.
+        Prevents Sentinel from quarantining initrd/libc files during kernel upgrades.
+        """
+        if not path:
+            return False
+        norm = os.path.normpath(path)
+        if _MKINITRAMFS_TMP_PATH_RE.fullmatch(norm):
+            parts = norm.split("/")
+            staging_root = f"/var/tmp/{parts[3]}" if len(parts) > 4 else ""
+        elif _VBOX_DKMS_TMP_PATH_RE.fullmatch(norm):
+            parts = norm.split("/")
+            staging_root = f"/tmp/{parts[2]}" if len(parts) > 3 else ""
+        else:
+            return False
+        if not staging_root or os.path.islink(norm):
+            return False
+        try:
+            root_st = os.lstat(staging_root)
+            if (
+                not stat.S_ISDIR(root_st.st_mode)
+                or root_st.st_uid != self._root_uid
+                or (root_st.st_mode & 0o022) != 0
+            ):
+                return False
+        except OSError:
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(norm, flags)
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != self._root_uid:
+            return False
+        return True
+
+    def _is_pip_uninstall_temp_file(self, path: str) -> bool:
+        """
+        Returns True only for benign Python console-script entrypoints temporarily moved
+        into a strict 0700 /tmp/pip-uninstall-<8alnum>/... rollback directory during
+        `pip uninstall` / `pip install --upgrade`. Rejects ELF binaries, world/group
+        accessible directories, mismatched owners, and scripts containing shell/network tokens.
+        """
+        if not path:
+            return False
+        norm = os.path.normpath(path)
+        if not _PIP_UNINSTALL_TMP_PATH_RE.fullmatch(norm) or os.path.islink(norm):
+            return False
+        parts = norm.split("/")
+        if len(parts) < 4:
+            return False
+        staging_root = f"/tmp/{parts[2]}"
+        try:
+            root_st = os.lstat(staging_root)
+            if not stat.S_ISDIR(root_st.st_mode) or (root_st.st_mode & 0o077) != 0:
+                return False
+        except OSError:
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(norm, flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != root_st.st_uid:
+                    return False
+                if st.st_size <= 0 or st.st_size > 2048:
+                    return False
+                raw = os.read(fd, 2049)
+                if len(raw) > 2048 or raw.startswith(b"\x7fELF"):
+                    return False
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines or not lines[0].startswith("#!") or "python" not in lines[0].lower():
+            return False
+        lower_text = text.lower()
+        if any(tok in lower_text for tok in _PIP_SCRIPT_FORBIDDEN_TOKENS):
+            return False
+        return "sys.exit(" in text
+
     def set_realtime_callback(self, callback: Callable[[Dict[str, Any]], None]) -> None:
         """Registers a callback invoked immediately when a high-priority inotify event fires."""
         self._realtime_callback = callback
@@ -486,14 +606,22 @@ class KernelEDREngine:
             fd = os.open(path, flags)
             try:
                 st = os.fstat(fd)
-                head = os.read(fd, 4)
+                head = os.read(fd, 18)
             finally:
                 os.close(fd)
         except OSError:
             return False
 
-        # Real ELF binary/shared object dropped into temp staging (with or without +x)
-        if head == b"\x7fELF":
+        # Real ELF binary/shared object dropped into temp staging (with or without +x).
+        # Skip non-executable ELF core dumps (ET_CORE, e_type == 4) such as Ubuntu Apport
+        # crash dumps (/tmp/apport_core_*), which start with \x7fELF but cannot be executed.
+        if head[:4] == b"\x7fELF":
+            if len(head) >= 18 and (st.st_mode & 0o111) == 0:
+                ei_data = head[5]
+                if ei_data in (1, 2):
+                    e_type = struct.unpack("<H" if ei_data == 1 else ">H", head[16:18])[0]
+                    if e_type == 4:
+                        return False
             return True
 
         basename = os.path.basename(path).lower()
@@ -541,6 +669,8 @@ class KernelEDREngine:
                 and (mask & (IN_CLOSE_WRITE | IN_ATTRIB | IN_MOVED_TO))
                 and not self._is_clamav_temp_staging_file(path)
                 and not self._is_apt_key_temp_helper(path)
+                and not self._is_root_temp_build_staging_file(path)
+                and not self._is_pip_uninstall_temp_file(path)
                 and self._is_elf_or_script_executable(path)
             ):
                 if not self._matches_allowed_exec(path):
@@ -791,16 +921,36 @@ class KernelEDREngine:
                     {},
                 )
 
-            # 5. Kernel module tampering
+            # 5. Kernel module tampering (suppress routine root modprobe finit/delete_module
+            # from /usr/bin/kmod without custom paths; always alert on insmod, init_module,
+            # non-kmod binaries, non-root attempts, or custom directory arguments)
             if key == "sentinel_kmod":
-                _emit(
-                    "critical",
-                    "EDR_KERNEL_MODULE_ACTIVITY",
-                    f"edr_audit:kmod:{comm}",
-                    f"Kernel module syscall invoked by '{comm}' (exe='{exe}', pid={pid}, uid={uid})",
-                    None,
-                    {},
+                syscall_nr = str(syscall.get("syscall", ""))
+                cmdline_lower = cmdline.lower()
+                extra_args = " ".join(cmdline_parts[1:]) if len(cmdline_parts) > 1 else ""
+                has_suspicious_modprobe_args = (
+                    " -d " in f" {cmdline_lower} "
+                    or "--dirname" in cmdline_lower
+                    or ".." in cmdline
+                    or "/" in extra_args
                 )
+                is_routine_root_modprobe = (
+                    self.ignore_routine_kmod_modprobe
+                    and comm == "modprobe"
+                    and exe in ("/usr/bin/kmod", "/bin/kmod")
+                    and uid == "0"
+                    and syscall_nr in _KMOD_ROUTINE_SYSCALLS
+                    and not has_suspicious_modprobe_args
+                )
+                if not is_routine_root_modprobe:
+                    _emit(
+                        "critical",
+                        "EDR_KERNEL_MODULE_ACTIVITY",
+                        f"edr_audit:kmod:{comm}",
+                        f"Kernel module syscall invoked by '{comm}' (exe='{exe}', pid={pid}, uid={uid})",
+                        None,
+                        {},
+                    )
 
             # 6. Process injection (ptrace / process_vm_writev)
             if key == "sentinel_inject":
@@ -857,11 +1007,18 @@ class KernelEDREngine:
                         )
                     )
                 )
+                is_failed_pycache_write = (
+                    key == "sentinel_selfdefense"
+                    and syscall.get("success") == "no"
+                    and target_path.startswith("/opt/sentinel-healer/sentinel_modules/__pycache__")
+                    and comm.startswith("python")
+                )
                 if (
                     not is_self_daemon
                     and not is_self_child_remediation
                     and not is_transient_staging
                     and not is_genuine_snapd_unit_op
+                    and not is_failed_pycache_write
                     and not (key == "sentinel_persistence" and is_snap_managed_unit(target_path))
                     and not target_path.startswith("/var/lib/sentinel-healer")
                 ):

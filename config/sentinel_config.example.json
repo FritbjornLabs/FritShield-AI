@@ -84,6 +84,8 @@
         "fc00::/7"
       ],
       "allowed_processes": [
+        "apt",
+        "apt-get",
         "auditd",
         "avahi-daemon",
         "brave",
@@ -93,12 +95,17 @@
         "clamd",
         "clamscan",
         "cupsd",
+        "dpkg",
         "firefox",
         "firefox-esr",
         "freshclam",
         "gnome-remote-de",
+        "gnome-shell",
         "journalctl",
         "llama-server",
+        "localsearch-3",
+        "mkinitramfs",
+        "nautilus",
         "nmbd",
         "node",
         "ollama",
@@ -107,6 +114,7 @@
         "python3",
         "sentinel-healer",
         "smbd",
+        "snapd",
         "ss",
         "ssh",
         "sshd",
@@ -115,7 +123,11 @@
         "systemd-timesyn",
         "systemd-timesyncd",
         "tailscaled",
-        "ufw"
+        "tracker-miner-fs-3",
+        "ufw",
+        "unattended-upgr",
+        "update-initramf",
+        "usbguard-daemon"
       ],
       "allowed_listening_ports": [
         22,
@@ -192,6 +204,7 @@
   "kernel_edr": {
     "enabled": true,
     "realtime_inotify": true,
+    "ignore_routine_kmod_modprobe": true,
     "audit_log_path": "/var/log/audit/audit.log",
     "rules_file": "/etc/audit/rules.d/99-sentinel-edr.rules",
     "max_audit_lines_per_cycle": 5000,

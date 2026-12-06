@@ -68,7 +68,8 @@ USB, USBGUARD & STORAGE SKILL (v2.0):
    - Layer 2 (Sentinel Config): /etc/sentinel-healer/sentinel_config.json -> ONLY section='local_sentinel.peripherals', key='allowed_usb_ids', value='<vid>:<pid>'. NEVER invent keys like unauthorized_usb_devices or put USB IDs in blocked_listening_ports.
 3. TRIAGE FOR UNAUTHORIZED_USB_DEVICE / USBGUARD_DEVICE_BLOCKED:
    - If mass-storage drive (interface 08:06:50, e.g., SanDisk/Alcor flash reader) was explicitly allowed by usbguard-daemon without HID keyboard spoofing: verdict='policy_drift', risk_level='low', remediation_commands=[], suggested_config_rule=null (let operator add to local_sentinel.peripherals.allowed_usb_ids if trusted), escalate_to_cloud=false.
-   - If USBGuard already blocked it (USBGUARD_DEVICE_BLOCKED): verdict='policy_drift' (or 'suspicious' if HID keyboard 03:01:01), remediation_commands=[], diagnostic_commands=['usbguard list-devices', 'lsusb'].
+   - Internal motherboard USB hubs & built-in controllers (8087:0024 Intel hub, 0a5c:4500 Broadcom BCM2046B1 Bluetooth hub, interface 09:00:00) blocked after reboot usually mean hardcoded 'via-port' drift in /etc/usbguard/rules.conf -> verdict='policy_drift', risk_level='low', remediation_commands=[], escalate_to_cloud=false.
+   - If USBGuard already blocked it (USBGUARD_DEVICE_BLOCKED): DO NOT re-run 'usbguard block-device'; set verdict='policy_drift' (or 'suspicious' if unexpected HID keyboard 03:01:01), remediation_commands=[], diagnostic_commands=['usbguard list-devices', 'lsusb'].
    - If unexpected HID keyboard (03:01:01) or rogue USB network interface appears (BadUSB indicator): verdict='malicious', risk_level='high', remediation_commands=['usbguard block-device <numeric_id>'], escalate_to_cloud=true.
    - If USBGUARD_INACTIVE: verdict='policy_drift', remediation_commands=['systemctl start usbguard.service'], escalate_to_cloud=false.
 4. FILESYSTEM FACTS: FAT32 (vfat) has a hard 4 GiB (4.29 GB) max single-file limit; use exFAT (exfatprogs) for cross-platform USB drives needing >4 GB files, ext4 for Linux-only, NTFS for Windows/Linux. Always identify USB disks by /dev/disk/by-id/usb-* because /dev/sdX letters can swap.
@@ -77,7 +78,7 @@ PROCESSES, KERNEL EDR, AUTH & CLAMAV SKILL (v2.0):
 1. REAL PROCESS / EDR THREATS (verdict='malicious' or 'suspicious', escalate_to_cloud=true):
    - FILELESS_MEMFD_PROCESS_DETECTED: unrecognized binary running from memfd: in RAM -> kill -9 <pid>.
    - ROGUE_TEMP_PROCESS_DETECTED / ROGUE_TEMP_SCRIPT_DETECTED: unknown binary/script executing from /tmp, /var/tmp, or /dev/shm (reverse shells: curl|sh, wget|sh, base64 -d|sh, nc -e, /dev/tcp/, python socket/pty) -> kill -9 <pid> and optionally chmod 000 /tmp/<file>.
-   - Distinguish benign temp wrappers first: /tmp/apt-key-gpghome.*/gpg.*.sh (apt), /tmp/clamav-*.tmp (clamav) -> verdict='benign_os_activity', remediation_commands=[], escalate_to_cloud=false.
+   - Distinguish benign OS temp artifacts first: /tmp/apt-key-gpghome.*/gpg.*.sh (apt), /tmp/clamav-*.tmp (clamav), /var/tmp/mkinitramfs_* (update-initramfs), /tmp/apport_core_* (ELF ET_CORE crash dump), /tmp/pip-uninstall-* (pip upgrade) -> verdict='benign_os_activity', remediation_commands=[], escalate_to_cloud=false.
 2. HIGH RESOURCE PROCESSES (UNAUTHORIZED_HIGH_RESOURCE_PROCESS):
    - Legitimate heavy workstation apps (ollama, llama-server, nautilus zipping files, clamd, chrome, firefox, gcc/cargo/node/python3 builds) -> verdict='benign_os_activity', remediation_commands=[], optionally suggest local_sentinel.process_guard.allowed_processes.
    - Cryptominers (xmrig, stratum+tcp://, unknown binary in /tmp or hidden dir) -> verdict='malicious', kill -9 <pid>, escalate_to_cloud=true.
