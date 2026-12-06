@@ -647,6 +647,30 @@ class LocalSentinelEngine:
                 return flat
         return None
 
+    def _matches_vault_state(self, file_path: str, vault_copy: str) -> bool:
+        """Returns True if file_path is a regular file whose content and recorded mode/owner match vault_copy."""
+        if not file_path or not vault_copy:
+            return False
+        if os.path.islink(file_path) or not os.path.isfile(file_path) or not os.path.isfile(vault_copy):
+            return False
+        cur_hash = self.compute_sha256(file_path)
+        vault_hash = self.compute_sha256(vault_copy)
+        if not cur_hash or not vault_hash or cur_hash != vault_hash:
+            return False
+        meta_path = vault_copy + ".meta.json"
+        if os.path.isfile(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    mdata = json.load(mf)
+                st = os.lstat(file_path)
+                if (st.st_mode & 0o777) != int(mdata["mode"]):
+                    return False
+                if os.geteuid() == 0 and (st.st_uid != int(mdata["uid"]) or st.st_gid != int(mdata["gid"])):
+                    return False
+            except Exception:
+                return False
+        return True
+
     def _restore_file_from_vault(self, file_path: str, reload_service: bool = True) -> RemediationResult:
         """
         Restores a pristine configuration copy from the Golden-Master vault,
@@ -670,6 +694,10 @@ class LocalSentinelEngine:
         self._ensure_dirs()
         timestamp = int(time.time())
         q_dst = os.path.join(self.quarantine_dir, f"{os.path.basename(file_path)}.{timestamp}.modified")
+
+        # Suppress self-generated inotify/auditd alerts while Sentinel itself restores this path
+        if not self.executor.dry_run and hasattr(self, "kernel_edr") and self.kernel_edr is not None:
+            self.kernel_edr.suppress_self_write(file_path, ttl_seconds=10.0)
 
         # 0. Defend against symlink swap attacks (especially under /home/*/.ssh/authorized_keys)
         target_is_symlink = os.path.islink(file_path)
@@ -747,6 +775,8 @@ class LocalSentinelEngine:
                     os.chmod(file_path, restore_mode)
             except OSError as exc:
                 self.logger.warning(f"Could not restore original mode/owner on {file_path}: {exc}")
+            if hasattr(self, "kernel_edr") and self.kernel_edr is not None:
+                self.kernel_edr.suppress_self_write(file_path, ttl_seconds=10.0)
 
         # 3. Reload systemd if a unit file was restored, and restart any mapped service defined in sentinel_config.json
         if reload_service and restore_res.success:
@@ -1945,6 +1975,20 @@ class LocalSentinelEngine:
                     output="",
                     error="Target file path missing for vault restoration.",
                 )
+            if anomaly.code == "EDR_PERSISTENCE_MODIFIED_REALTIME":
+                vault_copy = self._get_vault_path(src)
+                if vault_copy and self._matches_vault_state(src, vault_copy):
+                    self.logger.info(
+                        f"Skipping redundant vault restore for {src}: file already matches Golden-Master vault."
+                    )
+                    return RemediationResult(
+                        action="restore_from_vault",
+                        target=src,
+                        executed=False,
+                        dry_run=self.executor.dry_run,
+                        success=True,
+                        output="Target already matches Golden-Master vault.",
+                    )
             return self._restore_file_from_vault(src, reload_service=True)
 
         elif action == "contain_process":

@@ -195,9 +195,31 @@ ENVFILE
     chmod 600 /etc/sentinel-healer/.env
 fi
 
+PY_MM="$(python3 -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')"
+if [ -d /opt/sentinel-healer/venv ]; then
+    if [ ! -d "/opt/sentinel-healer/venv/lib/${PY_MM}/site-packages" ] || ! /opt/sentinel-healer/venv/bin/python -m pip --version >/dev/null 2>&1; then
+        echo "Detected stale /opt/sentinel-healer/venv for ${PY_MM}; rebuilding cleanly..."
+        rm -rf /opt/sentinel-healer/venv
+    fi
+fi
 python3 -m venv /opt/sentinel-healer/venv
-/opt/sentinel-healer/venv/bin/pip install -q --upgrade pip
-/opt/sentinel-healer/venv/bin/pip install -q google-genai pyautogui pillow pydantic
+/opt/sentinel-healer/venv/bin/python -m pip install -q --upgrade pip
+/opt/sentinel-healer/venv/bin/python -m pip install -q google-genai pyautogui pillow pydantic
+
+# Keep website-sentinel-agent venv aligned with the active OS Python version when present
+WS_VENV="${SCRIPT_DIR}/website-sentinel-agent/venv"
+if [ -d "${SCRIPT_DIR}/website-sentinel-agent" ] && [ -d "$WS_VENV" ]; then
+    if [ ! -d "${WS_VENV}/lib/${PY_MM}/site-packages" ] || ! "${WS_VENV}/bin/python" -c "import paramiko, google.genai" >/dev/null 2>&1; then
+        echo "Detected stale website-sentinel-agent/venv for ${PY_MM}; rebuilding cleanly..."
+        rm -rf "$WS_VENV"
+        python3 -m venv "$WS_VENV"
+        "${WS_VENV}/bin/python" -m pip install -q --upgrade pip
+        "${WS_VENV}/bin/python" -m pip install -q google-genai paramiko
+        if [ "$TARGET_USER" != "root" ]; then
+            chown -R "${TARGET_USER}:${TARGET_USER}" "$WS_VENV"
+        fi
+    fi
+fi
 install -m 755 "${SCRIPT_DIR}/agent_hands.py" /opt/sentinel-healer/agent_hands.py
 sed -i '1s|^#!.*|#!/opt/sentinel-healer/venv/bin/python|' /usr/local/bin/sentinel-healer
 
