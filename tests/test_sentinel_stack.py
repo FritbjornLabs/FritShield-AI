@@ -706,13 +706,16 @@ class TestLocalSentinelUpgrades(unittest.TestCase):
                 ok_b, _, _ = sa._validate_remote_path(bad_path)
                 self.assertFalse(ok_b, f"Expected remote path to be blocked: {bad_path}")
 
-            # Verify install.sh installs sentinel-healer.service BEFORE --init-baseline
+            # Verify install.sh installs sentinel-healer.service and prunes legacy broken crons BEFORE --init-baseline
             with open(os.path.join(REPO_ROOT, "install.sh"), "r", encoding="utf-8") as f:
                 install_src = f.read()
             svc_pos = install_src.find("systemd/sentinel-healer.service")
+            cron_pos = install_src.find("/path/to/your/venv/bin/python")
             base_pos = install_src.find("--init-baseline")
             self.assertGreater(svc_pos, 0)
+            self.assertGreater(cron_pos, 0, "install.sh must prune stale legacy website-sentinel cron entries")
             self.assertGreater(base_pos, svc_pos, "install.sh must install systemd unit BEFORE --init-baseline")
+            self.assertGreater(base_pos, cron_pos, "install.sh must prune legacy cron entries BEFORE --init-baseline")
 
 
 class TestAgentHandsGuardrails(unittest.TestCase):
