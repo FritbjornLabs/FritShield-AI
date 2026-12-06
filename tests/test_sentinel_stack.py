@@ -379,6 +379,43 @@ class TestKernelEDR(unittest.TestCase):
             self.assertEqual(len(findings), 1)
             self.assertEqual(findings[0]["code"], "EDR_AUDIT_TEMP_EXEC")
 
+    def test_self_write_suppression_prevents_vault_restore_loop(self):
+        edr = KernelEDREngine(DummyLogger(), {"kernel_edr": {"enabled": True}})
+        target = "/etc/ssh/sshd_config"
+        edr.suppress_self_write(target, ttl_seconds=10.0)
+
+        # 1. Inotify event on suppressed path is ignored
+        edr._handle_inotify_event(
+            {
+                "path": target,
+                "base_path": "/etc/ssh",
+                "name": "sshd_config",
+                "mask": 0x00000008,  # IN_CLOSE_WRITE
+                "is_dir": False,
+                "is_temp": False,
+                "timestamp": time.time(),
+            }
+        )
+        self.assertEqual(edr.drain_realtime_findings(), [])
+
+        # 2. Auditd event from Sentinel's own direct child (e.g. /usr/bin/gnucp) is suppressed
+        my_pid = os.getpid()
+        lines = [
+            f'type=SYSCALL msg=audit(10.0:101): syscall=257 ppid={my_pid} pid=99999 uid=0 comm="cp" exe="/usr/bin/gnucp" key="sentinel_persistence"',
+            f'type=PATH msg=audit(10.0:101): item=1 name="{target}"',
+            # 3. External root process (different ppid) writing to the same path is STILL caught!
+            'type=SYSCALL msg=audit(10.0:102): syscall=257 ppid=1 pid=88888 uid=0 comm="cp" exe="/usr/bin/gnucp" key="sentinel_persistence"',
+            f'type=PATH msg=audit(10.0:102): item=1 name="{target}"',
+            # 4. Child writing to a different unsuppressed path is STILL caught!
+            f'type=SYSCALL msg=audit(10.0:103): syscall=257 ppid={my_pid} pid=77777 uid=0 comm="cp" exe="/usr/bin/gnucp" key="sentinel_persistence"',
+            'type=PATH msg=audit(10.0:103): item=1 name="/etc/sudoers"',
+        ]
+        findings = edr.parse_audit_lines(lines)
+        found_pairs = {(f["code"], f["metadata"]["file_path"], f["metadata"]["pid"]) for f in findings}
+        self.assertNotIn(("EDR_PERSISTENCE_WRITE", target, 99999), found_pairs)
+        self.assertIn(("EDR_PERSISTENCE_WRITE", target, 88888), found_pairs)
+        self.assertIn(("EDR_PERSISTENCE_WRITE", "/etc/sudoers", 77777), found_pairs)
+
 
 class TestNetworkSentinel(unittest.TestCase):
     def test_share_extensions_permissions_and_timestomp_detection(self):
@@ -474,6 +511,46 @@ class TestLocalSentinelUpgrades(unittest.TestCase):
             anoms = eng.check_file_integrity()
             self.assertEqual(len(anoms), 1)
             self.assertEqual(anoms[0].code, "UNAUTHORIZED_PERSISTENCE_FILE_CREATED")
+
+    def test_realtime_restore_skips_when_already_matching_vault_and_suppresses_self_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = os.path.join(tmp, "sshd_config")
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                f.write("PermitRootLogin no\n")
+
+            eng = self._make_engine(
+                tmp,
+                {"file_integrity": {"watched_files": [cfg_file], "watched_globs": [], "auto_revert_unauthorized_changes": True}},
+            )
+            eng.executor.dry_run = False
+            eng.initialize_baseline()
+
+            anom = self_healer.Anomaly(
+                domain="kernel_edr",
+                component=f"edr_inotify:{cfg_file}",
+                severity=self_healer.Severity.HIGH,
+                code="EDR_PERSISTENCE_MODIFIED_REALTIME",
+                description="test",
+                remediation_action="restore_from_vault",
+                metadata={"file_path": cfg_file},
+            )
+            # Pristine file -> skip redundant quarantine/restore
+            res_skip = eng.remediate_anomaly(anom)
+            self.assertTrue(res_skip.success)
+            self.assertFalse(res_skip.executed)
+            quarantined = [f for f in os.listdir(eng.quarantine_dir) if f.endswith(".modified")] if os.path.isdir(eng.quarantine_dir) else []
+            self.assertEqual(quarantined, [])
+
+            # Tampered file -> restores from vault AND activates self-write suppression
+            with open(cfg_file, "w", encoding="utf-8") as f:
+                f.write("PermitRootLogin yes\n")
+            with mock.patch.object(self_healer, "privileged_cmd", side_effect=lambda cmd: list(cmd)):
+                res_fix = eng.remediate_anomaly(anom)
+            self.assertTrue(res_fix.success)
+            self.assertTrue(res_fix.executed)
+            with open(cfg_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "PermitRootLogin no\n")
+            self.assertTrue(eng.kernel_edr._is_self_write_suppressed(cfg_file))
 
     def test_sustained_high_cpu_requires_consecutive_cycles(self):
         with tempfile.TemporaryDirectory() as tmp:

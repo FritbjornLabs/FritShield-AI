@@ -148,6 +148,20 @@ if command -v ollama >/dev/null 2>&1; then
     fi
 fi
 
+if [ -x /opt/sentinel-healer/venv/bin/python ] && /opt/sentinel-healer/venv/bin/python -c "import pydantic, google.genai" >/dev/null 2>&1; then
+    ok "sentinel-healer venv: healthy (pydantic + google.genai available)"
+else
+    fail "sentinel-healer venv: broken or stale for current Python (run ./scripts/release.sh --install-only)"
+    NEED_INSTALL=1
+fi
+
+if [ -x "${REPO_DIR}/website-sentinel-agent/venv/bin/python" ] && "${REPO_DIR}/website-sentinel-agent/venv/bin/python" -c "import paramiko, google.genai" >/dev/null 2>&1; then
+    ok "website-sentinel-agent venv: healthy (paramiko + google.genai available)"
+else
+    fail "website-sentinel-agent venv: broken or stale for current Python (run ./scripts/release.sh --install-only)"
+    NEED_INSTALL=1
+fi
+
 if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
     ok "sentinel-healer.service: active (running)"
 else
