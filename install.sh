@@ -360,6 +360,43 @@ PY
     sysctl --system >/dev/null 2>&1 || true
 fi
 
+# Pause active sentinel-healer during protected persistence/unit updates and baseline refresh
+# so real-time inotify does not raise spurious self-upgrade alerts.
+if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
+    systemctl stop sentinel-healer.service || true
+fi
+
+# Prune broken legacy website-sentinel-agent cron entries from root's crontab (replaced by
+# website-sentinel.timer) BEFORE refreshing the FIM baseline/Golden-Master Vault.
+if command -v crontab >/dev/null 2>&1; then
+    python3 - << 'PY' || true
+import re, subprocess
+
+res = subprocess.run(["crontab", "-l"], capture_output=True, text=True)
+if res.returncode != 0 or not res.stdout:
+    raise SystemExit(0)
+
+legacy_re = re.compile(
+    r"(?:/path/to/your/venv/bin/python|Downloads/Sentinel[_ ]Agent/website-sentinel-agent/sentinel_agent\.py)"
+)
+kept = []
+removed = 0
+for line in res.stdout.splitlines(keepends=True):
+    stripped = line.lstrip()
+    if stripped and not stripped.startswith("#") and "sentinel_agent.py" in line and legacy_re.search(line):
+        removed += 1
+        continue
+    kept.append(line)
+
+if removed:
+    new_tab = "".join(kept)
+    if new_tab and not new_tab.endswith("\n"):
+        new_tab += "\n"
+    subprocess.run(["crontab", "-"], input=new_tab, text=True, check=True)
+    print(f"Pruned {removed} stale legacy website-sentinel cron entry(ies) from root crontab.")
+PY
+fi
+
 # Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 systemctl daemon-reload
