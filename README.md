@@ -1,8 +1,12 @@
-# Sentinel Stack
+# FritShield AI *(formerly Sentinel Stack)*
 
-**Sentinel Stack** is a local-first, AI-driven Linux security, self-healing, and autonomous operations stack developed by **Fritbjörn Labs**.
+**FritShield AI** is a free, open-source, local-first **self-healing Linux AI antivirus, KernelShield EDR, and autonomous security platform** developed by **Fritbjörn Labs** — built for Ubuntu 24.04 LTS & Debian 12+ hosts.
 
-It combines deterministic host defense, automated configuration rollback, active malware containment, remote website integrity orchestration, cost-capped hybrid AI diagnostics (local Ollama + optional Google Gemini cloud escalation), an AI operator console (`OpenCode`), and vision-guided desktop automation (`agent-hands`) into a single modular platform.
+> **Official Product Page:** [https://fritbjornlabs.com/fritshield.html](https://fritbjornlabs.com/fritshield.html)  
+> **Live Telemetry Companion:** [FritShield HUD](https://fritbjornlabs.com/fritshield-hud.html) (`sentinel-console`)  
+> *Note: Existing `sentinel-stack` git URLs, `sentinel-healer` CLI/systemd service, and installed paths remain unchanged for 100% seamless backward compatibility.*
+
+It combines the **AutoHeal Engine** (deterministic host defense, Golden-Master configuration rollback, and active ClamAV malware containment), **KernelShield EDR** (real-time `auditd` + `inotify`), **WebShield Agent** (SFTP multi-root website integrity orchestration), cost-capped hybrid AI diagnostics (`$0.00` local Ollama Gemma 4 + optional Google Gemini cloud escalation), an AI operator console (`OpenCode`), and vision-guided desktop automation (`agent-hands`) into a single modular platform.
 
 While Sentinel Stack already delivers broad autonomous endpoint and perimeter protection today, its architecture is intentionally modular so it can expand well beyond its current scope—into network-share/NAS protection, multi-host fleet supervision, automated incident response playbooks, SIEM ingestion, and specialized autonomous agent workflows.
 
