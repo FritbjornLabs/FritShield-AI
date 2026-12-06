@@ -72,12 +72,23 @@ git commit -m "Describe change clearly"
 ./scripts/release.sh --mirror-only --dry-run    # Preview SFTP mirror changes without writing
 ```
 
-### 5. Mirror to Secondary GitHub Remote (Optional Final Step)
-If a secondary `github` remote or local `mirror-to-github` helper is configured alongside your primary origin, sync commits there last so all public mirrors remain at exact commit parity:
+### 5. Mirror to Secondary GitHub Remote (Optional)
+If a secondary `github` remote or local `mirror-to-github` helper is configured alongside your primary origin, sync commits there so all public mirrors remain at exact commit parity:
 ```bash
 mirror-to-github
 # Or directly per repository:
 # git push github --all && git push github --tags
+```
+
+### 6. Update Public Website Product Descriptions & Refresh Website Sentinel Baseline (Final Step)
+When a release introduces user-facing features, capabilities, or version updates and a public product site is managed via `website-sentinel-agent`:
+1. Update the public product overview and landing pages (`sentinel-stack.html` and `index.html`) over SFTP using `website-sentinel-agent` credentials (never echoing `.env` secrets) and verify the updated pages live over HTTPS.
+2. Refresh the Website Sentinel integrity baseline and run a verification scan so intentional site updates stay in sync with monitoring:
+```bash
+cd website-sentinel-agent
+set -a && . ./.env && set +a
+./venv/bin/python ./sentinel_agent.py --baseline
+./venv/bin/python ./sentinel_agent.py --scan
 ```
 
 ## Definition of Done
@@ -85,4 +96,5 @@ mirror-to-github
 Before considering a Sentinel Stack code change complete:
 1. `./scripts/release.sh --test-only` passes cleanly.
 2. `./scripts/sync-status.sh` reports `RESULT: ALL IN SYNC` (or, for contributors without push access to the upstream mirror, local repo + live system checks are all `[OK]` with a clean git working tree).
-3. If a secondary GitHub mirror (`github` remote / `mirror-to-github`) is configured, run `mirror-to-github` as the final step.
+3. If a secondary GitHub mirror (`github` remote / `mirror-to-github`) is configured, run `mirror-to-github`.
+4. For user-facing feature changes when a product website is managed alongside the repo, sync the website product descriptions and refresh the `website-sentinel-agent` baseline as the final step.
