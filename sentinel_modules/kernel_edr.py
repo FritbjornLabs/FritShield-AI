@@ -15,6 +15,7 @@ from __future__ import annotations
 import binascii
 import ctypes
 import ctypes.util
+import json
 import os
 import pwd
 import queue
@@ -26,7 +27,13 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from sentinel_modules.security_utils import extract_interpreter_script_arg, is_safe_path_within, is_snap_managed_unit
+from sentinel_modules.security_utils import (
+    atomic_write_json,
+    extract_interpreter_script_arg,
+    is_safe_path_within,
+    is_snap_managed_unit,
+    is_verified_sentinel_companion_unit,
+)
 
 
 # Linux inotify constants
@@ -301,6 +308,15 @@ class KernelEDREngine:
         self.realtime_inotify_enabled = bool(self.edr_cfg.get("realtime_inotify", True))
         self.ignore_routine_kmod_modprobe = bool(self.edr_cfg.get("ignore_routine_kmod_modprobe", True))
         self._root_uid: int = 0
+        state_dir = (
+            os.path.dirname(
+                str(config.get("global", {}).get("state_file") or "/var/lib/sentinel-healer/state.json")
+            )
+            or "/var/lib/sentinel-healer"
+        )
+        self.runtime_state_file = str(
+            self.edr_cfg.get("runtime_state_file") or os.path.join(state_dir, "edr_runtime.json")
+        )
 
         self.watched_dirs = list(
             self.edr_cfg.get(
@@ -572,6 +588,41 @@ class KernelEDREngine:
             self._self_write_suppressed.pop(norm, None)
             return False
 
+    def _write_runtime_state(self, active: bool, watches: int) -> None:
+        if not self.runtime_state_file:
+            return
+        try:
+            parent = os.path.dirname(self.runtime_state_file)
+            if parent:
+                os.makedirs(parent, mode=0o700, exist_ok=True)
+            atomic_write_json(
+                self.runtime_state_file,
+                {
+                    "pid": os.getpid(),
+                    "inotify_active": bool(active),
+                    "inotify_watches": int(watches),
+                    "updated_at": round(time.time(), 3),
+                },
+                mode=0o600,
+            )
+        except OSError:
+            pass
+
+    def _read_live_daemon_runtime_state(self) -> Optional[Dict[str, Any]]:
+        if not self.runtime_state_file or not os.path.isfile(self.runtime_state_file):
+            return None
+        try:
+            with open(self.runtime_state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return None
+            pid = int(data.get("pid") or 0)
+            if pid <= 1 or not os.path.isdir(f"/proc/{pid}"):
+                return None
+            return data
+        except Exception:
+            return None
+
     def start_realtime_watcher(self, extra_files: Optional[List[str]] = None) -> bool:
         if not self.enabled or not self.realtime_inotify_enabled:
             return False
@@ -582,17 +633,30 @@ class KernelEDREngine:
         temp_targets = [p for p in self.watched_temp_dirs if os.path.isdir(p)]
 
         self._watcher = LinuxInotifyWatcher(self.logger, self._handle_inotify_event)
-        return self._watcher.start(watch_targets, temp_paths=temp_targets)
+        started = self._watcher.start(watch_targets, temp_paths=temp_targets)
+        if started:
+            self._write_runtime_state(True, self._watcher.watch_count)
+        return started
 
     def stop_realtime_watcher(self) -> None:
         if self._watcher:
             self._watcher.stop()
+            self._write_runtime_state(False, 0)
 
     def get_status(self) -> Dict[str, Any]:
+        in_proc_active = bool(self._watcher and self._watcher.watch_count > 0)
+        in_proc_watches = self._watcher.watch_count if self._watcher else 0
+        inotify_active = in_proc_active
+        inotify_watches = in_proc_watches
+        if not in_proc_active:
+            rt = self._read_live_daemon_runtime_state()
+            if rt and rt.get("inotify_active"):
+                inotify_active = True
+                inotify_watches = int(rt.get("inotify_watches") or 0)
         return {
             "enabled": self.enabled,
-            "inotify_active": bool(self._watcher and self._watcher.watch_count > 0),
-            "inotify_watches": self._watcher.watch_count if self._watcher else 0,
+            "inotify_active": inotify_active,
+            "inotify_watches": inotify_watches,
             "audit_log_present": os.path.isfile(self.audit_log_path),
             "audit_rules_installed": os.path.isfile(self.rules_file),
             "queued_realtime_events": self._event_queue.qsize(),
@@ -698,6 +762,11 @@ class KernelEDREngine:
             # Ignore genuine snapd auto-generated units (verified service & squashfs mount units),
             # as well as snapd removing old revision units during routine Snap refreshes
             if is_snap_managed_unit(path):
+                return
+            # Recognize genuine, untampered Sentinel Suite companion units (e.g. sentinel-console-bridge)
+            # while still alerting immediately if the unit is modified with an unauthorized ExecStart/symlink.
+            if is_verified_sentinel_companion_unit(path):
+                self.logger.info(f"Kernel EDR recognized verified Sentinel Suite companion unit: {path}")
                 return
             if (
                 base_path == "/etc/systemd/system"

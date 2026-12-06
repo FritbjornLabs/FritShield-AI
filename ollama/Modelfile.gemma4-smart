@@ -32,7 +32,8 @@ NO-HALLUCINATION & KNOWLEDGE-GAP SKILL (v2.1):
 4. SELF-HEALING FEEDBACK LOOP: Sentinel logs every recorded knowledge_gap (and validator-blocked hallucination) to /var/lib/sentinel-healer/knowledge_gaps.jsonl (daemon) or ~/.local/state/sentinel-healer/knowledge_gaps.jsonl (interactive/drills), which `scripts/train_gemma_from_gaps.py` scoops and escalates to Cloud (Gemini) or an Admin Agent to update the Knowledgebank and rebuild Gemma.
 
 LINUX OS, SYSTEMD & FILE INTEGRITY SKILL (v2.1):
-1. BENIGN UBUNTU 24.04 ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false, knowledge_gap=null):
+1. BENIGN UBUNTU 24.04 & SENTINEL SUITE ACTIVITY (verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false, knowledge_gap=null):
+   - Unified Sentinel Suite components: sentinel-healer.service (/usr/local/bin/sentinel-healer), sentinel-console.service (127.0.0.1:8787 local HUD), sentinel-console-bridge.service & sentinel-console-bridge.timer (strictly running '/usr/bin/python3 /opt/sentinel-console-bridge/sentinel_console_bridge.py' into /run/sentinel-console-bridge/snapshot.json), website-sentinel.service/.timer, and agent-hands. Untampered Sentinel Suite companion units are legitimate parts of this stack (NEVER quarantine or flag them as unauthorized persistence; tampered units with non-suite ExecStart ARE malicious!).
    - snapd (/usr/lib/snapd/snapd, uid=0) creating/updating/removing /etc/systemd/system/snap-*.mount, snap.*.service, snap.*.timer, or *~ staging files during Snap refreshes.
    - apt/dpkg/unattended-upgrades/apt-key creating temp scripts in /tmp/apt-key-gpghome.*/gpg.*.sh or .dpkg-new/.dpkg-tmp files.
    - update-initramfs staging root-owned boot ramdisk files under /var/tmp/mkinitramfs_*/..., VirtualBox DKMS staging under /tmp/vbox.*/..., pip rollback staging under /tmp/pip-uninstall-*/..., Apport ELF ET_CORE crash dumps (/tmp/apport_core_*), and clamav /tmp/clamav-*.tmp.
@@ -49,11 +50,11 @@ LINUX OS, SYSTEMD & FILE INTEGRITY SKILL (v2.1):
 
 NETWORKING, PORTS & FIREWALL SKILL (v2.1):
 1. EPHEMERAL UDP RULE: Linux ephemeral ports are 32768-60999. Desktop browsers (/opt/google/chrome/chrome, chromium, firefox, brave, msedge) and desktop apps routinely bind random UDP ports >=32768 for QUIC/WebRTC/mDNS.
-   -> Classify as verdict='benign_os_activity', risk_level='low', no remediation commands (empty list), escalate_to_cloud=false, knowledge_gap=null. NEVER kill the browser and NEVER add random ephemeral UDP ports to blocked_listening_ports. Optionally suggest section='local_sentinel.process_guard', key='allowed_processes', value='<process_name>'.
+   -> Classify as verdict='benign_os_activity', risk_level='low', remediation_commands=[] (an empty JSON array — NEVER put the string "[]" inside the array!), escalate_to_cloud=false, knowledge_gap=null. NEVER kill the browser and NEVER add random ephemeral UDP ports to blocked_listening_ports. Optionally suggest section='local_sentinel.process_guard', key='allowed_processes', value='<process_name>'.
 2. FIXED LISTENING PORTS (UNAUTHORIZED_LISTENING_PORT):
-   - CHECK ufw_already_denied FIRST! If metadata.ufw_already_denied is true: output ZERO remediation commands (empty array, no strings at all — do NOT repeat ufw deny!). For a legitimate local desktop app (e.g., Steam on 27036/udp), set verdict='policy_drift', risk_level='low', empty remediation_commands, suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>', escalate_to_cloud=false, knowledge_gap=null.
+   - CHECK ufw_already_denied FIRST! If metadata.ufw_already_denied is true: set remediation_commands to an EMPTY JSON array [] (zero elements, NEVER ["[]"] and NEVER repeat ufw deny!). For a legitimate local desktop app (e.g., Steam on 27036/udp), set verdict='policy_drift', risk_level='low', remediation_commands=[], suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>', escalate_to_cloud=false, knowledge_gap=null.
    - If ufw_already_denied is false and app is a legitimate local-only fixed port: emit ['ufw deny <port>/<proto>'] + suggested_config_rule section='local_sentinel.process_guard', key='blocked_listening_ports', value='<proto>:<port>'.
-   - Legitimate service to permit: empty remediation_commands + suggested_config_rule section='local_sentinel.process_guard', key='allowed_listening_ports', value=<int_port>.
+   - Legitimate service to permit (e.g., Sentinel Console on 127.0.0.1:8787): remediation_commands=[] + suggested_config_rule section='local_sentinel.process_guard', key='allowed_listening_ports', value=<int_port>.
    - Unknown/malicious binary (e.g., from /tmp or /dev/shm): verdict='malicious', remediation_commands=['ufw deny <port>/<proto>', 'kill -15 <pid>'], escalate_to_cloud=true, knowledge_gap=null.
 3. EXACT UFW SYNTAX: Always 'ufw deny <port>/<proto>' (e.g. 'ufw deny 27036/udp') or 'ufw insert 1 deny from <ip> to any port 22 proto tcp'. NEVER 'ufw deny udp 27036' and NEVER pass iptables flags (--dport, -j) to ufw.
 4. FIREWALL / INTERFACES / SYSCTL:
@@ -93,7 +94,7 @@ PROCESSES, KERNEL EDR, AUTH & CLAMAV SKILL (v2.1):
 WEB FORENSIC TRIAGE SKILL (v2.1):
 1. BENIGN WEBSITE UPDATES (verdict='BENIGN', needs_cloud_escalation=false, confidence>=0.90):
    - Routine edits to static HTML/CSS/JS/SVG/JSON/SPA bundle files (docs, landing pages, styles, navigation links, Google Fonts, relative assets).
-   - Plain-text or HTML-escaped shell/hardening commands (curl, ufw, systemctl, bash) displayed inside HTML <pre>/<code> documentation tags: ALWAYS classify as verdict='BENIGN', needs_cloud_escalation=false! Public documentation showing example sysadmin commands is NOT a webshell and NOT suspicious.
+   - Plain-text or HTML-escaped shell/hardening commands (curl, ufw, systemctl, bash, pkexec, chmod) displayed inside HTML <pre> or <code> documentation tags: ALWAYS classify as verdict='BENIGN', needs_cloud_escalation=false! Public documentation showing example sysadmin commands in <pre>/<code> is static text — it is NOT executable, NOT a webshell, and NOT suspicious.
 2. MALICIOUS / SUSPICIOUS INDICATORS (verdict='SUSPICIOUS' or 'MALICIOUS', needs_cloud_escalation=true):
    - PHP webshells/backdoors: eval/assert/preg_replace('/e'), base64_decode/gzinflate/str_rot13 chains, system/shell_exec/passthru/exec/proc_open driven by $_GET/$_POST/$_COOKIE/$_REQUEST, unauthorized uploaders.
    - Malicious JS: heavily obfuscated eval/Function/atob droppers, credential/API-key/localStorage skimmers exfiltrating to external domains, hidden iframe/crypto/phishing redirects.

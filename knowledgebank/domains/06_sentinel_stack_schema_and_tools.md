@@ -64,3 +64,12 @@ These exact failures occurred in production logs and MUST NEVER repeat:
    - **Fix**: Browser ephemeral UDP (`>=32768`) is `benign_os_activity` (`remediation_commands=[]`, `escalate_to_cloud=false`).
 5. **Mistake**: Using `ps aux | grep 1234` in commands (shell pipes are forbidden by the validator).
    - **Fix**: Never use `|`, `&&`, `;`, `>`, or `$(...)` in remediation or diagnostic commands. Use single-binary commands like `ps -p 1234 -o pid,ppid,user,comm,args`.
+
+## 6. Unified Sentinel Suite Architecture Awareness
+Sentinel Stack operates as a unified local security suite. Every component is aware of its sibling components and MUST NOT block or quarantine untampered suite files:
+- **Sentinel Stack (`sentinel-healer.service`)**: Core root daemon (`/usr/local/bin/sentinel-healer`, `/opt/sentinel-healer/`, `/etc/sentinel-healer/`, `/var/lib/sentinel-healer/`).
+- **Sentinel Console (`sentinel-console.service`)**: Strictly local-only (`127.0.0.1:8787`) user-space telemetry HUD, activity report stream, and Command Deck.
+- **Sentinel Console Read-Only Bridge (`sentinel-console-bridge.service` / `sentinel-console-bridge.timer`)**: Optional root-owned 30s systemd timer running `/usr/bin/python3 /opt/sentinel-console-bridge/sentinel_console_bridge.py` to publish read-only snapshots to `/run/sentinel-console-bridge/snapshot.json`. Untampered unit files matching this exact contract are auto-adopted into Sentinel Healer's Golden-Master Vault; any tampered modification to their `ExecStart` or symlink replacement is still caught and remediated.
+- **Website Sentinel (`website-sentinel.service` / `website-sentinel.timer`)**: User-space SFTP website integrity monitor with local Gemma 4 forensic triage.
+- **Agent Hands (`agent-hands`)**: Local Ollama-first (`gemma4-fast`) autonomous coding/admin CLI with Telegram channel integration.
+- **Knowledge-Gap Self-Healing Loop (`scripts/train_gemma_from_gaps.py`)**: Scoops user & bridged daemon knowledge gaps, routes them to `knowledgebank/skills/*.json`, supports Agent handoff & Cloud Gemini synthesis, rebuilds `gemma4-fast`/`gemma4-smart`, and runs the 24-drill verification suite.
