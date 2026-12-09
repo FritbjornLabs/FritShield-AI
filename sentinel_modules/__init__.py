@@ -21,6 +21,7 @@ from .security_utils import (
     set_nested_config_value,
     validate_remediation_command,
     wrap_untrusted_logs,
+    harden_process_memory_dumpable,
 )
 
 __all__ = [
@@ -41,4 +42,5 @@ __all__ = [
     "privileged_cmd",
     "build_local_advisor_skill_block",
     "build_web_forensic_skill_block",
+    "harden_process_memory_dumpable",
 ]

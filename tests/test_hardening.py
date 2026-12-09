@@ -1015,6 +1015,26 @@ class TestPromptShieldAndBootIntegritySelfTest(unittest.TestCase):
             m_sub.assert_called_once()
             self.assertEqual(m_sub.call_args.args[0][0], "notify-send")
 
+    def test_harden_process_memory_dumpable_sets_prctl_zero(self) -> None:
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux-only prctl(PR_SET_DUMPABLE) check")
+        code = (
+            "import ctypes; "
+            "from sentinel_modules.security_utils import harden_process_memory_dumpable; "
+            "ok = harden_process_memory_dumpable(); "
+            "libc = ctypes.CDLL('libc.so.6'); "
+            "val = libc.prctl(3, 0, 0, 0, 0); "
+            "assert ok and val == 0, f'ok={ok} val={val}'"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

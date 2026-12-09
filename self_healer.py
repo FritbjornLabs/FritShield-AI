@@ -83,6 +83,7 @@ from sentinel_modules.network_sentinel import NetworkSentinelEngine
 from sentinel_modules.security_utils import (
     atomic_write_json,
     extract_interpreter_script_arg,
+    harden_process_memory_dumpable,
     is_allowed_sysctl_key,
     is_loopback_ollama_url,
     is_protected_system_exe,
@@ -5187,6 +5188,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    harden_process_memory_dumpable()
     set_process_title("sentinel-healer")
     load_default_env()
     args = parse_args()
