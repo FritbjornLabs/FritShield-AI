@@ -24,6 +24,7 @@ import re
 import select
 import stat
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -362,6 +363,138 @@ class LinuxInotifyWatcher:
                 self._stop_event.wait(backoff)
 
 
+class LinuxFanotifyExecGate:
+    """
+    Optional Linux fanotify FAN_OPEN_EXEC_PERM pre-execution gate via ctypes.
+    Halts execve() under monitored temp/staging roots until evaluated, blocking
+    untrusted temp executables before the process spawns.
+    """
+
+    FAN_CLOEXEC = 0x01
+    FAN_CLASS_CONTENT = 0x04
+    FAN_OPEN_EXEC_PERM = 0x40000
+    FAN_MARK_ADD = 0x01
+    FAN_MARK_MOUNT = 0x10
+    FAN_ALLOW = 0x01
+    FAN_DENY = 0x02
+
+    def __init__(self, logger: Any, evaluator: Callable[[str, int], Tuple[bool, str]]) -> None:
+        self.logger = logger
+        self.evaluator = evaluator
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._fd: Optional[int] = None
+        self._libc: Any = None
+        self.active = False
+
+    def start(self, mount_paths: Optional[List[str]] = None) -> bool:
+        if not sys.platform.startswith("linux") or os.geteuid() != 0:
+            return False
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+            libc.fanotify_init.restype = ctypes.c_int
+            libc.fanotify_mark.argtypes = [
+                ctypes.c_int,
+                ctypes.c_uint,
+                ctypes.c_uint64,
+                ctypes.c_int,
+                ctypes.c_char_p,
+            ]
+            libc.fanotify_mark.restype = ctypes.c_int
+
+            fd = libc.fanotify_init(self.FAN_CLASS_CONTENT | self.FAN_CLOEXEC, os.O_RDONLY)
+            if fd < 0:
+                return False
+            targets = mount_paths or ["/tmp", "/var/tmp", "/dev/shm"]
+            marked = 0
+            for mp in targets:
+                if os.path.isdir(mp):
+                    ret = libc.fanotify_mark(
+                        fd,
+                        self.FAN_MARK_ADD | self.FAN_MARK_MOUNT,
+                        self.FAN_OPEN_EXEC_PERM,
+                        -1,
+                        mp.encode("utf-8"),
+                    )
+                    if ret == 0:
+                        marked += 1
+            if marked == 0:
+                os.close(fd)
+                return False
+            self._libc = libc
+            self._fd = fd
+            self.active = True
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="sentinel-fanotify")
+            self._thread.start()
+            self.logger.info(f"LinuxFanotifyExecGate active on {marked} mount/staging root(s).")
+            return True
+        except Exception as exc:
+            self.logger.debug(f"LinuxFanotifyExecGate unavailable: {exc}")
+            return False
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.active = False
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _loop(self) -> None:
+        if self._fd is None:
+            return
+        meta_fmt = "I B B H i i i"
+        meta_size = struct.calcsize(meta_fmt)
+        resp_fmt = "i I"
+        poller = select.poll()
+        poller.register(self._fd, select.POLLIN)
+        while not self._stop_event.is_set():
+            try:
+                events = poller.poll(500)
+            except OSError:
+                break
+            if not events:
+                continue
+            try:
+                buf = os.read(self._fd, 4096)
+            except OSError:
+                break
+            offset = 0
+            while offset + meta_size <= len(buf):
+                ev_len, _, _, _, _, pid, file_fd = struct.unpack_from(meta_fmt, buf, offset)
+                if ev_len < meta_size:
+                    break
+                target_path = ""
+                if file_fd >= 0:
+                    try:
+                        target_path = os.readlink(f"/proc/self/fd/{file_fd}")
+                    except OSError:
+                        target_path = ""
+                allowed = True
+                if target_path:
+                    try:
+                        allowed, _ = self.evaluator(target_path, int(pid))
+                    except Exception:
+                        allowed = True
+                decision = self.FAN_ALLOW if allowed else self.FAN_DENY
+                try:
+                    os.write(self._fd, struct.pack(resp_fmt, file_fd, decision))
+                except OSError:
+                    pass
+                if file_fd >= 0:
+                    try:
+                        os.close(file_fd)
+                    except OSError:
+                        pass
+                offset += ev_len
+
+
 class KernelEDREngine:
     """
     Combines real-time Linux inotify watching with incremental kernel auditd syscall
@@ -378,6 +511,7 @@ class KernelEDREngine:
         self.max_audit_lines_per_cycle = max(1, int(self.edr_cfg.get("max_audit_lines_per_cycle", 25000)))
         self.max_events_per_poll = max(1, int(self.edr_cfg.get("max_events_per_poll", 5000)))
         self.realtime_inotify_enabled = bool(self.edr_cfg.get("realtime_inotify", True))
+        self.fanotify_exec_gate_enabled = bool(self.edr_cfg.get("fanotify_exec_gate_enabled", False))
         self.ignore_routine_kmod_modprobe = bool(self.edr_cfg.get("ignore_routine_kmod_modprobe", True))
         self._root_uid: int = 0
         state_dir = (
@@ -421,6 +555,7 @@ class KernelEDREngine:
         self._recent_inotify: Dict[Tuple[str, str], float] = {}
         self._self_write_lock = threading.Lock()
         self._self_write_suppressed: Dict[str, float] = {}
+        self._fanotify_gate: Optional[LinuxFanotifyExecGate] = None
         self.auto_revert_paths: set[str] = self._get_auto_revert_paths()
         try:
             self._clamav_uid: Optional[int] = pwd.getpwnam("clamav").pw_uid
@@ -701,14 +836,55 @@ class KernelEDREngine:
 
         self._watcher = LinuxInotifyWatcher(self.logger, self._handle_inotify_event)
         started = self._watcher.start(watch_targets, temp_paths=temp_targets)
+        if self.fanotify_exec_gate_enabled:
+            self._fanotify_gate = LinuxFanotifyExecGate(self.logger, self.evaluate_fanotify_exec)
+            self._fanotify_gate.start(mount_paths=temp_targets or list(self.watched_temp_dirs))
         if started:
             self._write_runtime_state(True, self._watcher.watch_count)
         return started
 
     def stop_realtime_watcher(self) -> None:
+        if self._fanotify_gate:
+            self._fanotify_gate.stop()
+            self._fanotify_gate = None
         if self._watcher:
             self._watcher.stop()
             self._write_runtime_state(False, 0)
+
+    def evaluate_fanotify_exec(self, target_path: str, pid: int = 0) -> Tuple[bool, str]:
+        """
+        Pre-execution policy evaluator for LinuxFanotifyExecGate.
+        Returns `(True, "allow")` or `(False, reason)` and queues a critical
+        `EDR_FANOTIFY_EXEC_BLOCKED` finding when denying untrusted temp execution.
+        """
+        norm = os.path.normpath(target_path)
+        if not any(norm.startswith(tp) for tp in SUSPICIOUS_TEMP_PREFIXES):
+            return True, "outside_temp_staging"
+        if (
+            self._matches_allowed_exec(norm)
+            or self._is_apt_key_temp_helper(norm)
+            or self._is_clamav_temp_staging_file(norm)
+            or self._is_root_temp_build_staging_file(norm)
+            or self._is_pip_uninstall_temp_file(norm)
+        ):
+            return True, "allowlisted_temp_helper"
+        finding = {
+            "source": "kernel_edr_fanotify",
+            "severity": "critical",
+            "code": "EDR_FANOTIFY_EXEC_BLOCKED",
+            "component": f"edr_fanotify:{norm}",
+            "description": f"Blocked pre-execution attempt from temp staging path '{norm}' (pid={pid})",
+            "suggested_action": "quarantine_local_file",
+            "file_path": norm,
+            "pid": str(pid),
+        }
+        self._event_queue.put(finding)
+        if self._realtime_callback:
+            try:
+                self._realtime_callback(finding)
+            except Exception:
+                pass
+        return False, "blocked_untrusted_temp_exec"
 
     def get_status(self) -> Dict[str, Any]:
         in_proc_active = bool(self._watcher and self._watcher.watch_count > 0)
@@ -726,6 +902,7 @@ class KernelEDREngine:
             "inotify_watches": inotify_watches,
             "audit_log_present": os.path.isfile(self.audit_log_path),
             "audit_rules_installed": os.path.isfile(self.rules_file),
+            "fanotify_gate_active": bool(self._fanotify_gate and self._fanotify_gate.active),
             "queued_realtime_events": self._event_queue.qsize(),
         }
 
@@ -1099,6 +1276,30 @@ class KernelEDREngine:
                     {},
                 )
 
+            # 4b. Anti-forensic & defense-evasion commands in execve telemetry
+            if key == "sentinel_exec" and pid != my_pid_str and not (ppid == my_pid_str and uid == "0"):
+                exe_name = os.path.basename(exe) if exe else comm
+                lower_cmd = cmdline.lower()
+                is_antiforensic_cmd = (
+                    (exe_name == "auditctl" and (" -d" in lower_cmd or lower_cmd.endswith(" -d") or " -e 0" in lower_cmd))
+                    or (exe_name == "ufw" and " disable" in lower_cmd)
+                    or (
+                        exe_name == "systemctl"
+                        and any(act in lower_cmd for act in (" stop ", " disable ", " mask "))
+                        and any(svc in lower_cmd for svc in ("sentinel-healer", "auditd"))
+                    )
+                    or (exe_name == "shred" and ("/var/log/" in lower_cmd or "forensic_ledger" in lower_cmd))
+                )
+                if is_antiforensic_cmd:
+                    _emit(
+                        "critical",
+                        "EDR_ANTIFORENSIC_TAMPERING",
+                        f"edr_audit:antiforensic:{exe_name}",
+                        f"Anti-forensic / defense-evasion command detected: '{cmdline[:160]}' (exe='{exe}', pid={pid}, uid={uid})",
+                        None,
+                        {},
+                    )
+
             # 5. Kernel module tampering (suppress routine root modprobe finit/delete_module
             # from /usr/bin/kmod without custom paths; always alert on insmod, init_module,
             # non-kmod binaries, non-root attempts, or custom directory arguments)
@@ -1141,8 +1342,8 @@ class KernelEDREngine:
                     {},
                 )
 
-            # 7. Persistence, identity, or Sentinel self-defense tamper writes
-            if key in ("sentinel_persistence", "sentinel_identity", "sentinel_selfdefense"):
+            # 7. Persistence, identity, anti-forensic, or Sentinel self-defense tamper writes
+            if key in ("sentinel_persistence", "sentinel_identity", "sentinel_selfdefense", "sentinel_antiforensic"):
                 # Filter out Linux auditd `(null)` anonymous unlink/rename PATH records
                 real_paths = [p for p in data["paths"] if p and p != "(null)"]
                 if not real_paths:
@@ -1191,12 +1392,21 @@ class KernelEDREngine:
                     and target_path.startswith("/opt/sentinel-healer/sentinel_modules/__pycache__")
                     and comm.startswith("python")
                 )
+                is_legit_antiforensic_owner = (
+                    key == "sentinel_antiforensic"
+                    and uid == "0"
+                    and (
+                        exe in ("/usr/sbin/auditd", "/sbin/auditd", "/usr/sbin/augenrules")
+                        or (ppid == my_pid_str and target_path.startswith("/etc/ufw"))
+                    )
+                )
                 if (
                     not is_self_daemon
                     and not is_self_child_remediation
                     and not is_transient_staging
                     and not is_genuine_snapd_unit_op
                     and not is_failed_pycache_write
+                    and not is_legit_antiforensic_owner
                     and not (key == "sentinel_persistence" and is_snap_managed_unit(target_path))
                     and not target_path.startswith("/var/lib/sentinel-healer")
                 ):
@@ -1204,6 +1414,8 @@ class KernelEDREngine:
                         sev, code = "critical", "EDR_IDENTITY_FILE_MODIFIED"
                     elif key == "sentinel_selfdefense":
                         sev, code = "critical", "EDR_SENTINEL_TAMPERING"
+                    elif key == "sentinel_antiforensic":
+                        sev, code = "high", "EDR_ANTIFORENSIC_TAMPERING"
                     else:
                         sev, code = "high", "EDR_PERSISTENCE_WRITE"
                     _emit(
