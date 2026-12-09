@@ -111,13 +111,13 @@ class ForensicLedger:
             except Exception:
                 raise
 
-    def verify(self) -> Tuple[bool, int, str]:
+    def _verify_and_get_tip(self) -> Tuple[bool, int, str, str]:
         """
         Verifies the full hash chain from genesis to tip.
-        Returns (is_valid, entry_count, message).
+        Returns `(is_valid, entry_count, tip_hash, message)`.
         """
         if not os.path.isfile(self.ledger_path):
-            return True, 0, "Ledger file does not exist yet (0 entries)."
+            return True, 0, GENESIS_HASH, "Ledger file does not exist yet (0 entries)."
 
         expected_prev = GENESIS_HASH
         expected_seq = 1
@@ -134,12 +134,13 @@ class ForensicLedger:
                         try:
                             record = json.loads(line)
                         except json.JSONDecodeError as exc:
-                            return False, count, f"Corrupted JSON on line {line_num}: {exc}"
+                            return False, count, expected_prev, f"Corrupted JSON on line {line_num}: {exc}"
 
                         if record.get("prev_hash") != expected_prev:
                             return (
                                 False,
                                 count,
+                                expected_prev,
                                 f"Chain break at line {line_num} (seq {record.get('seq')}): prev_hash mismatch.",
                             )
 
@@ -147,6 +148,7 @@ class ForensicLedger:
                             return (
                                 False,
                                 count,
+                                expected_prev,
                                 f"Sequence gap at line {line_num}: expected seq {expected_seq}, found {record.get('seq')}.",
                             )
 
@@ -157,6 +159,7 @@ class ForensicLedger:
                             return (
                                 False,
                                 count,
+                                expected_prev,
                                 f"Tampering detected at line {line_num} (seq {expected_seq}): entry_hash mismatch.",
                             )
 
@@ -166,6 +169,25 @@ class ForensicLedger:
                 finally:
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         except OSError as exc:
-            return False, count, f"Unable to read ledger {self.ledger_path}: {exc}"
+            return False, count, expected_prev, f"Unable to read ledger {self.ledger_path}: {exc}"
 
-        return True, count, f"Forensic ledger intact ({count} verified entries, tip {expected_prev[:12]}...)."
+        return True, count, expected_prev, f"Forensic ledger intact ({count} verified entries, tip {expected_prev[:12]}...)."
+
+    def verify(self) -> Tuple[bool, int, str]:
+        """
+        Verifies the full hash chain from genesis to tip.
+        Returns (is_valid, entry_count, message).
+        """
+        ok, count, _, msg = self._verify_and_get_tip()
+        return ok, count, msg
+
+    def get_tip_checkpoint(self) -> Dict[str, Any]:
+        """Returns a verified tip-hash checkpoint summary for off-box anchoring."""
+        ok, count, tip_hash, msg = self._verify_and_get_tip()
+        return {
+            "valid": ok,
+            "seq": count,
+            "tip_hash": tip_hash,
+            "host": self._hostname,
+            "detail": msg,
+        }
