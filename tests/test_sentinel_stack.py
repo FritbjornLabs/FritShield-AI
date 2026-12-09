@@ -31,9 +31,9 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-# Isolation guard: tests must never append synthetic anomalies to the real knowledge-gap ledger.
-_TEST_GAPS_DIR = tempfile.mkdtemp(prefix="sentinel-test-gaps-")
-os.environ["SENTINEL_KNOWLEDGE_GAPS_FILE"] = os.path.join(_TEST_GAPS_DIR, "knowledge_gaps.jsonl")
+# Isolation guard: private unwatched temp dir + test-only knowledge-gap ledger.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _test_isolation  # noqa: E402,F401
 
 import self_healer  # noqa: E402
 from sentinel_modules.alerting import OffBoxAlertDispatcher  # noqa: E402
@@ -1861,13 +1861,14 @@ class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["code"], "EDR_PERSISTENCE_MODIFIED_REALTIME")
 
+    @_test_isolation.remapped_edr_temp_patterns()
     def test_kernel_edr_ignores_clamav_owned_temp_buffers_but_catches_spoofed_or_exec(self):
         import stat as py_stat
 
         edr = KernelEDREngine(DummyLogger(), {"kernel_edr": {"enabled": True}})
         my_uid = os.getuid()
-        clam_path = "/tmp/clamav-27d1e7c9f95cf0d1e58b9464f6f66f2b.tmp"
-        other_path = "/tmp/not-clamav.tmp"
+        clam_path = os.path.join(_test_isolation.FAKE_TMP, "clamav-27d1e7c9f95cf0d1e58b9464f6f66f2b.tmp")
+        other_path = os.path.join(_test_isolation.FAKE_TMP, "not-clamav.tmp")
         try:
             with open(clam_path, "wb") as f:
                 f.write(b"\x7fELF\x02\x01\x01\x00")
@@ -1883,7 +1884,7 @@ class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
             edr._handle_inotify_event(
                 {
                     "path": clam_path,
-                    "base_path": "/tmp",
+                    "base_path": _test_isolation.FAKE_TMP,
                     "name": os.path.basename(clam_path),
                     "mask": 0x8,
                     "is_dir": False,
@@ -1897,7 +1898,7 @@ class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
             edr._handle_inotify_event(
                 {
                     "path": other_path,
-                    "base_path": "/tmp",
+                    "base_path": _test_isolation.FAKE_TMP,
                     "name": os.path.basename(other_path),
                     "mask": 0x8,
                     "is_dir": False,
@@ -1920,7 +1921,7 @@ class TestSmartDeduplicationAndNoiseReduction(unittest.TestCase):
             edr._handle_inotify_event(
                 {
                     "path": clam_path,
-                    "base_path": "/tmp",
+                    "base_path": _test_isolation.FAKE_TMP,
                     "name": os.path.basename(clam_path),
                     "mask": 0x8,
                     "is_dir": False,
@@ -2175,6 +2176,7 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
                 )
             self.assertFalse(is_snap_managed_unit(evil_what))
 
+    @_test_isolation.remapped_edr_temp_patterns()
     def test_kernel_edr_ignores_genuine_snapd_audit_and_apt_key_temp_wrappers(self):
         import shutil
         from sentinel_modules import kernel_edr
@@ -2209,9 +2211,9 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
 
         # 2. Genuine apt-key gpg.1.sh wrapper vs tampered payload
         edr._apt_allowed_uids = {os.getuid()}
-        apt_dir = tempfile.mkdtemp(prefix="apt-key-gpghome.", dir="/tmp")
+        apt_dir = tempfile.mkdtemp(prefix="apt-key-gpghome.", dir=_test_isolation.FAKE_TMP)
         # Ensure exact 10-char suffix by renaming to deterministic valid pattern
-        exact_dir = "/tmp/apt-key-gpghome.AbCdEf1234"
+        exact_dir = os.path.join(_test_isolation.FAKE_TMP, "apt-key-gpghome.AbCdEf1234")
         if os.path.exists(exact_dir):
             shutil.rmtree(exact_dir)
         os.rename(apt_dir, exact_dir)
@@ -2660,6 +2662,7 @@ class TestRudimentaryOSGuards(unittest.TestCase):
             os.chmod(exec_path, 0o644)
             self.assertTrue(edr._is_elf_or_script_executable(exec_path))
 
+    @_test_isolation.remapped_edr_temp_patterns()
     def test_mkinitramfs_vbox_and_pip_uninstall_staging_guards(self):
         import shutil
         from sentinel_modules import kernel_edr
@@ -2668,7 +2671,7 @@ class TestRudimentaryOSGuards(unittest.TestCase):
         edr._root_uid = os.getuid()
 
         # 1. Root-owned mkinitramfs staging allowed; world-writable or wrong-owner rejected
-        mk_dir = "/var/tmp/mkinitramfs_Unit01"
+        mk_dir = os.path.join(_test_isolation.FAKE_VAR_TMP, "mkinitramfs_Unit01")
         if os.path.exists(mk_dir):
             shutil.rmtree(mk_dir)
         os.makedirs(mk_dir, mode=0o755)
@@ -2693,7 +2696,7 @@ class TestRudimentaryOSGuards(unittest.TestCase):
             shutil.rmtree(mk_dir, ignore_errors=True)
 
         # 2. Strict 0700 pip-uninstall console script allowed; malicious script or ELF rejected
-        pip_dir = "/tmp/pip-uninstall-unit1234"
+        pip_dir = os.path.join(_test_isolation.FAKE_TMP, "pip-uninstall-unit1234")
         if os.path.exists(pip_dir):
             shutil.rmtree(pip_dir)
         os.makedirs(pip_dir, mode=0o700)
