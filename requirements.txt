@@ -1,0 +1,5 @@
+# Pinned compatible dependency ranges for Sentinel Stack (/opt/sentinel-healer/venv)
+google-genai>=1.0.0,<2.0.0
+pydantic>=2.0.0,<3.0.0
+pillow>=10.0.0,<12.0.0
+pyautogui>=0.9.54,<1.0.0

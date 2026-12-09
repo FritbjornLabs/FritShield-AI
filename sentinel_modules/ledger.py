@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from .security_utils import redact_secrets, redact_secrets_in_obj
+
 
 GENESIS_HASH = "0" * 64
 
@@ -67,7 +69,8 @@ class ForensicLedger:
         """Appends a hash-chained forensic record under an exclusive file lock."""
         with self._lock:
             self._ensure_parent()
-            fd = os.open(self.ledger_path, os.O_RDWR | os.O_CREAT, 0o600)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.ledger_path, flags, 0o600)
             try:
                 try:
                     os.fchmod(fd, 0o600)
@@ -82,12 +85,12 @@ class ForensicLedger:
                             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                             "epoch": round(time.time(), 3),
                             "host": self._hostname,
-                            "event_type": event_type,
+                            "event_type": redact_secrets(str(event_type)),
                             "severity": str(severity).lower(),
-                            "component": component,
-                            "code": code,
-                            "description": description,
-                            "metadata": metadata or {},
+                            "component": redact_secrets(str(component)),
+                            "code": redact_secrets(str(code)),
+                            "description": redact_secrets(str(description)),
+                            "metadata": redact_secrets_in_obj(metadata or {}),
                         }
                         entry_hash = self._compute_entry_hash(prev_hash, payload)
                         record = {

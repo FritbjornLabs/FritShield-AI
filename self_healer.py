@@ -40,9 +40,12 @@ Safety Controls:
 from __future__ import annotations
 
 import argparse
+import collections
+import contextlib
 import dataclasses
 import datetime
 import enum
+import fcntl
 import glob
 import hashlib
 import ipaddress
@@ -55,6 +58,7 @@ import shlex
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,7 +66,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
+from pathlib import Path
+from typing import Annotated, Any, Callable, Dict, Iterator, List, Literal, Optional, Set, Tuple
 
 # Ensure bundled sentinel_modules package is importable both from repo checkout (highest priority) and /opt/sentinel-healer (fallback)
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -78,11 +83,17 @@ from sentinel_modules.network_sentinel import NetworkSentinelEngine
 from sentinel_modules.security_utils import (
     atomic_write_json,
     extract_interpreter_script_arg,
+    is_allowed_sysctl_key,
+    is_loopback_ollama_url,
     is_protected_system_exe,
     is_safe_path_within,
     is_snap_managed_unit,
     is_verified_sentinel_companion_unit,
+    parse_strict_json_object,
     privileged_cmd,
+    redact_secrets,
+    redact_secrets_in_obj,
+    resolve_ollama_chat_url,
     set_nested_config_value,
     validate_remediation_command,
     wrap_untrusted_logs,
@@ -225,6 +236,117 @@ def resolve_config_path(path: Optional[str] = None) -> str:
 load_default_env()
 
 
+CONFIG_LOCK_FILENAME = ".sentinel_config.lock"
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+MAX_PROMPT_SNAPSHOT_CHARS = 4000
+
+
+@contextlib.contextmanager
+def _acquire_config_lock(config_path: Path) -> Iterator[Path]:
+    """
+    Acquires the shared advisory flock adjacent to `config_path`
+    (matching sentinel-console's `sentinel_cooldown_ctl.py` contract).
+    """
+    cfg_path = Path(config_path)
+    lock_path = cfg_path.parent / CONFIG_LOCK_FILENAME
+    if lock_path.is_symlink():
+        raise ValueError(f"Refusing symlinked config lock path: {lock_path}")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise ValueError(f"Unable to open config lock {lock_path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Config lock path is not a regular file: {lock_path}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield lock_path
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _apply_config_rule_locked(
+    cfg_path: str,
+    section: str,
+    key: str,
+    value: Any,
+    in_memory_config: Dict[str, Any],
+    backup_fn: Optional[Callable[[str], bool]] = None,
+    persist_to_disk: bool = True,
+) -> Tuple[bool, str]:
+    """
+    Applies a validated config rule to `in_memory_config` and persists it atomically to `cfg_path`
+    under the shared `.sentinel_config.lock` advisory flock without clobbering concurrent updates.
+    """
+    if not cfg_path:
+        return set_nested_config_value(in_memory_config, section, key, value)
+
+    path_obj = Path(cfg_path)
+    if path_obj.is_symlink():
+        return False, f"Refused symlinked configuration file: {cfg_path}"
+
+    if not persist_to_disk:
+        return set_nested_config_value(in_memory_config, section, key, value)
+
+    with _acquire_config_lock(path_obj):
+        if path_obj.is_symlink():
+            return False, f"Refused symlinked configuration file: {cfg_path}"
+        if path_obj.is_file() and backup_fn is not None:
+            backup_fn(cfg_path)
+        disk_cfg: Dict[str, Any] = in_memory_config
+        if path_obj.is_file():
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(path_obj), flags)
+            try:
+                with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                    st = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CONFIG_BYTES:
+                        return False, f"Invalid or oversized configuration file: {cfg_path}"
+                    loaded = json.load(fh)
+            except Exception as exc:
+                return False, f"Failed to load configuration file {cfg_path}: {exc}"
+            if not isinstance(loaded, dict):
+                return False, f"Configuration root in {cfg_path} is not a JSON object."
+            disk_cfg = loaded
+
+        ok_disk, msg_disk = set_nested_config_value(disk_cfg, section, key, value)
+        if not ok_disk:
+            return False, msg_disk
+        if disk_cfg is not in_memory_config:
+            set_nested_config_value(in_memory_config, section, key, value)
+
+        atomic_write_json(str(path_obj), disk_cfg, mode=0o600)
+        return True, msg_disk
+
+
+def is_destructive_remediation_command(cmd_parts: List[str]) -> bool:
+    """
+    Determines whether a validated remediation command mutates live processes,
+    firewall rules, interfaces, systemd units, or USB device state.
+    """
+    if not cmd_parts:
+        return False
+    norm = cmd_parts[1:] if cmd_parts[0] == "sudo" else list(cmd_parts)
+    if not norm:
+        return False
+    binary = os.path.basename(norm[0])
+    args = norm[1:]
+    if binary in ("kill", "pkill", "killall", "rm", "ufw", "iptables", "ip6tables"):
+        return True
+    if binary == "ip" and len(args) >= 2 and args[0] == "link" and args[1] == "set":
+        return True
+    if binary == "systemctl" and args and args[0] in ("stop", "disable", "restart", "mask"):
+        return True
+    if binary == "usbguard" and args and args[0] in ("block-device", "reject-device"):
+        return True
+    return False
+
+
 # =============================================================================
 # Logging & Priority Definitions (Journald Compatible)
 # =============================================================================
@@ -263,24 +385,26 @@ class StructuredLogger:
             return
 
         timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+        safe_message = redact_secrets(message)
+        safe_extra = redact_secrets_in_obj(extra) if extra else None
         if self.json_output:
             record = {
                 "timestamp": timestamp,
                 "priority": prio.name,
                 "priority_code": prio.value,
                 "agent": self.name,
-                "message": message,
+                "message": safe_message,
             }
-            if extra:
-                record["details"] = extra
+            if safe_extra:
+                record["details"] = safe_extra
             stream = sys.stderr if self.to_stderr else sys.stdout
-            stream.write(json.dumps(record) + "\n")
+            stream.write(json.dumps(record, default=str) + "\n")
             stream.flush()
         else:
             prefix = f"<{prio.value}>"
-            extra_str = f" | {json.dumps(extra)}" if extra else ""
+            extra_str = f" | {json.dumps(safe_extra, default=str)}" if safe_extra else ""
             stream = sys.stderr if (self.to_stderr or prio.value <= 3) else sys.stdout
-            stream.write(f"{prefix}[{timestamp}] [{self.name}] [{prio.name}] {message}{extra_str}\n")
+            stream.write(f"{prefix}[{timestamp}] [{self.name}] [{prio.name}] {safe_message}{extra_str}\n")
             stream.flush()
 
     def debug(self, msg: str, extra: Optional[Dict[str, Any]] = None) -> None:
@@ -335,27 +459,27 @@ class RemediationResult:
 
 if HAS_PYDANTIC:
     class ConfigRuleSchema(BaseModel):
-        section: Optional[str] = Field(None, description="Configuration section, e.g. process_guard, network_perimeter")
-        key: Optional[str] = Field(None, description="Configuration key, e.g. allowed_listening_ports, allowed_processes")
-        value: Optional[str] = Field(None, description="Suggested value or rule to append")
-        description: Optional[str] = Field(None, description="Explanation of why this rule should be added")
+        section: Optional[str] = Field(None, max_length=120, description="Configuration section, e.g. process_guard, network_perimeter")
+        key: Optional[str] = Field(None, max_length=120, description="Configuration key, e.g. allowed_listening_ports, allowed_processes")
+        value: Optional[str] = Field(None, max_length=256, description="Suggested value or rule to append")
+        description: Optional[str] = Field(None, max_length=500, description="Explanation of why this rule should be added")
 
     class KnowledgeGapSchema(BaseModel):
-        topic: str = Field(..., description="Short topic or Linux subsystem where knowledge was missing")
-        what_was_unknown: str = Field(..., description="Exact command, flag, error, or config key that was uncertain")
-        avoided_guess: Optional[str] = Field(None, description="Guessed/hallucinated command or rule intentionally avoided")
-        recommended_skill_update: Optional[str] = Field(None, description="Concrete fact or rule to add to the Knowledgebank")
+        topic: str = Field(..., max_length=120, description="Short topic or Linux subsystem where knowledge was missing")
+        what_was_unknown: str = Field(..., max_length=500, description="Exact command, flag, error, or config key that was uncertain")
+        avoided_guess: Optional[str] = Field(None, max_length=300, description="Guessed/hallucinated command or rule intentionally avoided")
+        recommended_skill_update: Optional[str] = Field(None, max_length=500, description="Concrete fact or rule to add to the Knowledgebank")
 
     class AIAdviceSchema(BaseModel):
-        root_cause: str
-        confidence: float
+        root_cause: str = Field(..., min_length=1, max_length=500)
+        confidence: float = Field(..., ge=0.0, le=1.0, allow_inf_nan=False)
         risk_level: Literal["low", "medium", "high"]
-        diagnostic_commands: List[str]
-        remediation_commands: List[str]
+        diagnostic_commands: List[Annotated[str, Field(max_length=256)]] = Field(default_factory=list, max_length=5)
+        remediation_commands: List[Annotated[str, Field(max_length=512)]] = Field(default_factory=list, max_length=5)
         suggested_config_rule: Optional[ConfigRuleSchema] = None
         verdict: Literal["benign_os_activity", "policy_drift", "suspicious", "malicious"] = "suspicious"
         escalate_to_cloud: bool = False
-        escalation_reason: Optional[str] = None
+        escalation_reason: Optional[str] = Field(None, max_length=500)
         knowledge_gap: Optional[KnowledgeGapSchema] = None
 else:
     class ConfigRuleSchema:  # type: ignore
@@ -375,13 +499,50 @@ else:
 class SafeExecutor:
     """
     Executes shell commands with strict timeout limits, dry-run gating,
-    and confirmation prompts for destructive actions.
+    confirmation prompts for destructive actions, and secret-redacted structured audit metadata.
     """
 
     def __init__(self, logger: StructuredLogger, dry_run: bool = True, auto_yes: bool = False):
         self.logger = logger
         self.dry_run = dry_run
         self.auto_yes = auto_yes
+        self.recent_audit_records: collections.deque[Dict[str, Any]] = collections.deque(maxlen=100)
+
+    def _build_audit_metadata(
+        self,
+        *,
+        action_name: str,
+        command_str: str,
+        target_description: str,
+        is_destructive: bool,
+        policy_decision: str,
+        state_change: str,
+        rollback_or_recovery: str,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        backend = (
+            "ai_advisor"
+            if (action_name.startswith("ai_advisor") or action_name.startswith("apply_advice"))
+            else "deterministic_executor"
+        )
+        record: Dict[str, Any] = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event_type": "remediation_execution",
+            "trigger": redact_secrets(action_name),
+            "model_or_backend": backend,
+            "policy_decision": redact_secrets(policy_decision),
+            "state_change": redact_secrets(state_change),
+            "rollback_or_recovery": redact_secrets(rollback_or_recovery),
+            "action": redact_secrets(action_name),
+            "target": redact_secrets(target_description),
+            "command": redact_secrets(command_str),
+            "dry_run": self.dry_run,
+            "is_destructive": bool(is_destructive),
+        }
+        if extra:
+            record.update(redact_secrets_in_obj(extra))
+        self.recent_audit_records.append(record)
+        return record
 
     def run_read_only(self, command: List[str], timeout: int = 20) -> Tuple[int, str, str]:
         """Runs a non-mutating shell query."""
@@ -395,19 +556,21 @@ class SafeExecutor:
             )
             return res.returncode, res.stdout.strip(), res.stderr.strip()
         except subprocess.TimeoutExpired:
-            return -1, "", f"Command timed out after {timeout}s: {' '.join(command)}"
+            safe_cmd = redact_secrets(" ".join(command))
+            return -1, "", f"Command timed out after {timeout}s: {safe_cmd}"
         except Exception as e:
-            return -1, "", f"Execution failure: {e}"
+            return -1, "", f"Execution failure: {redact_secrets(str(e))}"
 
     def confirm_action(self, prompt: str) -> bool:
         """Prompts for operator confirmation if interactive and not auto-confirmed."""
+        safe_prompt = redact_secrets(prompt)
         if self.auto_yes:
             return True
         if not sys.stdin.isatty():
-            self.logger.warning(f"Non-interactive session detected. Rejecting unconfirmed destructive action: {prompt}")
+            self.logger.warning(f"Non-interactive session detected. Rejecting unconfirmed destructive action: {safe_prompt}")
             return False
         try:
-            reply = input(f"\n[CONFIRMATION REQUIRED] {prompt} [y/N]: ").strip().lower()
+            reply = input(f"\n[CONFIRMATION REQUIRED] {safe_prompt} [y/N]: ").strip().lower()
             return reply in ("y", "yes")
         except (KeyboardInterrupt, EOFError):
             return False
@@ -420,17 +583,28 @@ class SafeExecutor:
         is_destructive: bool = False,
         timeout: int = 45,
     ) -> RemediationResult:
-        """Executes a remediation action guarded by dry-run and safety checks."""
-        cmd_str = " ".join(command)
+        """Executes a remediation action guarded by dry-run, confirmation, and redacted structured audit logging."""
+        safe_action = redact_secrets(action_name)
+        safe_target = redact_secrets(target_description)
+        safe_cmd_str = redact_secrets(" ".join(command))
 
         if self.dry_run:
+            audit_meta = self._build_audit_metadata(
+                action_name=safe_action,
+                command_str=safe_cmd_str,
+                target_description=safe_target,
+                is_destructive=is_destructive,
+                policy_decision="dry_run_skipped",
+                state_change="none",
+                rollback_or_recovery="no_mutation_required",
+            )
             self.logger.warning(
-                f"[DRY-RUN] Would execute remediation '{action_name}' on {target_description}: '{cmd_str}'",
-                {"action": action_name, "command": cmd_str, "dry_run": True},
+                f"[DRY-RUN] Would execute remediation '{safe_action}' on {safe_target}: '{safe_cmd_str}'",
+                audit_meta,
             )
             return RemediationResult(
-                action=action_name,
-                target=target_description,
+                action=safe_action,
+                target=safe_target,
                 executed=False,
                 dry_run=True,
                 success=True,
@@ -438,12 +612,21 @@ class SafeExecutor:
             )
 
         if is_destructive:
-            prompt = f"Authorize destructive action '{action_name}' on {target_description} (Command: '{cmd_str}')?"
+            prompt = f"Authorize destructive action '{safe_action}' on {safe_target} (Command: '{safe_cmd_str}')?"
             if not self.confirm_action(prompt):
-                self.logger.warning(f"Operator declined action: '{action_name}' on {target_description}")
+                audit_meta = self._build_audit_metadata(
+                    action_name=safe_action,
+                    command_str=safe_cmd_str,
+                    target_description=safe_target,
+                    is_destructive=is_destructive,
+                    policy_decision="confirmation_declined",
+                    state_change="none",
+                    rollback_or_recovery="no_mutation_required",
+                )
+                self.logger.warning(f"Operator declined action: '{safe_action}' on {safe_target}", audit_meta)
                 return RemediationResult(
-                    action=action_name,
-                    target=target_description,
+                    action=safe_action,
+                    target=safe_target,
                     executed=False,
                     dry_run=False,
                     success=False,
@@ -451,7 +634,16 @@ class SafeExecutor:
                     error="Confirmation declined",
                 )
 
-        self.logger.info(f"Executing active remediation '{action_name}' on {target_description}: {cmd_str}")
+        start_meta = self._build_audit_metadata(
+            action_name=safe_action,
+            command_str=safe_cmd_str,
+            target_description=safe_target,
+            is_destructive=is_destructive,
+            policy_decision="authorized_for_execution",
+            state_change="executing",
+            rollback_or_recovery="vault_or_manual_rollback_available",
+        )
+        self.logger.info(f"Executing active remediation '{safe_action}' on {safe_target}: {safe_cmd_str}", start_meta)
         try:
             res = subprocess.run(
                 command,
@@ -461,14 +653,24 @@ class SafeExecutor:
                 check=False,
             )
             success = (res.returncode == 0)
-            combined_output = (res.stdout + "\n" + res.stderr).strip()
+            combined_output = redact_secrets((res.stdout + "\n" + res.stderr).strip())
+            done_meta = self._build_audit_metadata(
+                action_name=safe_action,
+                command_str=safe_cmd_str,
+                target_description=safe_target,
+                is_destructive=is_destructive,
+                policy_decision="executed_success" if success else "executed_failed",
+                state_change=f"returncode={res.returncode}",
+                rollback_or_recovery="none_needed" if success else "inspect_or_restore_from_vault",
+                extra={"returncode": res.returncode},
+            )
             if not success:
-                self.logger.error(f"Remediation '{action_name}' failed (code {res.returncode}): {combined_output}")
+                self.logger.error(f"Remediation '{safe_action}' failed (code {res.returncode}): {combined_output}", done_meta)
             else:
-                self.logger.info(f"Remediation '{action_name}' completed successfully.")
+                self.logger.info(f"Remediation '{safe_action}' completed successfully.", done_meta)
             return RemediationResult(
-                action=action_name,
-                target=target_description,
+                action=safe_action,
+                target=safe_target,
                 executed=True,
                 dry_run=False,
                 success=success,
@@ -476,13 +678,31 @@ class SafeExecutor:
                 error=None if success else combined_output,
             )
         except subprocess.TimeoutExpired:
-            err = f"Remediation command timed out after {timeout}s: {cmd_str}"
-            self.logger.error(err)
-            return RemediationResult(action=action_name, target=target_description, executed=True, dry_run=False, success=False, output="", error=err)
+            err = redact_secrets(f"Remediation command timed out after {timeout}s: {safe_cmd_str}")
+            to_meta = self._build_audit_metadata(
+                action_name=safe_action,
+                command_str=safe_cmd_str,
+                target_description=safe_target,
+                is_destructive=is_destructive,
+                policy_decision="execution_timeout",
+                state_change="timed_out",
+                rollback_or_recovery="retry_within_circuit_breaker_or_manual_check",
+            )
+            self.logger.error(err, to_meta)
+            return RemediationResult(action=safe_action, target=safe_target, executed=True, dry_run=False, success=False, output="", error=err)
         except Exception as e:
-            err = f"Remediation command failed with exception: {e}"
-            self.logger.error(err)
-            return RemediationResult(action=action_name, target=target_description, executed=True, dry_run=False, success=False, output="", error=err)
+            err = redact_secrets(f"Remediation command failed with exception: {e}")
+            exc_meta = self._build_audit_metadata(
+                action_name=safe_action,
+                command_str=safe_cmd_str,
+                target_description=safe_target,
+                is_destructive=is_destructive,
+                policy_decision="execution_exception",
+                state_change="failed",
+                rollback_or_recovery="manual_check_required",
+            )
+            self.logger.error(err, exc_meta)
+            return RemediationResult(action=safe_action, target=safe_target, executed=True, dry_run=False, success=False, output="", error=err)
 
 
 # =============================================================================
@@ -615,25 +835,34 @@ class LocalSentinelEngine:
     def _check_circuit_breaker(self, svc: str, max_restarts: int = 3, window_seconds: int = 900) -> Tuple[bool, int]:
         """
         Validates circuit breaker state. Returns (allowed, count_in_window).
-        Allows a maximum of 3 restarts per 15-minute window (900 seconds).
+        Allows a maximum of `max_restarts` attempts per `window_seconds` (default 3 per 15-minute window).
         """
         state = self._load_state()
         restarts = state.get("service_restarts", {}).get(svc, [])
         now = time.time()
-        recent = [ts for ts in restarts if (now - ts) < window_seconds]
+        recent = [ts for ts in restarts if isinstance(ts, (int, float)) and (now - ts) < window_seconds]
         return (len(recent) < max_restarts), len(recent)
 
     def _record_service_restart(self, svc: str, window_seconds: int = 900) -> None:
         if self.executor.dry_run:
             return
         state = self._load_state()
-        if "service_restarts" not in state:
-            state["service_restarts"] = {}
+        raw_map = state.get("service_restarts")
+        if not isinstance(raw_map, dict):
+            raw_map = {}
         now = time.time()
-        restarts = state["service_restarts"].get(svc, [])
-        recent = [ts for ts in restarts if (now - ts) < window_seconds]
+        prune_window = max(window_seconds, 900)
+        cleaned_map: Dict[str, List[float]] = {}
+        for k, timestamps in raw_map.items():
+            if not isinstance(timestamps, list):
+                continue
+            kept = [ts for ts in timestamps if isinstance(ts, (int, float)) and (now - ts) < prune_window]
+            if kept:
+                cleaned_map[k] = kept[-20:]
+        recent = [ts for ts in cleaned_map.get(svc, []) if (now - ts) < window_seconds]
         recent.append(now)
-        state["service_restarts"][svc] = recent
+        cleaned_map[svc] = recent[-20:]
+        state["service_restarts"] = cleaned_map
         self._save_state(state)
 
     # Golden-Master Vault Helpers
@@ -751,6 +980,8 @@ class LocalSentinelEngine:
             f"Restore golden-master config {vault_copy} -> {file_path}",
             is_destructive=True,
         )
+        if not self.executor.dry_run and restore_res.executed:
+            self._record_service_restart(f"restore_from_vault:{file_path}")
 
         # 2b. Restore original safe permissions/ownership from vault metadata (or prior target stat)
         if restore_res.executed and restore_res.success and not self.executor.dry_run:
@@ -781,7 +1012,7 @@ class LocalSentinelEngine:
             if hasattr(self, "kernel_edr") and self.kernel_edr is not None:
                 self.kernel_edr.suppress_self_write(file_path, ttl_seconds=10.0)
 
-        # 3. Reload systemd if a unit file was restored, and restart any mapped service defined in sentinel_config.json
+        # 3. Reload systemd if a unit file was restored, and restart any allowlisted mapped service
         if reload_service and restore_res.success:
             if file_path.startswith("/etc/systemd/system/") and file_path.endswith((".service", ".timer", ".socket")):
                 self.executor.run_remediation(
@@ -792,12 +1023,38 @@ class LocalSentinelEngine:
                 )
             mapped_svc = self.file_service_map.get(file_path)
             if mapped_svc:
-                self.logger.info(f"Triggering mapped service restart for {file_path}: {mapped_svc}")
-                self.executor.run_remediation(
-                    f"restart_mapped_{mapped_svc}",
-                    privileged_cmd(["systemctl", "restart", mapped_svc]),
-                    f"Mapped service {mapped_svc}",
+                remed_cfg = self.local_cfg.get("remediation", {})
+                has_explicit_allowlist = (
+                    "allowed_service_restarts" in remed_cfg
+                    and remed_cfg.get("allowed_service_restarts") is not None
                 )
+                allowed_svcs = set(remed_cfg.get("allowed_service_restarts") or [])
+                ok_cmd, _, cmd_reason = validate_remediation_command(f"systemctl restart {mapped_svc}")
+                if not ok_cmd:
+                    self.logger.warning(f"Skipped mapped service restart for '{mapped_svc}': {cmd_reason}")
+                elif has_explicit_allowlist and mapped_svc not in allowed_svcs:
+                    self.logger.warning(
+                        f"Skipped mapped service restart for '{mapped_svc}': "
+                        "not in local_sentinel.remediation.allowed_service_restarts."
+                    )
+                else:
+                    cb_allowed, cb_count = self._check_circuit_breaker(
+                        f"service_restart:{mapped_svc}", max_restarts=3, window_seconds=900
+                    )
+                    if not cb_allowed:
+                        self.logger.error(
+                            f"Circuit breaker tripped for mapped service restart '{mapped_svc}': "
+                            f"{cb_count} restarts exceeded within 15-minute window."
+                        )
+                    else:
+                        self.logger.info(f"Triggering mapped service restart for {file_path}: {mapped_svc}")
+                        svc_res = self.executor.run_remediation(
+                            f"restart_mapped_{mapped_svc}",
+                            privileged_cmd(["systemctl", "restart", mapped_svc]),
+                            f"Mapped service {mapped_svc}",
+                        )
+                        if not self.executor.dry_run and svc_res.executed:
+                            self._record_service_restart(f"service_restart:{mapped_svc}")
 
         return restore_res
 
@@ -2046,6 +2303,20 @@ class LocalSentinelEngine:
                         success=True,
                         output="Target already matches Golden-Master vault.",
                     )
+            cb_key = f"restore_from_vault:{src}"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} restores exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="restore_from_vault",
+                    target=src,
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
             return self._restore_file_from_vault(src, reload_service=True)
 
         elif action == "contain_process":
@@ -2134,6 +2405,22 @@ class LocalSentinelEngine:
                     error="PID recycled",
                 )
 
+            # Circuit breaker check per target executable/process
+            cb_key = f"contain_process:{exe_path}" if exe_path else f"contain_process:{comm}:{pid_int}"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} containments exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="contain_process",
+                    target=f"PID {pid_int} ({comm})",
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
+
             # Record SHA-256 hash if executable file exists and snapshot /proc forensics
             exe_hash = None
             if exe_path and not os.path.islink(exe_path) and os.path.isfile(exe_path):
@@ -2151,6 +2438,8 @@ class LocalSentinelEngine:
                 f"Process PID {pid} ({comm})",
                 is_destructive=True,
             )
+            if not self.executor.dry_run and term_res.executed:
+                self._record_service_restart(cb_key)
 
             escalated_sigkill = False
             if not self.executor.dry_run and term_res.executed:
@@ -2218,6 +2507,20 @@ class LocalSentinelEngine:
             )
 
         elif action == "reclaim_disk_space":
+            cb_key = "reclaim_disk_space:root_filesystem"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} cleanups exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="reclaim_disk_space",
+                    target="root_filesystem",
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
             res_journal = self.executor.run_remediation(
                 "vacuum_journald",
                 privileged_cmd(["journalctl", "--vacuum-time=7d"]),
@@ -2230,6 +2533,8 @@ class LocalSentinelEngine:
             )
             success = res_journal.success and res_apt.success
             executed = res_journal.executed or res_apt.executed
+            if not self.executor.dry_run and executed:
+                self._record_service_restart(cb_key)
             dry_run = res_journal.dry_run and res_apt.dry_run
             combined_out = f"Journal vacuum: {res_journal.output}\nAPT clean: {res_apt.output}".strip()
             err = None
@@ -2246,7 +2551,24 @@ class LocalSentinelEngine:
             )
 
         elif action == "update_freshclam":
-            return self.executor.run_remediation("freshclam_update", privileged_cmd(["freshclam", "--stdout"]), "ClamAV database definitions")
+            cb_key = "update_freshclam:clamav"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} updates exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="update_freshclam",
+                    target="ClamAV database definitions",
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
+            res = self.executor.run_remediation("freshclam_update", privileged_cmd(["freshclam", "--stdout"]), "ClamAV database definitions")
+            if not self.executor.dry_run and res.executed:
+                self._record_service_restart(cb_key)
+            return res
 
         elif action == "quarantine_local_file":
             self._ensure_dirs()
@@ -2317,7 +2639,7 @@ class LocalSentinelEngine:
 
         elif action == "block_port":
             port = meta.get("port")
-            proto = meta.get("proto", "tcp")
+            proto = str(meta.get("proto", "tcp")).strip().lower()
             target_desc = f"Port {port}/{proto} (PID: {meta.get('pid')}, Process: {meta.get('process_name')})"
             if meta.get("ufw_already_denied"):
                 return RemediationResult(
@@ -2341,12 +2663,43 @@ class LocalSentinelEngine:
                     output="Skipped: enable_ufw_auto_block is disabled in configuration.",
                     error="UFW auto-block disabled by policy",
                 )
-            return self.executor.run_remediation(
+            try:
+                port_int = int(port)
+            except (TypeError, ValueError):
+                port_int = -1
+            if isinstance(port, bool) or not (1 <= port_int <= 65535) or proto not in ("tcp", "udp"):
+                return RemediationResult(
+                    action="ufw_block_port",
+                    target=target_desc,
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error="Invalid port or protocol for UFW block.",
+                )
+            cb_key = f"block_port:{proto}:{port_int}"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} firewall blocks exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="ufw_block_port",
+                    target=target_desc,
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
+            res = self.executor.run_remediation(
                 "ufw_block_port",
-                privileged_cmd(["ufw", "deny", f"{port}/{proto}"]),
+                privileged_cmd(["ufw", "deny", f"{port_int}/{proto}"]),
                 target_desc,
                 is_destructive=True,
             )
+            if not self.executor.dry_run and res.executed:
+                self._record_service_restart(cb_key)
+            return res
 
         elif action == "enable_ufw":
             return self.executor.run_remediation(
@@ -2365,20 +2718,50 @@ class LocalSentinelEngine:
             )
 
         elif action == "disable_interface":
-            iface = meta.get("interface", "")
-            if not iface or not re.fullmatch(r"^[a-zA-Z0-9_.:-]+$", iface) or iface.startswith("-"):
-                return RemediationResult(action="disable_interface", target=str(iface), executed=False, dry_run=self.executor.dry_run, success=False, output="", error="Invalid network interface name.")
-            return self.executor.run_remediation(
+            iface = str(meta.get("interface", "")).strip()
+            if (
+                not iface
+                or iface == "lo"
+                or iface.startswith("-")
+                or not re.fullmatch(r"^[a-zA-Z0-9._-]{1,15}$", iface)
+            ):
+                return RemediationResult(
+                    action="disable_interface",
+                    target=str(iface),
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error="Invalid or protected network interface name.",
+                )
+            cb_key = f"disable_interface:{iface}"
+            cb_allowed, cb_count = self._check_circuit_breaker(cb_key, max_restarts=3, window_seconds=900)
+            if not cb_allowed:
+                err_msg = f"Circuit breaker tripped for {cb_key}: {cb_count} interface disables exceeded within 15-minute window."
+                self.logger.error(err_msg)
+                return RemediationResult(
+                    action="disable_interface",
+                    target=f"Network interface {iface}",
+                    executed=False,
+                    dry_run=self.executor.dry_run,
+                    success=False,
+                    output="",
+                    error=err_msg,
+                )
+            res = self.executor.run_remediation(
                 "disable_network_interface",
                 privileged_cmd(["ip", "link", "set", iface, "down"]),
                 f"Network interface {iface}",
                 is_destructive=True,
             )
+            if not self.executor.dry_run and res.executed:
+                self._record_service_restart(cb_key)
+            return res
 
         elif action == "apply_sysctl_hardening":
             param = str(meta.get("param", "")).strip()
             expected = str(meta.get("expected", "")).strip()
-            if not re.fullmatch(r"^[a-z0-9_.-]+$", param) or not re.fullmatch(r"^[0-9a-zA-Z_., -]+$", expected):
+            if not is_allowed_sysctl_key(param) or not re.fullmatch(r"^[0-9a-zA-Z_., -]+$", expected):
                 return RemediationResult(
                     action="sysctl_hardening",
                     target=f"{param}={expected}",
@@ -2386,7 +2769,7 @@ class LocalSentinelEngine:
                     dry_run=self.executor.dry_run,
                     success=False,
                     output="",
-                    error="Invalid sysctl parameter or value.",
+                    error="Disallowed or invalid sysctl parameter or value.",
                 )
             res = self.executor.run_remediation(
                 "sysctl_hardening",
@@ -2407,6 +2790,8 @@ class LocalSentinelEngine:
         conf_path: str = "/etc/sysctl.d/99-sentinel-hardening.conf",
     ) -> bool:
         """Persists an enforced kernel sysctl setting so reboots do not trigger recurring anomalies."""
+        if not is_allowed_sysctl_key(param) or not re.fullmatch(r"^[0-9a-zA-Z_., -]+$", str(expected)):
+            return False
         try:
             parent = os.path.dirname(conf_path)
             if parent:
@@ -2507,6 +2892,12 @@ class LocalSentinelEngine:
             return summary
 
         self.logger.warning(f"Local System Sentinel detected {len(anomalies)} anomalies. Processing remediations...")
+        remed_cfg = self.local_cfg.get("remediation", {})
+        try:
+            max_rems_per_cycle = max(0, int(remed_cfg.get("max_remediations_per_cycle", 10)))
+        except (TypeError, ValueError):
+            max_rems_per_cycle = 10
+        remediations_attempted = 0
         remediation_by_comp: Dict[str, RemediationResult] = {}
         for idx, anom in enumerate(anomalies, start=1):
             if idx <= 12:
@@ -2518,7 +2909,25 @@ class LocalSentinelEngine:
                 self.logger.warning(f"... ({len(anomalies) - 12} additional anomalies recorded in forensic ledger)")
             res: Optional[RemediationResult] = None
             if anom.remediation_action:
-                res = self.remediate_anomaly(anom)
+                if remediations_attempted >= max_rems_per_cycle:
+                    cap_msg = (
+                        f"Blast-radius cap reached ({max_rems_per_cycle} remediations/cycle); "
+                        f"deferring {anom.remediation_action} on {anom.component}."
+                    )
+                    self.logger.warning(cap_msg)
+                    res = RemediationResult(
+                        action=anom.remediation_action,
+                        target=anom.component,
+                        executed=False,
+                        dry_run=self.executor.dry_run,
+                        success=False,
+                        output="",
+                        error=f"max_remediations_per_cycle ({max_rems_per_cycle}) exceeded",
+                    )
+                else:
+                    res = self.remediate_anomaly(anom)
+                    if res.executed or res.dry_run or not res.success:
+                        remediations_attempted += 1
                 summary["remediations"].append(dataclasses.asdict(res))
                 remediation_by_comp[f"{anom.component}:{anom.code}"] = res
 
@@ -2601,27 +3010,170 @@ class LocalSentinelEngine:
 class WebsiteSentinelBridge:
     """
     Bridges the standalone Website Sentinel Agent v3 subprocess into the unified agent.
-    Safely parses .env credentials into process environment, verifies pre-flight reachability,
-    and handles path whitespace, timeouts, backoff retries, and structured logging.
+    Safely parses .env credentials into an allowlisted process environment, validates
+    pre-flight reachability and ports, and handles selective transient retries plus
+    SFTP outage cooldowns.
     """
+
+    SAFE_PARENT_ENV_KEYS = (
+        "PATH",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "USER",
+        "LOGNAME",
+    )
+
+    ALLOWED_WEBSITE_ENV_KEYS = frozenset(
+        {
+            "WEBSITE_SENTINEL_PROVIDER",
+            "OLLAMA_URL",
+            "OLLAMA_MODEL",
+            "OLLAMA_TIMEOUT",
+            "OLLAMA_NUM_CTX",
+            "LOCAL_MIN_CONFIDENCE",
+            "GEMINI_API_KEY",
+            "GEMINI_MODEL",
+            "HOST_ADDR",
+            "HOST_USER",
+            "HOST_PASSWORD",
+            "SSH_PORT",
+            "SSH_KEY_PATH",
+            "SSH_KNOWN_HOSTS",
+            "ALLOW_UNVERIFIED_HOST_KEY",
+            "SSH_HOST",
+            "SSH_USER",
+            "SSH_PASSWORD",
+            "REMOTE_WEBROOT",
+            "REMOTE_WEBROOTS",
+            "BASELINE_FILE",
+            "AUDIT_STATE_FILE",
+            "SFTP_TIMEOUT",
+            "MAX_AUDITS_PER_SCAN",
+            "DEEP_HASH_EVERY_N_SCANS",
+            "AUDIT_COOLDOWN_SECONDS",
+            "AUTO_BASELINE_BENIGN",
+            "MAX_SCAN_FILES",
+            "MAX_WALK_DEPTH",
+            "MAX_REMOTE_READ_BYTES",
+            "MAX_QUARANTINES_PER_RUN",
+            "PYTHONUNBUFFERED",
+        }
+    )
+
+    _PERMANENT_ERROR_MARKERS = (
+        "authentication failed",
+        "bad authentication",
+        "permission denied (publickey",
+        "no valid authentication method",
+        "missing host_addr",
+        "missing host_user",
+        "mitm protection",
+        "not found in",
+        "is outside configured remote_webroots",
+        "no such file or directory",
+        "unrecognized arguments",
+        "modulenotfounderror",
+        "importerror",
+        "syntaxerror",
+        "invalid ssh_port",
+    )
+
+    _TRANSIENT_OUTAGE_MARKERS = (
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "ssh_exchange_identification",
+        "banner",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "broken pipe",
+        "channel closed",
+        "eof",
+        "socket",
+        "sftp",
+        "transport",
+    )
 
     def __init__(self, executor: SafeExecutor, logger: StructuredLogger, config: Dict[str, Any]):
         self.executor = executor
         self.logger = logger
         self.config = config
         self.ws_cfg = config.get("website_sentinel", {})
-        self.working_dir = self.ws_cfg.get("working_dir", "")
-        self.python_bin = self.ws_cfg.get("python_bin", "")
-        self.script_path = self.ws_cfg.get("script_path", "")
-        self.env_file = self.ws_cfg.get("env_file", "")
+        self.python_bin = str(self.ws_cfg.get("python_bin", "") or "")
+        self.script_path = str(self.ws_cfg.get("script_path", "") or "")
+        self.env_file = str(self.ws_cfg.get("env_file", "") or "")
+        raw_working_dir = str(self.ws_cfg.get("working_dir", "") or "").strip()
+        if raw_working_dir:
+            self.working_dir = raw_working_dir
+        else:
+            self.working_dir = self._resolve_working_dir_fallback()
+
+        if not self.script_path and self.working_dir:
+            cand_script = os.path.join(self.working_dir, "sentinel_agent.py")
+            if os.path.isfile(cand_script):
+                self.script_path = cand_script
+        if not self.env_file and self.working_dir:
+            cand_env = os.path.join(self.working_dir, ".env")
+            if os.path.isfile(cand_env):
+                self.env_file = cand_env
+        if not self.python_bin and self.working_dir:
+            cand_py = os.path.join(self.working_dir, "venv", "bin", "python")
+            if os.path.isfile(cand_py):
+                self.python_bin = cand_py
+
         self.default_args = self.ws_cfg.get("args", ["--scan"])
-        self.timeout_seconds = self.ws_cfg.get("timeout_seconds", 180)
-        self.max_retries = self.ws_cfg.get("max_retries", 3)
-        self.backoff_factor = self.ws_cfg.get("backoff_factor", 2.0)
+        self.timeout_seconds = max(1, int(self.ws_cfg.get("timeout_seconds", 180)))
+        self.max_retries = max(1, int(self.ws_cfg.get("max_retries", 3)))
+        self.backoff_factor = float(self.ws_cfg.get("backoff_factor", 2.0))
+        self.sftp_outage_threshold = max(1, int(self.ws_cfg.get("sftp_outage_threshold", 3)))
+        self.sftp_outage_cooldown_seconds = max(0, int(self.ws_cfg.get("sftp_outage_cooldown_seconds", 900)))
+        self._consecutive_sftp_outages: int = 0
+        self._sftp_cooldown_until: float = 0.0
+
+    def _resolve_working_dir_fallback(self) -> str:
+        candidates: List[str] = []
+        if self.script_path:
+            candidates.append(os.path.dirname(os.path.abspath(self.script_path)))
+        if _script_dir:
+            candidates.append(os.path.join(_script_dir, "website-sentinel-agent"))
+        candidates.append("/opt/sentinel-healer/website-sentinel-agent")
+        for cand in candidates:
+            if cand and os.path.isdir(cand):
+                return cand
+        return candidates[0] if candidates else ""
+
+    def _record_sftp_outage(self) -> None:
+        self._consecutive_sftp_outages += 1
+        if (
+            self._consecutive_sftp_outages >= self.sftp_outage_threshold
+            and self.sftp_outage_cooldown_seconds > 0
+        ):
+            self._sftp_cooldown_until = time.time() + self.sftp_outage_cooldown_seconds
+            self.logger.warning(
+                f"Website Sentinel SFTP outage threshold ({self.sftp_outage_threshold}) reached; "
+                f"entering {self.sftp_outage_cooldown_seconds}s cooldown."
+            )
+
+    def _reset_sftp_outages(self) -> None:
+        self._consecutive_sftp_outages = 0
+        self._sftp_cooldown_until = 0.0
 
     def parse_env_file(self) -> Dict[str, str]:
         """
-        Safely parses KEY=VALUE pairs from .env without printing secret values to logs.
+        Safely parses allowlisted KEY=VALUE pairs from .env without printing secret values to logs.
         """
         if not self.env_file or not os.path.isfile(self.env_file):
             return {}
@@ -2641,44 +3193,47 @@ class WebsiteSentinelBridge:
                         val = val.strip()
                         if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
                             val = val[1:-1]
-                        parsed_env[key] = val
+                        if key in self.ALLOWED_WEBSITE_ENV_KEYS:
+                            parsed_env[key] = val
 
             masked_keys = list(parsed_env.keys())
             self.logger.info(
-                f"Safely parsed {len(parsed_env)} configuration keys from .env ({', '.join(sorted(masked_keys))}) [values REDACTED]"
+                f"Safely parsed {len(parsed_env)} allowlisted configuration keys from .env "
+                f"({', '.join(sorted(masked_keys))}) [values REDACTED]"
             )
             return parsed_env
         except Exception as e:
-            self.logger.error(f"Failed to parse env file '{self.env_file}': {e}")
+            self.logger.error(redact_secrets(f"Failed to parse env file '{self.env_file}': {e}"))
             return {}
 
     def preflight_check(self, parsed_env: Dict[str, str]) -> Tuple[bool, List[Anomaly]]:
         """
-        Validates that all paths exist and are accessible, and checks DNS/network reachability.
+        Validates that all paths exist and are accessible, validates SSH_PORT/credentials,
+        and checks DNS/network reachability.
         """
         self.logger.info("Executing Website Sentinel Pre-Flight validation...")
         anomalies: List[Anomaly] = []
 
         # 1. Working directory
-        if not os.path.isdir(self.working_dir):
+        if not self.working_dir or not os.path.isdir(self.working_dir):
             anomalies.append(Anomaly("remote", "working_dir", Severity.CRITICAL, "PATH_NOT_FOUND", f"Working directory does not exist: {self.working_dir}"))
         elif not os.access(self.working_dir, os.R_OK | os.X_OK):
             anomalies.append(Anomaly("remote", "working_dir", Severity.CRITICAL, "PERMISSION_DENIED", f"Working directory is not accessible: {self.working_dir}"))
 
         # 2. Python binary
-        if not os.path.isfile(self.python_bin):
+        if not self.python_bin or not os.path.isfile(self.python_bin):
             anomalies.append(Anomaly("remote", "python_bin", Severity.CRITICAL, "VENV_NOT_FOUND", f"Virtualenv Python binary does not exist: {self.python_bin}"))
         elif not os.access(self.python_bin, os.X_OK):
             anomalies.append(Anomaly("remote", "python_bin", Severity.CRITICAL, "PERMISSION_DENIED", f"Python binary is not executable: {self.python_bin}"))
 
         # 3. Script path
-        if not os.path.isfile(self.script_path):
+        if not self.script_path or not os.path.isfile(self.script_path):
             anomalies.append(Anomaly("remote", "script_path", Severity.CRITICAL, "SCRIPT_NOT_FOUND", f"Sentinel script does not exist: {self.script_path}"))
         elif not os.access(self.script_path, os.R_OK):
             anomalies.append(Anomaly("remote", "script_path", Severity.CRITICAL, "PERMISSION_DENIED", f"Sentinel script is not readable: {self.script_path}"))
 
         # 4. Env file
-        if not os.path.isfile(self.env_file):
+        if not self.env_file or not os.path.isfile(self.env_file):
             anomalies.append(Anomaly("remote", "env_file", Severity.CRITICAL, "ENV_NOT_FOUND", f"Credentials file does not exist: {self.env_file}"))
         elif not os.access(self.env_file, os.R_OK):
             anomalies.append(Anomaly("remote", "env_file", Severity.CRITICAL, "PERMISSION_DENIED", f"Credentials file is not readable: {self.env_file}"))
@@ -2721,10 +3276,40 @@ class WebsiteSentinelBridge:
                     except OSError:
                         pass
 
-        # 5. Network / DNS reachability check for target host
-        target_host = parsed_env.get("HOST_ADDR", "")
-        target_port = int(parsed_env.get("SSH_PORT", "22"))
-        if target_host:
+        # 5. Validate non-empty HOST_ADDR / HOST_USER, valid SSH_PORT (1..65535), and DNS reachability
+        target_host = (parsed_env.get("HOST_ADDR") or parsed_env.get("SSH_HOST") or "").strip()
+        target_user = (parsed_env.get("HOST_USER") or parsed_env.get("SSH_USER") or "").strip()
+        if not target_host or not target_user:
+            anomalies.append(
+                Anomaly(
+                    "remote",
+                    "credentials",
+                    Severity.CRITICAL,
+                    "MISSING_REMOTE_CREDENTIALS",
+                    "Website Sentinel .env is missing non-empty HOST_ADDR or HOST_USER.",
+                )
+            )
+
+        raw_port = str(parsed_env.get("SSH_PORT", "22")).strip() or "22"
+        target_port: Optional[int] = None
+        try:
+            parsed_port = int(raw_port)
+            if 1 <= parsed_port <= 65535:
+                target_port = parsed_port
+            else:
+                raise ValueError("out of range")
+        except (TypeError, ValueError):
+            anomalies.append(
+                Anomaly(
+                    "remote",
+                    "ssh_port",
+                    Severity.CRITICAL,
+                    "INVALID_SSH_PORT",
+                    f"Invalid SSH_PORT '{raw_port}' (expected integer 1..65535).",
+                )
+            )
+
+        if target_host and target_port is not None:
             try:
                 socket.getaddrinfo(target_host, target_port)
                 self.logger.info(f"Pre-flight DNS verified for target host '{target_host}:{target_port}'.")
@@ -2742,20 +3327,51 @@ class WebsiteSentinelBridge:
 
         return (len(anomalies) == 0), anomalies
 
+    @classmethod
+    def _is_permanent_failure(cls, returncode: int, output_text: str) -> bool:
+        if returncode == 2:
+            return True
+        low = (output_text or "").lower()
+        return any(marker in low for marker in cls._PERMANENT_ERROR_MARKERS)
+
+    @classmethod
+    def _is_transient_outage(cls, timed_out: bool, output_text: str) -> bool:
+        if timed_out:
+            return True
+        low = (output_text or "").lower()
+        return any(marker in low for marker in cls._TRANSIENT_OUTAGE_MARKERS)
+
     def execute_with_retry(self, extra_args: Optional[List[str]] = None) -> Tuple[int, str, str]:
         """
-        Executes sentinel_agent.py with exponential backoff and timeout handling.
+        Executes sentinel_agent.py with allowlisted env, selective transient-only retries,
+        consecutive SFTP outage cooldown, and secret-redacted logs.
         """
+        now = time.time()
+        if self._sftp_cooldown_until > now:
+            rem = int(self._sftp_cooldown_until - now)
+            msg = f"Website Sentinel SFTP outage cooldown active ({rem}s remaining); skipping scan."
+            self.logger.warning(msg)
+            return 1, "", msg
+
         parsed_env = self.parse_env_file()
+        env_secrets = [
+            parsed_env[k]
+            for k in ("HOST_PASSWORD", "SSH_PASSWORD", "GEMINI_API_KEY")
+            if parsed_env.get(k)
+        ]
         ok, anomalies = self.preflight_check(parsed_env)
         if not ok:
-            err_msg = "\n".join([f"[{a.code}] {a.description}" for a in anomalies])
+            err_msg = redact_secrets("\n".join([f"[{a.code}] {a.description}" for a in anomalies]), extra_secrets=env_secrets)
             self.logger.critical(f"Website Sentinel Pre-Flight FAILED:\n{err_msg}")
+            if any(a.code == "DNS_UNREACHABLE" for a in anomalies):
+                self._record_sftp_outage()
             return 1, "", err_msg
 
-        # Build execution environment
-        subprocess_env = os.environ.copy()
-        subprocess_env.update(parsed_env)
+        # Build strictly allowlisted child environment (no unrelated parent secrets leaked)
+        subprocess_env = {k: os.environ[k] for k in self.SAFE_PARENT_ENV_KEYS if k in os.environ}
+        for k, v in parsed_env.items():
+            if k in self.ALLOWED_WEBSITE_ENV_KEYS:
+                subprocess_env[k] = v
         subprocess_env["PYTHONUNBUFFERED"] = "1"
 
         args = extra_args if extra_args else self.default_args
@@ -2770,8 +3386,10 @@ class WebsiteSentinelBridge:
 
         attempt = 1
         last_out, last_err = "", ""
+        saw_transient_outage = False
         while attempt <= self.max_retries:
             self.logger.info(f"Launching Website Sentinel (Attempt {attempt}/{self.max_retries}): {cmd_display}")
+            timed_out = False
             try:
                 proc = subprocess.run(
                     cmd,
@@ -2782,8 +3400,8 @@ class WebsiteSentinelBridge:
                     timeout=self.timeout_seconds,
                     check=False,
                 )
-                last_out = proc.stdout.strip()
-                last_err = proc.stderr.strip()
+                last_out = redact_secrets(proc.stdout.strip(), extra_secrets=env_secrets)
+                last_err = redact_secrets(proc.stderr.strip(), extra_secrets=env_secrets)
 
                 if last_out:
                     for line in last_out.splitlines():
@@ -2793,22 +3411,43 @@ class WebsiteSentinelBridge:
                         self.logger.warning(f"[sentinel_agent:stderr] {line}")
 
                 if proc.returncode == 0:
+                    self._reset_sftp_outages()
                     self.logger.info(f"Website Sentinel completed successfully on attempt {attempt}.")
                     return 0, last_out, last_err
 
+                combined = f"{last_out}\n{last_err}"
+                if self._is_permanent_failure(proc.returncode, combined):
+                    self.logger.error(
+                        f"Website Sentinel failed with permanent/non-retryable error (code {proc.returncode}); aborting retries."
+                    )
+                    return proc.returncode, last_out, last_err
+
+                if self._is_transient_outage(False, combined):
+                    saw_transient_outage = True
                 self.logger.warning(f"Website Sentinel exited with code {proc.returncode} on attempt {attempt}.")
             except subprocess.TimeoutExpired:
+                timed_out = True
+                saw_transient_outage = True
                 last_err = f"Sentinel execution timed out after {self.timeout_seconds}s."
                 self.logger.error(last_err)
-            except Exception as e:
-                last_err = f"Subprocess exception: {e}"
+            except (FileNotFoundError, PermissionError) as e:
+                last_err = redact_secrets(f"Permanent subprocess launch error: {e}", extra_secrets=env_secrets)
                 self.logger.error(last_err)
+                return 1, last_out, last_err
+            except Exception as e:
+                last_err = redact_secrets(f"Subprocess exception: {e}", extra_secrets=env_secrets)
+                self.logger.error(last_err)
+                if self._is_transient_outage(False, last_err):
+                    saw_transient_outage = True
 
             if attempt < self.max_retries:
                 sleep_time = (self.backoff_factor ** attempt) + random.uniform(0.5, 1.5)
                 self.logger.info(f"Backing off for {sleep_time:.2f}s before retry...")
                 time.sleep(sleep_time)
             attempt += 1
+
+        if saw_transient_outage or self._is_transient_outage(False, f"{last_out}\n{last_err}"):
+            self._record_sftp_outage()
 
         return 1, last_out, last_err
 
@@ -2849,10 +3488,29 @@ class AIAdvisorEngine:
 
         self.enabled = bool(self.advisor_cfg.get("enabled", True))
         self.provider = self.advisor_cfg.get("provider", "ollama_first")
-        self.ollama_url = self.advisor_cfg.get("ollama_url", "http://127.0.0.1:11434/api/chat")
+        raw_ollama_url = self.advisor_cfg.get("ollama_url", "http://127.0.0.1:11434/api/chat")
+        try:
+            self.ollama_url = resolve_ollama_chat_url(raw_ollama_url)
+        except ValueError as exc:
+            self.logger.warning(f"Invalid ai_advisor.ollama_url ({raw_ollama_url!r}): {exc}")
+            self.ollama_url = str(raw_ollama_url or "").strip()
         self.ollama_model = self.advisor_cfg.get("ollama_model", "gemma4-fast")
         self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 16384))
         self.ollama_num_predict = int(self.advisor_cfg.get("ollama_num_predict", 512))
+        self.ollama_circuit_breaker_threshold = max(
+            1, int(self.advisor_cfg.get("ollama_circuit_breaker_threshold", 3))
+        )
+        self.ollama_circuit_breaker_cooldown_seconds = max(
+            0, int(self.advisor_cfg.get("ollama_circuit_breaker_cooldown_seconds", 120))
+        )
+        self._ollama_consecutive_failures: int = 0
+        self._ollama_circuit_open_until: float = 0.0
+        self.ollama_circuit_breaker: Dict[str, Any] = {
+            "threshold": self.ollama_circuit_breaker_threshold,
+            "cooldown_seconds": self.ollama_circuit_breaker_cooldown_seconds,
+            "consecutive_failures": 0,
+            "open_until": 0.0,
+        }
         self.cloud_fallback_enabled = bool(self.advisor_cfg.get("cloud_fallback_enabled", True))
 
         self.model = self.advisor_cfg.get("model", "gemini-3.1-flash-lite")
@@ -3027,7 +3685,7 @@ class AIAdvisorEngine:
 
     def _backup_config_to_vault(self, cfg_path: str) -> bool:
         """Snapshots config file into the Golden-Master Vault (0600) before automated rule updates."""
-        if not cfg_path or not os.path.isfile(cfg_path):
+        if not cfg_path or os.path.islink(cfg_path) or not os.path.isfile(cfg_path):
             return False
         try:
             os.makedirs(self.vault_dir, mode=0o700, exist_ok=True)
@@ -3112,8 +3770,11 @@ class AIAdvisorEngine:
         return payload_str
 
     def _append_pending_advice(self, advice_entry: Dict[str, Any]) -> None:
-        """Appends or refreshes structured recommendations in pending_advice_file."""
+        """Appends or refreshes redacted structured recommendations in pending_advice_file."""
         self._ensure_dirs()
+        sanitized_entry = redact_secrets_in_obj(dict(advice_entry))
+        if isinstance(sanitized_entry.get("prompt_snapshot"), str):
+            sanitized_entry["prompt_snapshot"] = sanitized_entry["prompt_snapshot"][:MAX_PROMPT_SNAPSHOT_CHARS]
         entries: List[Dict[str, Any]] = []
         if os.path.exists(self.pending_advice_file):
             try:
@@ -3127,8 +3788,8 @@ class AIAdvisorEngine:
                 self.logger.warning(f"Failed to read existing pending advice from {self.pending_advice_file}: {e}")
 
         updated_in_place = False
-        new_status = advice_entry.get("status", "pending")
-        new_anom = advice_entry.get("anomaly") if isinstance(advice_entry.get("anomaly"), dict) else {}
+        new_status = sanitized_entry.get("status", "pending")
+        new_anom = sanitized_entry.get("anomaly") if isinstance(sanitized_entry.get("anomaly"), dict) else {}
         new_comp = new_anom.get("component")
         new_code = new_anom.get("code")
         if new_status == "pending" and new_comp and new_code:
@@ -3138,14 +3799,14 @@ class AIAdvisorEngine:
                     continue
                 ex_anom = existing.get("anomaly") if isinstance(existing.get("anomaly"), dict) else {}
                 if ex_anom.get("component") == new_comp and ex_anom.get("code") == new_code:
-                    refreshed = dict(advice_entry)
+                    refreshed = dict(sanitized_entry)
                     refreshed["consult_count"] = int(existing.get("consult_count", 1)) + 1
                     entries[idx] = refreshed
                     updated_in_place = True
                     break
 
         if not updated_in_place:
-            entries.append(advice_entry)
+            entries.append(sanitized_entry)
 
         max_entries = 200
         if len(entries) > max_entries:
@@ -3161,15 +3822,71 @@ class AIAdvisorEngine:
         except Exception as e:
             self.logger.error(f"Failed to write pending advice to {self.pending_advice_file}: {e}")
 
+    def _is_ollama_circuit_open(self) -> Tuple[bool, float]:
+        now = time.time()
+        if self._ollama_circuit_open_until > now:
+            return True, self._ollama_circuit_open_until - now
+        return False, 0.0
+
+    def _record_ollama_failure(self) -> None:
+        self._ollama_consecutive_failures += 1
+        if (
+            self._ollama_consecutive_failures >= self.ollama_circuit_breaker_threshold
+            and self.ollama_circuit_breaker_cooldown_seconds > 0
+        ):
+            self._ollama_circuit_open_until = time.time() + self.ollama_circuit_breaker_cooldown_seconds
+            self.logger.warning(
+                f"Ollama circuit breaker opened after {self._ollama_consecutive_failures} consecutive failure(s); "
+                f"cooling down for {self.ollama_circuit_breaker_cooldown_seconds}s."
+            )
+        self.ollama_circuit_breaker["consecutive_failures"] = self._ollama_consecutive_failures
+        self.ollama_circuit_breaker["open_until"] = self._ollama_circuit_open_until
+
+    def _reset_ollama_circuit_breaker(self) -> None:
+        self._ollama_consecutive_failures = 0
+        self._ollama_circuit_open_until = 0.0
+        self.ollama_circuit_breaker["consecutive_failures"] = 0
+        self.ollama_circuit_breaker["open_until"] = 0.0
+
+    @staticmethod
+    def _abstained_advice(reason: str) -> Dict[str, Any]:
+        """Returns a deterministic abstained non-executing AIAdviceSchema dictionary."""
+        clean_reason = redact_secrets(str(reason or "Local triage abstained"))[:500]
+        return AIAdviceSchema(
+            root_cause=f"Local Ollama abstained: {clean_reason}"[:500],
+            confidence=0.0,
+            risk_level="high",
+            diagnostic_commands=[],
+            remediation_commands=[],
+            suggested_config_rule=None,
+            verdict="suspicious",
+            escalate_to_cloud=True,
+            escalation_reason=clean_reason,
+            knowledge_gap=None,
+        ).model_dump()
+
     def _consult_ollama(self, prompt: str) -> Optional[Dict[str, Any]]:
         """
-        Sends query to local Ollama instance with structured JSON output schema.
-        Returns validated dictionary or None if unreachable or validation fails.
+        Sends query to local loopback Ollama instance with structured JSON output schema,
+        circuit breaker protection, markdown-fence stripping, and safe abstention on truncation.
         """
-        parsed_url = urllib.parse.urlparse(self.ollama_url.strip())
-        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
-            self.logger.error(f"Refused invalid ollama_url scheme: {self.ollama_url}")
+        is_open, rem = self._is_ollama_circuit_open()
+        if is_open:
+            self.logger.warning(
+                f"Ollama circuit breaker open ({int(rem)}s remaining); skipping local Ollama call."
+            )
             return None
+
+        try:
+            target_url = resolve_ollama_chat_url(self.ollama_url)
+        except ValueError as exc:
+            self.logger.error(f"Refused invalid ollama_url: {exc}")
+            return None
+
+        if not is_loopback_ollama_url(target_url):
+            self.logger.error(f"Refused non-loopback ollama_url (SSRF protection): {target_url}")
+            return None
+
         payload = {
             "model": self.ollama_model,
             "messages": [
@@ -3187,7 +3904,7 @@ class AIAdvisorEngine:
         try:
             req_data = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
-                self.ollama_url,
+                target_url,
                 data=req_data,
                 headers={"Content-Type": "application/json"},
                 method="POST",
@@ -3195,26 +3912,52 @@ class AIAdvisorEngine:
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 resp_bytes = resp.read()
                 data = json.loads(resp_bytes.decode("utf-8"))
+                done_reason = str(data.get("done_reason") or "").strip().lower()
+                if done_reason == "length":
+                    self._record_ollama_failure()
+                    self.logger.warning(
+                        "Ollama response truncated (done_reason='length'); returning abstained non-executing advice."
+                    )
+                    return self._abstained_advice("Local Ollama hit token limit (done_reason=length)")
                 content = data.get("message", {}).get("content", "")
                 if not content:
+                    self._record_ollama_failure()
                     self.logger.warning("Ollama response contained empty message content.")
                     return None
-                validated = AIAdviceSchema.model_validate_json(content)
+                parsed_obj = parse_strict_json_object(content)
+                if parsed_obj is None:
+                    self._record_ollama_failure()
+                    self.logger.warning(
+                        "Ollama response was not a valid JSON object; returning abstained non-executing advice."
+                    )
+                    return self._abstained_advice("Local Ollama returned malformed JSON output")
+                try:
+                    validated = AIAdviceSchema.model_validate(parsed_obj)
+                except Exception as val_err:
+                    self._record_ollama_failure()
+                    self.logger.warning(
+                        f"Ollama JSON failed AIAdviceSchema validation ({val_err}); returning abstained non-executing advice."
+                    )
+                    return self._abstained_advice("Local Ollama output failed AIAdviceSchema validation")
+                self._reset_ollama_circuit_breaker()
                 return validated.model_dump()
         except urllib.error.HTTPError as e:
+            self._record_ollama_failure()
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", errors="replace").strip()[:300]
+                err_body = redact_secrets(e.read().decode("utf-8", errors="replace").strip()[:300])
             except Exception:
                 pass
             detail = f" ({err_body})" if err_body else ""
-            self.logger.warning(f"Ollama HTTP error {e.code} at {self.ollama_url}{detail}")
+            self.logger.warning(f"Ollama HTTP error {e.code} at {target_url}{detail}")
             return None
         except urllib.error.URLError as e:
-            self.logger.warning(f"Ollama instance unreachable at {self.ollama_url}: {e}")
+            self._record_ollama_failure()
+            self.logger.warning(redact_secrets(f"Ollama instance unreachable at {target_url}: {e}"))
             return None
         except Exception as e:
-            self.logger.warning(f"Ollama consultation or validation failed: {e}")
+            self._record_ollama_failure()
+            self.logger.warning(redact_secrets(f"Ollama consultation or validation failed: {e}"))
             return None
 
     def _consult_gemini(self, prompt: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -3247,24 +3990,36 @@ class AIAdvisorEngine:
                 or "unsupported" in err_text
             ):
                 self.logger.warning(
-                    f"AI Advisor: Model '{model_used}' unavailable ({model_err}). Falling back to '{self.fallback_model}'."
+                    redact_secrets(
+                        f"AI Advisor: Model '{model_used}' unavailable ({model_err}). Falling back to '{self.fallback_model}'."
+                    )
                 )
                 model_used = self.fallback_model
-                response = self.client.models.generate_content(
-                    model=model_used,
-                    contents=prompt,
-                    config=config,
-                )
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_used,
+                        contents=prompt,
+                        config=config,
+                    )
+                except Exception as fallback_err:
+                    self.logger.error(
+                        redact_secrets(f"Gemini fallback model '{model_used}' consultation failed: {fallback_err}")
+                    )
+                    return None, model_used
             else:
-                self.logger.error(f"Gemini API consultation failed: {model_err}")
+                self.logger.error(redact_secrets(f"Gemini API consultation failed: {model_err}"))
                 return None, model_used
 
         try:
-            resp_text = response.text or "{}"
-            validated = AIAdviceSchema.model_validate_json(resp_text)
+            resp_text = getattr(response, "text", None) or ""
+            parsed_obj = parse_strict_json_object(resp_text)
+            if parsed_obj is None:
+                self.logger.error("Gemini response did not contain a valid JSON object.")
+                return None, model_used
+            validated = AIAdviceSchema.model_validate(parsed_obj)
             return validated.model_dump(), model_used
         except Exception as e:
-            self.logger.error(f"Gemini response validation failed: {e}")
+            self.logger.error(redact_secrets(f"Gemini response validation failed: {e}"))
             return None, model_used
 
     def consult(self, unresolved_anomalies: List[Any]) -> List[Dict[str, Any]]:
@@ -3478,7 +4233,7 @@ class AIAdvisorEngine:
             state["ai_advisor_usage"] = usage
             self._save_state(state)
 
-            # 6. Log diagnosis to journald
+            # 6. Log diagnosis to journald with structured audit fields
             cost_label = "$0.00 (Local Ollama)" if is_local_call else "Cloud Fallback (Gemini)"
             adv_verdict = str(advice_dict.get("verdict", "suspicious")).lower()
             log_msg = (
@@ -3487,15 +4242,30 @@ class AIAdvisorEngine:
                 f"Risk: {advice_dict['risk_level'].upper()} | "
                 f"Confidence: {advice_dict['confidence']:.2f}"
             )
-            self.logger.warning(log_msg, extra={"ai_advice": advice_dict, "anomaly": anomaly_key, "model": model_used})
+            self.logger.warning(
+                log_msg,
+                extra={
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+                    "event_type": "ai_advisor_diagnosis",
+                    "trigger": anomaly_key,
+                    "model_or_backend": model_used,
+                    "policy_decision": f"verdict={adv_verdict}",
+                    "state_change": "pending_advice_queued",
+                    "rollback_or_recovery": "manual_review_or_vault_restore",
+                    "ai_advice": advice_dict,
+                    "anomaly": anomaly_key,
+                    "model": model_used,
+                },
+            )
 
-            # 7. Append to pending_advice.json (store framed prompt_snapshot for safe manual escalation)
+            # 7. Append to pending_advice.json (store redacted & bounded prompt_snapshot for safe manual escalation)
+            safe_prompt_snapshot = redact_secrets(prompt)[:MAX_PROMPT_SNAPSHOT_CHARS]
             advice_record = {
                 "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now_ts)),
-                "anomaly": dataclasses.asdict(anomaly) if dataclasses.is_dataclass(anomaly) else anomaly,
-                "advice": advice_dict,
+                "anomaly": redact_secrets_in_obj(dataclasses.asdict(anomaly) if dataclasses.is_dataclass(anomaly) else anomaly),
+                "advice": redact_secrets_in_obj(advice_dict),
                 "model_used": model_used,
-                "prompt_snapshot": prompt,
+                "prompt_snapshot": safe_prompt_snapshot,
                 "status": "pending",
             }
 
@@ -3584,11 +4354,12 @@ class AIAdvisorEngine:
                             )
                             executed_results.append({"command": cmd_str, "skipped": True, "reason": "USBGuard already blocks device"})
                             continue
+                        cmd_is_destructive = is_destructive_remediation_command(cmd_parts)
                         res = self.executor.run_remediation(
                             "ai_advisor_autonomous_fix",
                             privileged_cmd(cmd_parts),
                             f"AI autonomous remediation ({adv_risk}) for {comp}: {cmd_str}",
-                            is_destructive=False,
+                            is_destructive=cmd_is_destructive,
                         )
                         executed_results.append(dataclasses.asdict(res))
                         if res.executed:
@@ -3599,35 +4370,41 @@ class AIAdvisorEngine:
                     k = str(rule.get("key")).strip()
                     val = rule.get("value")
                     cfg_path = self.config_path or resolve_config_path()
-                    if os.path.isfile(cfg_path):
-                        self._backup_config_to_vault(cfg_path)
-                    ok_cfg, cfg_msg = set_nested_config_value(self.config, sec, k, val)
-                    if ok_cfg:
-                        try:
-                            if cfg_path and (os.path.isfile(cfg_path) or self.config_path):
-                                atomic_write_json(cfg_path, self.config, mode=0o600)
+                    persist_disk = bool(cfg_path and (os.path.isfile(cfg_path) or self.config_path))
+                    try:
+                        ok_cfg, cfg_msg = _apply_config_rule_locked(
+                            cfg_path=cfg_path,
+                            section=sec,
+                            key=k,
+                            value=val,
+                            in_memory_config=self.config,
+                            backup_fn=self._backup_config_to_vault,
+                            persist_to_disk=persist_disk,
+                        )
+                    except Exception as cfg_exc:
+                        self.logger.error(f"AI Advisor: Failed to persist config rule ({sec}.{k}): {cfg_exc}")
+                        config_rule_result = {"applied": False, "error": str(cfg_exc), "detail": f"{sec}.{k}"}
+                    else:
+                        if ok_cfg:
                             self.logger.info(f"AI Advisor: Autonomously applied config rule ({cfg_msg}).")
                             config_rule_result = {"applied": True, "detail": cfg_msg, "config_path": cfg_path}
                             did_act = True
-                        except Exception as cfg_exc:
-                            self.logger.error(f"AI Advisor: Failed to persist config rule ({cfg_msg}): {cfg_exc}")
-                            config_rule_result = {"applied": False, "error": str(cfg_exc), "detail": cfg_msg}
-                    else:
-                        self.logger.warning(f"AI Advisor blocked unsafe/invalid config rule: {cfg_msg}")
-                        config_rule_result = {"applied": False, "blocked": True, "reason": cfg_msg}
-                        gap_path = record_knowledge_gap(
-                            topic=f"invalid_config_rule:{sec}.{k}",
-                            what_was_unknown=f"Validator rejected config rule ({sec}.{k}={val!r}): {cfg_msg}",
-                            source="validator_blocked_config",
-                            model=model_used or self.ollama_model,
-                            anomaly_code=str(code),
-                            component=str(comp),
-                            attempted_action=f"{sec}.{k}={val!r}",
-                            recommended_skill_update=f"Document valid sentinel_config.json keys for {code} ({comp}).",
-                            gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
-                        )
-                        if gap_path:
-                            self._maybe_escalate_knowledge_gaps(str(gap_path))
+                        else:
+                            self.logger.warning(f"AI Advisor blocked unsafe/invalid config rule: {cfg_msg}")
+                            config_rule_result = {"applied": False, "blocked": True, "reason": cfg_msg}
+                            gap_path = record_knowledge_gap(
+                                topic=f"invalid_config_rule:{sec}.{k}",
+                                what_was_unknown=f"Validator rejected config rule ({sec}.{k}={val!r}): {cfg_msg}",
+                                source="validator_blocked_config",
+                                model=model_used or self.ollama_model,
+                                anomaly_code=str(code),
+                                component=str(comp),
+                                attempted_action=f"{sec}.{k}={val!r}",
+                                recommended_skill_update=f"Document valid sentinel_config.json keys for {code} ({comp}).",
+                                gaps_file=self.config.get("global", {}).get("knowledge_gaps_file"),
+                            )
+                            if gap_path:
+                                self._maybe_escalate_knowledge_gaps(str(gap_path))
 
                 if executed_results:
                     advice_record["execution_results"] = executed_results
@@ -3722,13 +4499,14 @@ class UnifiedSentinelSupervisor:
         self.website_bridge = WebsiteSentinelBridge(self.executor, self.logger, self.config)
         self.ai_advisor = self.local_engine.ai_advisor
         self.dry_run = dry_run
+        self.consecutive_cycle_failures = 0
 
     def _resolve_config_path(self, path: Optional[str]) -> str:
         return resolve_config_path(path)
 
     def _load_config(self, path: Optional[str]) -> Dict[str, Any]:
         target = self._resolve_config_path(path)
-        if target and os.path.isfile(target):
+        if target and os.path.isfile(target) and not os.path.islink(target):
             try:
                 with open(target, "r", encoding="utf-8") as f:
                     self.logger.info(f"Loaded configuration from {target}")
@@ -3742,8 +4520,8 @@ class UnifiedSentinelSupervisor:
         """
         Snapshots a critical configuration file into the Golden-Master Vault with 0600 permissions.
         """
-        if not os.path.isfile(file_path):
-            self.logger.error(f"Cannot vault backup: file does not exist: {file_path}")
+        if os.path.islink(file_path) or not os.path.isfile(file_path):
+            self.logger.error(f"Cannot vault backup: file does not exist or is a symlink: {file_path}")
             return False
         vault_dir = self.local_engine.vault_dir
         os.makedirs(vault_dir, mode=0o700, exist_ok=True)
@@ -4071,22 +4849,28 @@ class UnifiedSentinelSupervisor:
                 print("\nAborted.")
                 return 0
 
-        # 3. Apply suggested_config_rule if present (supports dot-separated nested sections)
+        # 3. Apply suggested_config_rule if present (supports dot-separated nested sections under shared flock)
         rule = adv.get("suggested_config_rule")
         if rule and isinstance(rule, dict) and rule.get("section") and rule.get("key"):
             sec = AIAdvisorEngine._normalize_config_rule_section(str(rule.get("section")))
             k = str(rule.get("key"))
             val = rule.get("value")
-            ok_cfg, cfg_msg = set_nested_config_value(self.config, sec, k, val)
-            if not ok_cfg:
-                print(f"Refused unsafe/invalid config rule: {cfg_msg}")
-                return 1
             try:
-                atomic_write_json(self.config_path, self.config, mode=0o600)
-                print(f"Applied configuration rule to {self.config_path}: {cfg_msg}")
+                ok_cfg, cfg_msg = _apply_config_rule_locked(
+                    cfg_path=self.config_path,
+                    section=sec,
+                    key=k,
+                    value=val,
+                    in_memory_config=self.config,
+                    persist_to_disk=bool(self.config_path),
+                )
             except Exception as e:
                 print(f"Failed to update configuration file: {e}")
                 return 1
+            if not ok_cfg:
+                print(f"Refused unsafe/invalid config rule: {cfg_msg}")
+                return 1
+            print(f"Applied configuration rule to {self.config_path}: {cfg_msg}")
 
         # 4. Validate and execute remediation commands safely
         cmds = adv.get("remediation_commands", [])
@@ -4139,9 +4923,35 @@ class UnifiedSentinelSupervisor:
         self.logger.info(f"Starting Unified Sentinel Agent + Kernel EDR daemon (interval: {interval}s, dry_run: {self.dry_run})...")
         watched_files = self.local_engine._expand_watched_files()
         self.local_engine.kernel_edr.start_realtime_watcher(extra_files=watched_files)
+        self.consecutive_cycle_failures = 0
         try:
             while True:
-                self.run_all()
+                try:
+                    self.run_all()
+                    self.consecutive_cycle_failures = 0
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    self.consecutive_cycle_failures += 1
+                    backoff = min(300, 10 * (2 ** (self.consecutive_cycle_failures - 1)))
+                    self.logger.error(
+                        redact_secrets(
+                            f"Daemon cycle failed (consecutive_failures={self.consecutive_cycle_failures}); "
+                            f"backing off for {backoff}s before retry: {exc}"
+                        ),
+                        extra={
+                            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "event_type": "daemon_cycle_error",
+                            "trigger": "run_daemon",
+                            "model_or_backend": "UnifiedSentinelSupervisor",
+                            "policy_decision": "exponential_backoff",
+                            "state_change": f"consecutive_cycle_failures={self.consecutive_cycle_failures}",
+                            "rollback_or_recovery": f"sleep_{backoff}s",
+                        },
+                    )
+                    time.sleep(backoff)
+                    continue
+
                 self.logger.info(f"Sleeping for {interval}s (real-time inotify active)...")
                 # Wake up early if real-time Kernel EDR queues urgent findings
                 slept = 0
@@ -4149,7 +4959,7 @@ class UnifiedSentinelSupervisor:
                 while slept < interval:
                     time.sleep(min(step, interval - slept))
                     slept += step
-                    if self.local_engine.kernel_edr.get_status()["queued_realtime_events"] > 0:
+                    if self.local_engine.kernel_edr.get_status().get("queued_realtime_events", 0) > 0:
                         self.logger.warning("Real-time Kernel EDR event detected; triggering immediate enforcement cycle.")
                         break
         except KeyboardInterrupt:

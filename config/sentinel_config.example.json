@@ -199,6 +199,7 @@
         "auditd.service",
         "usbguard.service"
       ],
+      "max_remediations_per_cycle": 10,
       "enable_ufw_auto_block": false
     }
   },
@@ -266,13 +267,18 @@
     ],
     "timeout_seconds": 180,
     "max_retries": 3,
-    "backoff_factor": 2.0
+    "backoff_factor": 2.0,
+    "sftp_outage_threshold": 3,
+    "sftp_outage_cooldown_seconds": 900
   },
   "network_sentinel": {
     "enabled": false,
     "scan_interval_cycles": 1,
     "deep_hash_interval_cycles": 12,
     "stat_timeout_seconds": 5,
+    "max_files_per_scan": 25000,
+    "max_walk_depth": 16,
+    "stale_mount_cooldown_seconds": 900,
     "baseline_file": "/var/lib/sentinel-healer/netdrive_baseline.json",
     "quarantine_infected": false,
     "malware_scan_new_or_modified": true,
@@ -292,6 +298,7 @@
       {
         "name": "nas_primary",
         "mount_point": "/mnt/nas_primary",
+        "require_mount": true,
         "auto_mount": false,
         "protocol": "smb",
         "unc_path": "//192.168.1.50/shared",
@@ -325,10 +332,12 @@
     "cooldown_seconds_per_anomaly": 21600,
     "cloud_escalation_cooldown_seconds": 3600,
     "max_calls_per_day": 10,
-    "auto_execute_advice": true,
-    "auto_execute_max_risk": "high",
+    "ollama_circuit_breaker_threshold": 3,
+    "ollama_circuit_breaker_cooldown_seconds": 120,
+    "auto_execute_advice": false,
+    "auto_execute_max_risk": "low",
     "auto_execute_min_confidence": 0.7,
-    "auto_apply_config_rules": true,
+    "auto_apply_config_rules": false,
     "auto_execute_low_risk_advice": false,
     "knowledge_gap_escalate_threshold": 3,
     "knowledge_gap_escalate_target": "agent",
