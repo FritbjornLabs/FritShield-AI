@@ -25,6 +25,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
+from .security_utils import redact_secrets, redact_secrets_in_obj
+
 
 SEVERITY_RANK: Dict[str, int] = {
     "low": 1,
@@ -132,11 +134,12 @@ class OffBoxAlertDispatcher:
         return True
 
     def _redact_secrets(self, text: str) -> str:
-        out = str(text)
-        for secret in (self.telegram_bot_token, self.ntfy_token, self.webhook_secret):
-            if secret:
-                out = out.replace(secret, "[REDACTED]")
-        return out
+        secrets = [s for s in (self.telegram_bot_token, self.ntfy_token, self.webhook_secret) if s]
+        return redact_secrets(text, extra_secrets=secrets)
+
+    def _redact_obj(self, value: Any) -> Any:
+        secrets = [s for s in (self.telegram_bot_token, self.ntfy_token, self.webhook_secret) if s]
+        return redact_secrets_in_obj(value, extra_secrets=secrets)
 
     def _post_json(self, url: str, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Tuple[bool, str]:
         ok_url, reason = _validate_http_url(url)
@@ -245,7 +248,7 @@ class OffBoxAlertDispatcher:
                 return True, "TLS sent"
             return False, f"Unsupported syslog protocol: {self.syslog_protocol}"
         except Exception as exc:
-            return False, str(exc)
+            return False, self._redact_secrets(str(exc))
 
     def dispatch(
         self,
@@ -259,20 +262,28 @@ class OffBoxAlertDispatcher:
     ) -> Dict[str, Any]:
         """Sends an alert to all configured channels. Returns delivery results per channel."""
         sev = str(severity).lower()
-        dedup_key = f"{component}:{code}"
+        safe_code = self._redact_secrets(str(code))
+        safe_component = self._redact_secrets(str(component))
+        safe_description = self._redact_secrets(str(description))
+        safe_remediation = (
+            self._redact_secrets(str(remediation_status)) if remediation_status is not None else None
+        )
+        safe_metadata = self._redact_obj(metadata or {})
+
+        dedup_key = f"{safe_component}:{safe_code}"
         if not self._should_send(sev, dedup_key, force=force):
             return {"dispatched": False, "channels": {}}
 
         ts = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-        title = f"[SENTINEL {sev.upper()}] {self.hostname}: {code}"
+        title = f"[SENTINEL {sev.upper()}] {self.hostname}: {safe_code}"
         lines = [
             f"Host: {self.hostname}",
             f"Time: {ts}",
-            f"Component: {component}",
-            f"Details: {description}",
+            f"Component: {safe_component}",
+            f"Details: {safe_description}",
         ]
-        if remediation_status:
-            lines.append(f"Remediation: {remediation_status}")
+        if safe_remediation:
+            lines.append(f"Remediation: {safe_remediation}")
         lines.append("Inspect: sudo sentinel-healer status / sudo sentinel-healer advice")
         message = "\n".join(lines)
 
@@ -281,31 +292,37 @@ class OffBoxAlertDispatcher:
             "host": self.hostname,
             "timestamp": ts,
             "severity": sev,
-            "code": code,
-            "component": component,
-            "description": description,
-            "remediation_status": remediation_status,
-            "metadata": metadata or {},
+            "code": safe_code,
+            "component": safe_component,
+            "description": safe_description,
+            "remediation_status": safe_remediation,
+            "metadata": safe_metadata,
         }
 
         channel_results: Dict[str, Dict[str, Any]] = {}
         if self.telegram_enabled and self.telegram_bot_token and self.telegram_chat_id:
             ok, info = self._send_telegram(title, message)
-            channel_results["telegram"] = {"ok": ok, "detail": info}
+            channel_results["telegram"] = {"ok": ok, "detail": self._redact_secrets(info)}
         if self.webhook_enabled and self.webhook_url:
             ok, info = self._send_webhook(structured_payload, title, message)
-            channel_results["webhook"] = {"ok": ok, "detail": info}
+            channel_results["webhook"] = {"ok": ok, "detail": self._redact_secrets(info)}
         if self.ntfy_enabled and self.ntfy_url:
             ok, info = self._send_ntfy(sev, title, message)
-            channel_results["ntfy"] = {"ok": ok, "detail": info}
+            channel_results["ntfy"] = {"ok": ok, "detail": self._redact_secrets(info)}
         if self.syslog_enabled and self.syslog_host:
-            ok, info = self._send_remote_syslog(sev, code, f"{component} | {description}")
-            channel_results["remote_syslog"] = {"ok": ok, "detail": info}
+            ok, info = self._send_remote_syslog(sev, safe_code, f"{safe_component} | {safe_description}")
+            channel_results["remote_syslog"] = {"ok": ok, "detail": self._redact_secrets(info)}
 
         failed = [k for k, v in channel_results.items() if not v["ok"]]
         if failed and self.logger:
-            self.logger.warning(f"Off-box alert delivery failed for channels {failed}: {channel_results}")
+            self.logger.warning(
+                self._redact_secrets(f"Off-box alert delivery failed for channels {failed}: {channel_results}")
+            )
         elif channel_results and self.logger:
-            self.logger.info(f"Off-box alert dispatched for {dedup_key} via {list(channel_results.keys())}")
+            self.logger.info(
+                self._redact_secrets(
+                    f"Off-box alert dispatched for {dedup_key} via {list(channel_results.keys())}"
+                )
+            )
 
         return {"dispatched": bool(channel_results), "channels": channel_results}
