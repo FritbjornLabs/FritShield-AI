@@ -1079,6 +1079,36 @@ class TestPromptShieldAndBootIntegritySelfTest(unittest.TestCase):
                 self.assertFalse(res2["anchored"])
                 self.assertEqual(m_disp.call_count, 1)
 
+    def test_antiforensic_auditd_detection_and_fanotify_exec_gate(self) -> None:
+        from sentinel_modules.kernel_edr import KernelEDREngine
+
+        logger = DummyLogger()
+        edr = KernelEDREngine(logger, {"kernel_edr": {"enabled": True, "fanotify_exec_gate_enabled": True}})
+
+        lines = [
+            'type=SYSCALL msg=audit(1700000000.100:101): arch=c000003e syscall=59 success=yes exit=0 ppid=100 pid=200 uid=0 comm="auditctl" exe="/usr/sbin/auditctl" key="sentinel_exec"',
+            'type=EXECVE msg=audit(1700000000.100:101): argc=2 a0="auditctl" a1="-D"',
+            'type=SYSCALL msg=audit(1700000000.200:102): arch=c000003e syscall=59 success=yes exit=0 ppid=100 pid=201 uid=0 comm="ufw" exe="/usr/sbin/ufw" key="sentinel_exec"',
+            'type=EXECVE msg=audit(1700000000.200:102): argc=2 a0="ufw" a1="disable"',
+            'type=SYSCALL msg=audit(1700000000.300:103): arch=c000003e syscall=257 success=yes exit=3 ppid=100 pid=202 uid=0 comm="rm" exe="/usr/bin/rm" key="sentinel_antiforensic"',
+            'type=PATH msg=audit(1700000000.300:103): item=0 name="/var/log/audit/audit.log"',
+            # Legitimate auditd writing its own log should be ignored
+            'type=SYSCALL msg=audit(1700000000.400:104): arch=c000003e syscall=257 success=yes exit=3 ppid=1 pid=203 uid=0 comm="auditd" exe="/usr/sbin/auditd" key="sentinel_antiforensic"',
+            'type=PATH msg=audit(1700000000.400:104): item=0 name="/var/log/audit/audit.log"',
+        ]
+        findings = edr.parse_audit_lines(lines)
+        antiforensic = [f for f in findings if f["code"] == "EDR_ANTIFORENSIC_TAMPERING"]
+        self.assertEqual(len(antiforensic), 3)
+
+        # fanotify pre-execution gate blocks untrusted /tmp binary and allows /usr/bin/ls
+        allow_usr, _ = edr.evaluate_fanotify_exec("/usr/bin/ls", pid=300)
+        self.assertTrue(allow_usr)
+        allow_tmp, reason = edr.evaluate_fanotify_exec("/tmp/evil_miner", pid=301)
+        self.assertFalse(allow_tmp)
+        self.assertEqual(reason, "blocked_untrusted_temp_exec")
+        queued = edr.drain_realtime_findings()
+        self.assertTrue(any(f["code"] == "EDR_FANOTIFY_EXEC_BLOCKED" for f in queued))
+
 
 if __name__ == "__main__":
     unittest.main()
