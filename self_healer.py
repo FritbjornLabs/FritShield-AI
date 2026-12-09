@@ -1306,6 +1306,44 @@ class LocalSentinelEngine:
             self.logger.error(f"Failed to save baseline file {self.baseline_file}: {e}")
         return baseline
 
+    def verify_golden_master_vault(self) -> Tuple[bool, int, List[str]]:
+        """
+        Verifies that Golden-Master Vault copies match their recorded SHA-256 hashes
+        in `baseline_file` and have not been tampered with or replaced by symlinks.
+        Returns `(ok, checked_count, issues)`.
+        """
+        issues: List[str] = []
+        if not os.path.isfile(self.baseline_file):
+            return True, 0, issues
+        try:
+            with open(self.baseline_file, "r", encoding="utf-8") as f:
+                baseline = json.load(f)
+        except Exception as exc:
+            return False, 0, [f"Failed to parse baseline file {self.baseline_file}: {exc}"]
+        if not isinstance(baseline, dict):
+            return False, 0, [f"Invalid baseline schema in {self.baseline_file}"]
+
+        checked = 0
+        for file_path, expected_hash in baseline.items():
+            if not isinstance(file_path, str) or not isinstance(expected_hash, str):
+                continue
+            vault_copy = self._get_vault_path(file_path)
+            if not vault_copy:
+                if os.path.isfile(file_path):
+                    issues.append(f"Missing Golden-Master vault copy for {file_path}")
+                continue
+            if os.path.islink(vault_copy):
+                issues.append(f"Golden-Master vault copy is a symlink: {vault_copy}")
+                continue
+            checked += 1
+            actual_hash = self.compute_sha256(vault_copy)
+            if actual_hash != expected_hash:
+                issues.append(
+                    f"Golden-Master vault hash mismatch for {file_path} "
+                    f"(expected {expected_hash[:12]}..., got {(actual_hash or 'none')[:12]}...)"
+                )
+        return len(issues) == 0, checked, issues
+
     def check_file_integrity(self) -> List[Anomaly]:
         anomalies: List[Anomaly] = []
         if not os.path.exists(self.baseline_file):
@@ -4919,8 +4957,71 @@ class UnifiedSentinelSupervisor:
 
         return 0 if (code_local == 0 and code_remote == 0) else 1
 
+    def run_boot_integrity_self_test(self) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Automated startup self-test verifying SHA-256 forensic ledger chain integrity
+        and Golden-Master Vault consistency. Fires a critical desktop notification
+        (notify-send) immediately if any tampering is detected.
+        """
+        ledger_ok, ledger_count, ledger_msg = self.local_engine.ledger.verify()
+        vault_ok, vault_count, vault_issues = self.local_engine.verify_golden_master_vault()
+        overall_ok = bool(ledger_ok and vault_ok)
+        report = {
+            "ok": overall_ok,
+            "ledger_ok": ledger_ok,
+            "ledger_entries": ledger_count,
+            "ledger_detail": ledger_msg,
+            "vault_ok": vault_ok,
+            "vault_checked": vault_count,
+            "vault_issues": vault_issues,
+        }
+        if overall_ok:
+            self.logger.info(
+                f"[BOOT SELF-TEST PASS] Forensic ledger ({ledger_count} entries) and "
+                f"Golden-Master vault ({vault_count} files) verified intact."
+            )
+            return True, report
+
+        reasons: List[str] = []
+        if not ledger_ok:
+            reasons.append(f"Ledger: {ledger_msg}")
+        if not vault_ok:
+            reasons.append(f"Vault: {'; '.join(vault_issues[:3])}")
+        alert_body = " | ".join(reasons)
+        self.logger.critical(
+            redact_secrets(f"[BOOT SELF-TEST FAIL] Tampering detected! {alert_body}"),
+            extra={
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "event_type": "boot_integrity_tamper_alert",
+                "trigger": "run_boot_integrity_self_test",
+                "model_or_backend": "UnifiedSentinelSupervisor",
+                "policy_decision": "critical_tamper_alert",
+                "state_change": f"ledger_ok={ledger_ok},vault_ok={vault_ok}",
+                "rollback_or_recovery": "manual_forensic_review",
+            },
+        )
+        if shutil.which("notify-send"):
+            try:
+                subprocess.run(
+                    [
+                        "notify-send",
+                        "-u",
+                        "critical",
+                        "Sentinel Healer: Forensic Integrity Alert",
+                        alert_body[:240],
+                    ],
+                    timeout=5,
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as exc:
+                self.logger.debug(f"notify-send boot integrity alert failed: {exc}")
+        return False, report
+
     def run_daemon(self, interval: int = 300) -> None:
         self.logger.info(f"Starting Unified Sentinel Agent + Kernel EDR daemon (interval: {interval}s, dry_run: {self.dry_run})...")
+        self.run_boot_integrity_self_test()
         watched_files = self.local_engine._expand_watched_files()
         self.local_engine.kernel_edr.start_realtime_watcher(extra_files=watched_files)
         self.consecutive_cycle_failures = 0
