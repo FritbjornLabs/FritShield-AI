@@ -30,6 +30,32 @@ from pathlib import Path
 from typing import List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _reexec_in_sentinel_venv() -> None:
+    """Re-launch under a Sentinel venv when google-genai is missing (e.g. system python3
+    invoked from Sentinel Console). No-op when the SDK is importable or no venv exists."""
+    if os.environ.get("SENTINEL_TRAINER_REEXEC") == "1":
+        return
+    try:
+        import google.genai  # noqa: F401
+        return
+    except Exception:
+        pass
+    for candidate in (
+        Path("/opt/sentinel-healer/venv/bin/python"),
+        REPO_ROOT / "website-sentinel-agent" / "venv" / "bin" / "python",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK) and str(candidate) != sys.executable:
+            os.environ["SENTINEL_TRAINER_REEXEC"] = "1"
+            try:
+                os.execv(str(candidate), [str(candidate), str(Path(__file__).resolve()), *sys.argv[1:]])
+            except OSError:
+                continue
+
+
+if __name__ == "__main__":
+    _reexec_in_sentinel_venv()
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 if "/opt/sentinel-healer" not in sys.path and os.path.isdir("/opt/sentinel-healer"):
