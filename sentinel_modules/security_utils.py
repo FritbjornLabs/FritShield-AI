@@ -1282,3 +1282,24 @@ def is_verified_sentinel_companion_unit(path: str) -> bool:
             return False
 
     return True
+
+
+def harden_process_memory_dumpable() -> bool:
+    """
+    Sets Linux PR_SET_DUMPABLE=0 (SUID_DUMP_DISABLE) via libc prctl(2) to block
+    same-UID ptrace attachment (/proc/<pid>/mem scraping) and core dumps of
+    in-memory secrets. Returns True if applied, False on unsupported platforms.
+    """
+    import sys
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        PR_SET_DUMPABLE = 4
+        return prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+    except Exception:
+        return False

@@ -21,6 +21,7 @@ if _AGENT_HANDS_DIR not in sys.path:
     sys.path.insert(0, _AGENT_HANDS_DIR)
 
 from sentinel_modules.security_utils import (
+    harden_process_memory_dumpable,
     is_loopback_ollama_url,
     parse_strict_json_object,
     redact_secrets,
@@ -2008,6 +2009,7 @@ def _configure_telegram_from_args(args: argparse.Namespace) -> Optional[str]:
 
 def main(argv: Optional[list[str]] = None) -> int:
     global AUTO_APPROVE_BASH
+    harden_process_memory_dumpable()
     args = parse_args(argv)
 
     if args.auto_approve_bash:
