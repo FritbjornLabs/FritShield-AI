@@ -1035,6 +1035,50 @@ class TestPromptShieldAndBootIntegritySelfTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_offbox_forensic_tip_hash_anchoring_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            cfg_file = t / "sentinel_config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "global": {
+                            "state_file": str(t / "state.json"),
+                            "vault_dir": str(t / "vault"),
+                            "quarantine_dir": str(t / "quarantine"),
+                            "forensics_dir": str(t / "forensics"),
+                            "forensic_ledger_path": str(t / "forensic_ledger.jsonl"),
+                            "baseline_storage_path": str(t / "baseline.json"),
+                            "tip_anchor_interval_sec": 3600,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sup = self_healer.UnifiedSentinelSupervisor(str(cfg_file), dry_run=True, auto_yes=True)
+            eng = sup.local_engine
+            rec = eng.ledger.append("edr", "high", "KernelEDR", "TEST_EVENT", "Sample event")
+            ckpt = eng.ledger.get_tip_checkpoint()
+            self.assertTrue(ckpt["valid"])
+            self.assertEqual(ckpt["seq"], 1)
+            self.assertEqual(ckpt["tip_hash"], rec["entry_hash"])
+
+            with (
+                mock.patch.object(eng.alerter, "configured_channels", return_value=["webhook"]),
+                mock.patch.object(eng.alerter, "dispatch", return_value={"dispatched": True, "channels": {"webhook": True}}) as m_disp,
+            ):
+                res1 = eng.anchor_ledger_tip_offbox()
+                self.assertTrue(res1["anchored"])
+                self.assertEqual(res1["seq"], 1)
+                self.assertEqual(res1["tip_hash"], rec["entry_hash"])
+                m_disp.assert_called_once()
+                self.assertEqual(m_disp.call_args.kwargs["code"], "FORENSIC_LEDGER_TIP_ANCHOR")
+
+                # Second call without elapsed interval or new entries skips dispatch
+                res2 = eng.anchor_ledger_tip_offbox()
+                self.assertFalse(res2["anchored"])
+                self.assertEqual(m_disp.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
