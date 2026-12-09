@@ -86,11 +86,14 @@ EXECUTABLE_SCRIPT_EXTENSIONS = (
     ".elf",
     ".out",
 )
-_CLAMAV_TMP_PATH_RE = re.compile(r"^/tmp/clamav-[0-9a-f]{32}\.tmp(?:/.*)?$")
+# Staging-path allowlist patterns. The named `root` group is the staging directory whose
+# ownership/permissions are verified (derived from the match rather than re-built from a
+# hard-coded prefix, so the test suite can remap these off the live EDR-watched /tmp).
+_CLAMAV_TMP_PATH_RE = re.compile(r"^(?P<root>/tmp/clamav-[0-9a-f]{32}\.tmp)(?P<rest>/.*)?$")
 _APT_KEY_GPG_HELPER_RE = re.compile(r"^/tmp/apt-key-gpghome\.[A-Za-z0-9]{10}/gpg\.[0-9]+\.sh$")
-_MKINITRAMFS_TMP_PATH_RE = re.compile(r"^/var/tmp/mkinitramfs_[A-Za-z0-9]{6}/.+$")
-_VBOX_DKMS_TMP_PATH_RE = re.compile(r"^/tmp/vbox\.[0-9]+/.+$")
-_PIP_UNINSTALL_TMP_PATH_RE = re.compile(r"^/tmp/pip-uninstall-[A-Za-z0-9_]{8}/.+$")
+_MKINITRAMFS_TMP_PATH_RE = re.compile(r"^(?P<root>/var/tmp/mkinitramfs_[A-Za-z0-9]{6})/.+$")
+_VBOX_DKMS_TMP_PATH_RE = re.compile(r"^(?P<root>/tmp/vbox\.[0-9]+)/.+$")
+_PIP_UNINSTALL_TMP_PATH_RE = re.compile(r"^(?P<root>/tmp/pip-uninstall-[A-Za-z0-9_]{8})/.+$")
 _SNAP_SYSTEMD_UNIT_NAME_RE = re.compile(
     r"^(?:snap-[A-Za-z0-9\\._-]+\.mount|snap\.[A-Za-z0-9._-]+\.(?:service|timer|socket))$"
 )
@@ -499,14 +502,14 @@ class KernelEDREngine:
         if self._clamav_uid is None or not path:
             return False
         norm = os.path.normpath(path)
-        if not _CLAMAV_TMP_PATH_RE.fullmatch(norm):
+        clam_match = _CLAMAV_TMP_PATH_RE.fullmatch(norm)
+        if not clam_match:
             return False
         if os.path.islink(norm):
             return False
         # If nested inside /tmp/clamav-<32hex>.tmp/..., ensure the staging parent dir is also clamav-owned
-        parts = norm.split("/")
-        if len(parts) > 3:
-            staging_root = f"/tmp/{parts[2]}"
+        if clam_match.group("rest"):
+            staging_root = clam_match.group("root")
             try:
                 root_st = os.lstat(staging_root)
                 if not stat.S_ISDIR(root_st.st_mode) or root_st.st_uid != self._clamav_uid:
@@ -542,14 +545,10 @@ class KernelEDREngine:
         if not path:
             return False
         norm = os.path.normpath(path)
-        if _MKINITRAMFS_TMP_PATH_RE.fullmatch(norm):
-            parts = norm.split("/")
-            staging_root = f"/var/tmp/{parts[3]}" if len(parts) > 4 else ""
-        elif _VBOX_DKMS_TMP_PATH_RE.fullmatch(norm):
-            parts = norm.split("/")
-            staging_root = f"/tmp/{parts[2]}" if len(parts) > 3 else ""
-        else:
+        build_match = _MKINITRAMFS_TMP_PATH_RE.fullmatch(norm) or _VBOX_DKMS_TMP_PATH_RE.fullmatch(norm)
+        if not build_match:
             return False
+        staging_root = build_match.group("root")
         if not staging_root or os.path.islink(norm):
             return False
         try:
@@ -585,12 +584,10 @@ class KernelEDREngine:
         if not path:
             return False
         norm = os.path.normpath(path)
-        if not _PIP_UNINSTALL_TMP_PATH_RE.fullmatch(norm) or os.path.islink(norm):
+        pip_match = _PIP_UNINSTALL_TMP_PATH_RE.fullmatch(norm)
+        if not pip_match or os.path.islink(norm):
             return False
-        parts = norm.split("/")
-        if len(parts) < 4:
-            return False
-        staging_root = f"/tmp/{parts[2]}"
+        staging_root = pip_match.group("root")
         try:
             root_st = os.lstat(staging_root)
             if not stat.S_ISDIR(root_st.st_mode) or (root_st.st_mode & 0o077) != 0:

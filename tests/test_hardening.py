@@ -21,9 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Isolation guard: tests must never append synthetic anomalies to the real knowledge-gap ledger.
-_TEST_GAPS_DIR = tempfile.mkdtemp(prefix="sentinel-test-gaps-")
-os.environ["SENTINEL_KNOWLEDGE_GAPS_FILE"] = os.path.join(_TEST_GAPS_DIR, "knowledge_gaps.jsonl")
+# Isolation guard: private unwatched temp dir + test-only knowledge-gap ledger.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _test_isolation  # noqa: E402,F401
 
 import self_healer  # noqa: E402
 from sentinel_modules.alerting import OffBoxAlertDispatcher  # noqa: E402
