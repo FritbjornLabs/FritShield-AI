@@ -15,6 +15,7 @@ from __future__ import annotations
 import binascii
 import ctypes
 import ctypes.util
+import errno
 import json
 import os
 import pwd
@@ -115,6 +116,28 @@ _PIP_SCRIPT_FORBIDDEN_TOKENS = (
 )
 _KMOD_ROUTINE_SYSCALLS = frozenset({"313", "350", "176", "129"})  # finit_module / delete_module (b64/b32)
 MAX_DYNAMIC_TEMP_WATCHES = 256
+CRITICAL_PERSISTENCE_ALLOWLIST = frozenset(
+    {
+        "/etc/ssh/sshd_config",
+        "/etc/crontab",
+        "/etc/sudoers",
+        "/etc/hosts",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/ld.so.preload",
+        "/root/.ssh/authorized_keys",
+    }
+)
+CRITICAL_PERSISTENCE_PREFIXES = (
+    "/etc/ssh/sshd_config.d/",
+    "/etc/sudoers.d/",
+    "/etc/cron.d/",
+    "/var/spool/cron/crontabs/",
+    "/etc/systemd/system/",
+    "/etc/pam.d/",
+)
 
 
 def decode_audit_arg(val: str) -> str:
@@ -225,17 +248,28 @@ class LinuxInotifyWatcher:
     def _loop(self) -> None:
         header_fmt = "iIII"
         header_size = struct.calcsize(header_fmt)
+        consecutive_errors = 0
+        max_consecutive_errors = 20
 
-        while not self._stop_event.is_set() and self._fd >= 0:
+        while not self._stop_event.is_set():
+            fd = self._fd
+            if fd < 0:
+                break
             try:
-                readable, _, _ = select.select([self._fd], [], [], 0.5)
+                readable, _, _ = select.select([fd], [], [], 0.5)
                 if not readable:
+                    consecutive_errors = 0
                     continue
-                buf = os.read(self._fd, 65536)
+                buf = os.read(fd, 65536)
+                if not buf:
+                    break
+                consecutive_errors = 0
                 offset = 0
                 while offset + header_size <= len(buf):
                     wd, mask, _cookie, name_len = struct.unpack_from(header_fmt, buf, offset)
                     offset += header_size
+                    if name_len > (len(buf) - offset):
+                        break
                     name_bytes = buf[offset : offset + name_len].rstrip(b"\x00")
                     offset += name_len
 
@@ -285,10 +319,44 @@ class LinuxInotifyWatcher:
                     except Exception as exc:
                         if self.logger:
                             self.logger.debug(f"inotify callback error for {full_path}: {exc}")
-            except OSError:
+            except (InterruptedError, BlockingIOError):
+                continue
+            except OSError as exc:
                 if self._stop_event.is_set():
                     break
-                time.sleep(0.25)
+                if exc.errno in (errno.EINTR, errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                if exc.errno == errno.EBADF:
+                    if self.logger:
+                        self.logger.warning(f"inotify watcher fd closed (EBADF); stopping watcher thread: {exc}")
+                    break
+                consecutive_errors += 1
+                backoff = min(30.0, 0.25 * (2 ** min(consecutive_errors - 1, 7)))
+                if self.logger and (consecutive_errors == 1 or consecutive_errors % 5 == 0):
+                    self.logger.warning(
+                        f"inotify watcher OSError (attempt {consecutive_errors}/{max_consecutive_errors}, "
+                        f"backoff={backoff:.2f}s): {exc}"
+                    )
+                if consecutive_errors >= max_consecutive_errors:
+                    if self.logger:
+                        self.logger.error("inotify watcher exceeded consecutive error limit; stopping watcher loop.")
+                    break
+                self._stop_event.wait(backoff)
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                consecutive_errors += 1
+                backoff = min(30.0, 0.25 * (2 ** min(consecutive_errors - 1, 7)))
+                if self.logger and (consecutive_errors == 1 or consecutive_errors % 5 == 0):
+                    self.logger.warning(
+                        f"inotify watcher unexpected error (attempt {consecutive_errors}/{max_consecutive_errors}, "
+                        f"backoff={backoff:.2f}s): {exc}"
+                    )
+                if consecutive_errors >= max_consecutive_errors:
+                    if self.logger:
+                        self.logger.error("inotify watcher exceeded consecutive error limit; stopping watcher loop.")
+                    break
+                self._stop_event.wait(backoff)
 
 
 class KernelEDREngine:
@@ -304,7 +372,8 @@ class KernelEDREngine:
         self.enabled = bool(self.edr_cfg.get("enabled", True))
         self.audit_log_path = self.edr_cfg.get("audit_log_path", "/var/log/audit/audit.log")
         self.rules_file = self.edr_cfg.get("rules_file", "/etc/audit/rules.d/99-sentinel-edr.rules")
-        self.max_audit_lines_per_cycle = int(self.edr_cfg.get("max_audit_lines_per_cycle", 25000))
+        self.max_audit_lines_per_cycle = max(1, int(self.edr_cfg.get("max_audit_lines_per_cycle", 25000)))
+        self.max_events_per_poll = max(1, int(self.edr_cfg.get("max_events_per_poll", 5000)))
         self.realtime_inotify_enabled = bool(self.edr_cfg.get("realtime_inotify", True))
         self.ignore_routine_kmod_modprobe = bool(self.edr_cfg.get("ignore_routine_kmod_modprobe", True))
         self._root_uid: int = 0
@@ -349,6 +418,7 @@ class KernelEDREngine:
         self._recent_inotify: Dict[Tuple[str, str], float] = {}
         self._self_write_lock = threading.Lock()
         self._self_write_suppressed: Dict[str, float] = {}
+        self.auto_revert_paths: set[str] = self._get_auto_revert_paths()
         try:
             self._clamav_uid: Optional[int] = pwd.getpwnam("clamav").pw_uid
         except KeyError:
@@ -717,6 +787,34 @@ class KernelEDREngine:
                 return True
         return False
 
+    @staticmethod
+    def _is_critical_persistence_path(path: str) -> bool:
+        if not path or not path.startswith("/"):
+            return False
+        norm = os.path.normpath(path)
+        if ".." in norm.split("/"):
+            return False
+        if norm in CRITICAL_PERSISTENCE_ALLOWLIST:
+            return True
+        return any(norm.startswith(pref) and len(norm) > len(pref) for pref in CRITICAL_PERSISTENCE_PREFIXES)
+
+    def _get_auto_revert_paths(self) -> set[str]:
+        """
+        Computes auto-revertable paths dynamically from configured `watched_files`
+        (or `monitored_files`) intersected with the critical persistence allowlist.
+        """
+        fi_cfg = self.config.get("local_sentinel", {}).get("file_integrity", {})
+        configured = list(fi_cfg.get("watched_files") or fi_cfg.get("monitored_files") or [])
+        allowed: set[str] = set()
+        for raw_path in configured:
+            s = str(raw_path or "").strip()
+            if not s or not s.startswith("/"):
+                continue
+            norm = os.path.normpath(s)
+            if self._is_critical_persistence_path(norm):
+                allowed.add(norm)
+        return allowed
+
     def _handle_inotify_event(self, event: Dict[str, Any]) -> None:
         path = event["path"]
         base_path = event["base_path"]
@@ -780,9 +878,11 @@ class KernelEDREngine:
                 .get("file_integrity", {})
                 .get("auto_revert_unauthorized_changes", True)
             )
+            norm_path = os.path.normpath(path)
+            auto_revert_paths = self._get_auto_revert_paths()
             action = (
                 "restore_from_vault"
-                if (auto_revert and path in ("/etc/ssh/sshd_config", "/etc/crontab", "/etc/sudoers", "/etc/hosts"))
+                if (auto_revert and norm_path in auto_revert_paths)
                 else "investigate_edr_event"
             )
             finding = {
@@ -840,19 +940,31 @@ class KernelEDREngine:
         - Process injection via ptrace / process_vm_writev (sentinel_inject)
         """
         grouped: Dict[str, Dict[str, Any]] = {}
+        dropped_events = 0
         for line in lines:
             m = _AUDIT_MSG_RE.search(line)
             if not m:
                 continue
             rec_type, ts_str, event_id, body = m.groups()
+            if event_id not in grouped:
+                if len(grouped) >= self.max_events_per_poll:
+                    dropped_events += 1
+                    continue
+                grouped[event_id] = {"timestamp": ts_str, "records": {}, "paths": []}
             kv: Dict[str, str] = {}
             for k, qv, uv in _AUDIT_KV_RE.findall(body):
                 kv[k] = qv if qv != "" else uv
 
-            bucket = grouped.setdefault(event_id, {"timestamp": ts_str, "records": {}, "paths": []})
+            bucket = grouped[event_id]
             bucket["records"][rec_type] = kv
-            if rec_type == "PATH" and kv.get("name"):
+            if rec_type == "PATH" and kv.get("name") and len(bucket["paths"]) < 64:
                 bucket["paths"].append(kv["name"])
+
+        if dropped_events and self.logger:
+            self.logger.warning(
+                f"KernelEDR: audit burst exceeded max_events_per_poll={self.max_events_per_poll}; "
+                f"dropped {dropped_events} excess event records."
+            )
 
         findings: List[Dict[str, Any]] = []
         seen_keys = set()

@@ -225,7 +225,7 @@ if [ -d /opt/sentinel-healer/venv ]; then
 fi
 python3 -m venv /opt/sentinel-healer/venv
 /opt/sentinel-healer/venv/bin/python -m pip install -q --upgrade pip
-/opt/sentinel-healer/venv/bin/python -m pip install -q google-genai pyautogui pillow pydantic
+/opt/sentinel-healer/venv/bin/python -m pip install -q -r "${SCRIPT_DIR}/requirements.txt"
 /opt/sentinel-healer/venv/bin/python -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
@@ -238,7 +238,7 @@ if [ -d "${SCRIPT_DIR}/website-sentinel-agent" ] && [ -d "$WS_VENV" ]; then
         rm -rf "$WS_VENV"
         python3 -m venv "$WS_VENV"
         "${WS_VENV}/bin/python" -m pip install -q --upgrade pip
-        "${WS_VENV}/bin/python" -m pip install -q google-genai paramiko
+        "${WS_VENV}/bin/python" -m pip install -q -r "${SCRIPT_DIR}/website-sentinel-agent/requirements.txt"
         if [ "$TARGET_USER" != "root" ]; then
             chown -R "${TARGET_USER}:${TARGET_USER}" "$WS_VENV"
         fi

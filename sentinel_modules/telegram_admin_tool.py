@@ -16,14 +16,25 @@ or with hybrid cloud fallback:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
+
+try:
+    from .security_utils import redact_secrets, redact_secrets_in_obj
+except Exception:
+    def redact_secrets(text: str, extra_secrets: Any = None) -> str:
+        return "" if text is None else str(text)
+
+    def redact_secrets_in_obj(value: Any, extra_secrets: Any = None) -> Any:
+        return value
 
 MIN_INTERVAL_SECONDS = 5
 MAX_INTERVAL_SECONDS = 86400
@@ -634,6 +645,102 @@ class TelegramAdminSession:
         return f"Telegram admin schedule STOPPED after {count} post(s){suffix}."
 
 
+def safe_read_text_file(path: str, max_bytes: int = 65536) -> str:
+    """
+    Reads a UTF-8 text file safely without following symlinks and enforcing a max byte cap.
+    Used for operator message files or persisted state reads.
+    """
+    expanded = os.path.expanduser(str(path or ""))
+    if not expanded or "\x00" in expanded:
+        raise ValueError("Invalid file path.")
+    if os.path.islink(expanded):
+        raise OSError(f"Refusing to read symlinked file: {expanded}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(expanded, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to read non-regular file: {expanded}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes).")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeds maximum allowed size ({max_bytes} bytes).")
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def safe_read_json_state(path: str, default: Optional[dict[str, Any]] = None, max_bytes: int = 262144) -> dict[str, Any]:
+    """Loads JSON state from `path` safely, rejecting symlinks and oversized files."""
+    fallback = dict(default) if isinstance(default, dict) else {}
+    expanded = os.path.expanduser(str(path or ""))
+    if not expanded or not os.path.lexists(expanded):
+        return fallback
+    if os.path.islink(expanded):
+        return fallback
+    try:
+        raw = safe_read_text_file(expanded, max_bytes=max_bytes)
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else fallback
+    except Exception:
+        return fallback
+
+
+def log_telegram_audit(
+    audit_path: str,
+    event_type: str,
+    *,
+    trigger: str = "",
+    model_or_backend: str = "telegram-admin-tool",
+    policy_decision: str = "allow",
+    state_change: str = "",
+    rollback_or_recovery: str = "none",
+    details: Optional[dict[str, Any]] = None,
+) -> None:
+    """Appends a secret-redacted structured JSONL audit record without following symlinks."""
+    expanded = os.path.expanduser(str(audit_path or ""))
+    if not expanded or os.path.islink(expanded):
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(expanded))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        entry = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event_type": str(event_type),
+            "trigger": redact_secrets(str(trigger))[:240],
+            "model_or_backend": str(model_or_backend),
+            "policy_decision": str(policy_decision),
+            "state_change": redact_secrets(str(state_change))[:300],
+            "rollback_or_recovery": str(rollback_or_recovery),
+            "details": redact_secrets_in_obj(details or {}),
+        }
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(expanded, flags, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, default=str) + "\n")
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def run_watch_cycle(
     session: TelegramAdminSession,
     *,
@@ -647,6 +754,7 @@ def run_watch_cycle(
     monotonic_fn: Callable[[], float] = time.monotonic,
     localtime_fn: Callable[[], time.struct_time] = time.localtime,
     keep_awake_fn: Callable[[], None] = keep_session_awake,
+    max_consecutive_failures: int = 5,
 ) -> str:
     """
     Stay continuously aware of the Telegram channel ROI for up to `max_wait` seconds:
@@ -654,24 +762,46 @@ def run_watch_cycle(
     - Polls the ROI every `check_interval` seconds and wakes early if visible channel
       activity exceeds `change_threshold`.
     - Keeps the desktop session awake while the operator is away.
+    - Guards `grab_roi_fn`, `mean_diff_fn`, and `post_due_fn` with a consecutive-failure
+      circuit breaker so transient GUI/clipboard errors never crash the watch loop.
     """
     wait_cap = max(5, min(300, int(max_wait)))
     poll_s = max(1, min(15, int(check_interval)))
     threshold = max(0.5, min(25.0, float(change_threshold)))
+    failure_limit = max(1, int(max_consecutive_failures))
+    consecutive_failures = 0
 
     # 1. Immediate check before waiting so due posts never slip
     due = session.due_reason(now_mono=monotonic_fn(), now_struct=localtime_fn())
     if due is not None:
         kind, label = due
-        post_result = post_due_fn(kind, label)
-        next_desc = session.next_due_description(now_mono=monotonic_fn(), now_struct=localtime_fn())
-        return (
-            f"POSTED_SCHEDULED ({kind}: {label}): {post_result} "
-            f"Total posts={session.posts_sent}. Next post {next_desc}. "
-            "Verify the screenshot and continue calling telegram_watch_and_wait."
-        )
+        try:
+            post_result = post_due_fn(kind, label)
+            next_desc = session.next_due_description(now_mono=monotonic_fn(), now_struct=localtime_fn())
+            return (
+                f"POSTED_SCHEDULED ({kind}: {label}): {post_result} "
+                f"Total posts={session.posts_sent}. Next post {next_desc}. "
+                "Verify the screenshot and continue calling telegram_watch_and_wait."
+            )
+        except Exception as exc:
+            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
+            return (
+                f"WATCH_ERROR (post_due_fn failed for {kind}: {label}): {err_msg}. "
+                "Check Telegram window focus/ROI and retry telegram_watch_and_wait."
+            )
 
-    baseline = grab_roi_fn()
+    baseline: Any = None
+    try:
+        baseline = grab_roi_fn()
+    except Exception as exc:
+        consecutive_failures += 1
+        if consecutive_failures >= failure_limit:
+            err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
+            return (
+                f"WATCH_CIRCUIT_OPEN: Aborted watch cycle after {consecutive_failures} consecutive "
+                f"ROI capture failure(s): {err_msg}"
+            )
+
     start_m = monotonic_fn()
     last_check_m = start_m
     last_awake_m = start_m
@@ -684,13 +814,25 @@ def run_watch_cycle(
         due = session.due_reason(now_mono=now_m, now_struct=localtime_fn())
         if due is not None:
             kind, label = due
-            post_result = post_due_fn(kind, label)
-            next_desc = session.next_due_description(now_mono=monotonic_fn(), now_struct=localtime_fn())
-            return (
-                f"POSTED_SCHEDULED ({kind}: {label}): {post_result} "
-                f"Total posts={session.posts_sent}. Next post {next_desc}. "
-                "Verify the screenshot and continue calling telegram_watch_and_wait."
-            )
+            try:
+                post_result = post_due_fn(kind, label)
+                consecutive_failures = 0
+                next_desc = session.next_due_description(now_mono=monotonic_fn(), now_struct=localtime_fn())
+                return (
+                    f"POSTED_SCHEDULED ({kind}: {label}): {post_result} "
+                    f"Total posts={session.posts_sent}. Next post {next_desc}. "
+                    "Verify the screenshot and continue calling telegram_watch_and_wait."
+                )
+            except Exception as exc:
+                consecutive_failures += 1
+                err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
+                if consecutive_failures >= failure_limit:
+                    return (
+                        f"WATCH_CIRCUIT_OPEN: Aborted watch cycle after {consecutive_failures} consecutive "
+                        f"post/capture failure(s) ({kind}: {label}): {err_msg}"
+                    )
+                sleep_fn(min(float(poll_s), max(0.25, wait_cap - elapsed)))
+                continue
 
         if elapsed >= wait_cap:
             next_desc = session.next_due_description(now_mono=now_m, now_struct=localtime_fn())
@@ -703,23 +845,40 @@ def run_watch_cycle(
 
         # Keep display/screensaver awake every ~30s
         if now_m - last_awake_m >= 30.0:
-            keep_awake_fn()
+            try:
+                keep_awake_fn()
+            except Exception:
+                pass
             last_awake_m = now_m
 
         # Periodic visual awareness poll
         if now_m - last_check_m >= poll_s:
-            current = grab_roi_fn()
-            delta = mean_diff_fn(baseline, current)
             last_check_m = now_m
-            if delta >= threshold:
-                next_desc = session.next_due_description(now_mono=now_m, now_struct=localtime_fn())
-                now_wall = time.strftime("%H:%M:%S", localtime_fn())
-                return (
-                    f"ACTIVITY_DETECTED: Screen changed (delta={delta:.2f} >= {threshold:.1f}) "
-                    f"after {int(round(elapsed))}s at {now_wall} (posts_sent={session.posts_sent}, "
-                    f"next post {next_desc}). Inspect the updated screenshot to stay aware, "
-                    "then resume telegram_watch_and_wait."
-                )
+            try:
+                current = grab_roi_fn()
+                if baseline is None:
+                    baseline = current
+                    consecutive_failures = 0
+                else:
+                    delta = mean_diff_fn(baseline, current)
+                    consecutive_failures = 0
+                    if delta >= threshold:
+                        next_desc = session.next_due_description(now_mono=now_m, now_struct=localtime_fn())
+                        now_wall = time.strftime("%H:%M:%S", localtime_fn())
+                        return (
+                            f"ACTIVITY_DETECTED: Screen changed (delta={delta:.2f} >= {threshold:.1f}) "
+                            f"after {int(round(elapsed))}s at {now_wall} (posts_sent={session.posts_sent}, "
+                            f"next post {next_desc}). Inspect the updated screenshot to stay aware, "
+                            "then resume telegram_watch_and_wait."
+                        )
+            except Exception as exc:
+                consecutive_failures += 1
+                if consecutive_failures >= failure_limit:
+                    err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:240]
+                    return (
+                        f"WATCH_CIRCUIT_OPEN: Aborted watch cycle after {consecutive_failures} consecutive "
+                        f"ROI capture/diff failure(s): {err_msg}"
+                    )
 
         remaining = wait_cap - elapsed
         sleep_fn(min(0.5, max(0.05, remaining)))

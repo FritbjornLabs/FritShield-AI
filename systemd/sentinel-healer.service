@@ -2,6 +2,8 @@
 Description=Unified Local, Kernel EDR & Remote Self-Curing Sentinel Agent
 After=network-online.target ollama.service auditd.service
 Wants=network-online.target auditd.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -9,11 +11,22 @@ EnvironmentFile=-/etc/sentinel-healer/.env
 ExecStart=/opt/sentinel-healer/venv/bin/python /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --mode daemon --enforce --yes
 Restart=always
 RestartSec=10
+TimeoutStopSec=30
 UMask=0077
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+KeyringMode=private
 SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sentinel-healer
 MemoryMax=512M
 CPUQuota=50%
 TasksMax=128

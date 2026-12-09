@@ -19,8 +19,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from sentinel_modules.security_utils import is_safe_path_within, redact_secrets
+
 SKILL_VERSION = "2.0.0"
 CANONICAL_INSTALLED_KB_DIR = Path("/opt/sentinel-healer/knowledgebank")
+MAX_SKILL_FILE_BYTES = 512 * 1024
+MAX_SELECT_TEXT_CHARS = 2000
+MAX_LOCAL_SKILL_BLOCK_CHARS = 18000
+MAX_WEB_SKILL_BLOCK_CHARS = 8192
 
 # Built-in fallback strings (used only if external knowledgebank/ files are unavailable)
 LINUX_TRIAGE_SKILL = (
@@ -89,7 +95,10 @@ def resolve_knowledgebank_dir() -> Optional[Path]:
 @lru_cache(maxsize=8)
 def _load_manifest_and_skills(kb_dir_str: str) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
     kb_dir = Path(kb_dir_str)
-    manifest = json.loads((kb_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest_path = kb_dir / "manifest.json"
+    if manifest_path.is_symlink() or manifest_path.stat().st_size > MAX_SKILL_FILE_BYTES:
+        raise ValueError(f"Unsafe or oversized knowledgebank manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     skills: Dict[str, Dict[str, Any]] = {}
     for entry in manifest.get("skills", []):
         skill_id = str(entry.get("id", "")).strip()
@@ -97,7 +106,10 @@ def _load_manifest_and_skills(kb_dir_str: str) -> Tuple[Dict[str, Any], Dict[str
         if not skill_id or not rel_file:
             continue
         skill_path = kb_dir / rel_file
-        if skill_path.is_file():
+        ok_path, _ = is_safe_path_within(str(skill_path), [str(kb_dir)], reject_symlink=True)
+        if not ok_path:
+            continue
+        if skill_path.is_file() and skill_path.stat().st_size <= MAX_SKILL_FILE_BYTES:
             skills[skill_id] = json.loads(skill_path.read_text(encoding="utf-8"))
     return manifest, skills
 
@@ -144,9 +156,10 @@ def _select_skill_ids(
     text: str = "",
     max_domain_packs: int = 2,
 ) -> List[str]:
-    code_norm = (anomaly_code or "").strip().upper()
-    comp_norm = (component or "").strip().lower()
-    text_norm = f"{code_norm} {comp_norm} {text or ''}".lower()
+    code_norm = (anomaly_code or "").strip().upper()[:128]
+    comp_norm = (component or "").strip().lower()[:256]
+    bounded_text = (text or "")[:MAX_SELECT_TEXT_CHARS]
+    text_norm = f"{code_norm} {comp_norm} {bounded_text}".lower()
 
     always_ids: List[str] = []
     scored: List[Tuple[int, str]] = []
@@ -235,24 +248,40 @@ def _format_skill_pack(pack: Dict[str, Any], include_examples: bool = True, max_
     return "\n".join(parts)
 
 
+def _cap_and_redact_skill_block(rendered: str, max_chars: int) -> str:
+    """Redacts any accidental secrets and enforces a deterministic prompt-budget cap."""
+    cleaned = redact_secrets(rendered)
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    marker = "\n...[SKILL BLOCK TRUNCATED]"
+    budget = max(0, max_chars - len(marker))
+    clipped = cleaned[:budget]
+    last_nl = clipped.rfind("\n")
+    if last_nl > budget // 2:
+        clipped = clipped[:last_nl]
+    return clipped.rstrip() + marker
+
+
 def build_local_advisor_skill_block(
     anomaly_code: str = "",
     component: str = "",
     text: str = "",
     include_examples: bool = True,
+    max_chars: int = MAX_LOCAL_SKILL_BLOCK_CHARS,
 ) -> str:
     """
     Returns the domain-routed Linux triage skill block injected into AIAdvisorEngine prompts.
     Falls back cleanly to LINUX_TRIAGE_SKILL if the external knowledgebank is absent.
+    Enforces secret redaction and bounded prompt size (`max_chars`).
     """
     kb_dir = resolve_knowledgebank_dir()
     if kb_dir is None:
-        return LINUX_TRIAGE_SKILL
+        return _cap_and_redact_skill_block(LINUX_TRIAGE_SKILL, max_chars)
 
     try:
         manifest, skills = _load_manifest_and_skills(str(kb_dir))
     except Exception:
-        return LINUX_TRIAGE_SKILL
+        return _cap_and_redact_skill_block(LINUX_TRIAGE_SKILL, max_chars)
 
     selected_ids = _select_skill_ids(
         manifest,
@@ -279,42 +308,58 @@ def build_local_advisor_skill_block(
             if pack:
                 blocks.append(_format_skill_pack(pack, include_examples=False))
         blocks.append(LINUX_TRIAGE_SKILL)
-        return "\n\n".join(blocks)
+        return _cap_and_redact_skill_block("\n\n".join(blocks), max_chars)
 
-    rendered_sections: List[str] = [
-        f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | packs={','.join(selected_ids)} | kb={kb_dir}):"
-    ]
-    for sid in selected_ids:
-        pack = skills.get(sid)
-        if not pack:
-            continue
-        rendered_sections.append(
-            _format_skill_pack(
-                pack,
-                include_examples=(include_examples and sid != "core_guardrails"),
-                max_examples=3,
+    def _render(with_examples: bool) -> str:
+        rendered_sections: List[str] = [
+            f"LINUX OPS & SECURITY TRIAGE SKILL (v{SKILL_VERSION} | packs={','.join(selected_ids)} | kb={kb_dir}):"
+        ]
+        for sid in selected_ids:
+            pack = skills.get(sid)
+            if not pack:
+                continue
+            rendered_sections.append(
+                _format_skill_pack(
+                    pack,
+                    include_examples=(with_examples and sid != "core_guardrails"),
+                    max_examples=3,
+                )
             )
-        )
-    return "\n\n".join(rendered_sections)
+        return redact_secrets("\n\n".join(rendered_sections))
+
+    rendered = _render(include_examples)
+    if max_chars > 0 and len(rendered) > max_chars and include_examples:
+        rendered = _render(False)
+    return _cap_and_redact_skill_block(rendered, max_chars)
 
 
-def build_web_forensic_skill_block(include_examples: bool = True) -> str:
+def build_web_forensic_skill_block(
+    include_examples: bool = True,
+    max_chars: int = MAX_WEB_SKILL_BLOCK_CHARS,
+) -> str:
     """
     Returns the packaged web-forensics skill block injected into Website Sentinel local triage.
     Loads knowledgebank/skills/web_forensics.json when available, falling back cleanly.
+    Enforces secret redaction and bounded prompt size (`max_chars`).
     """
     kb_dir = resolve_knowledgebank_dir()
     if kb_dir is None:
-        return WEB_FORENSIC_TRIAGE_SKILL
+        return _cap_and_redact_skill_block(WEB_FORENSIC_TRIAGE_SKILL, max_chars)
 
     try:
         _, skills = _load_manifest_and_skills(str(kb_dir))
         pack = skills.get("web_forensics")
         if pack:
-            return (
+            rendered = redact_secrets(
                 f"WEB FORENSIC TRIAGE SKILL (v{SKILL_VERSION} | kb={kb_dir}):\n"
                 f"{_format_skill_pack(pack, include_examples=include_examples, max_examples=1)}"
             )
+            if max_chars > 0 and len(rendered) > max_chars and include_examples:
+                rendered = redact_secrets(
+                    f"WEB FORENSIC TRIAGE SKILL (v{SKILL_VERSION} | kb={kb_dir}):\n"
+                    f"{_format_skill_pack(pack, include_examples=False, max_examples=0)}"
+                )
+            return _cap_and_redact_skill_block(rendered, max_chars)
     except Exception:
         pass
-    return WEB_FORENSIC_TRIAGE_SKILL
+    return _cap_and_redact_skill_block(WEB_FORENSIC_TRIAGE_SKILL, max_chars)

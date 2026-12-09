@@ -9,6 +9,19 @@ Modular security & autonomous operations engines for Sentinel Stack:
 - telegram_admin_tool: Telegram channel visual awareness & verbatim scheduled posting for agent-hands
 """
 
+from .security_utils import (
+    is_allowed_sysctl_key,
+    is_loopback_ollama_url,
+    parse_strict_json_object,
+    privileged_cmd,
+    redact_secrets,
+    redact_secrets_in_obj,
+    resolve_ollama_chat_url,
+    set_nested_config_value,
+    validate_remediation_command,
+    wrap_untrusted_logs,
+)
+
 __all__ = [
     "ForensicLedger",
     "OffBoxAlertDispatcher",
@@ -16,6 +29,12 @@ __all__ = [
     "NetworkSentinelEngine",
     "validate_remediation_command",
     "wrap_untrusted_logs",
+    "redact_secrets",
+    "redact_secrets_in_obj",
+    "resolve_ollama_chat_url",
+    "is_loopback_ollama_url",
+    "parse_strict_json_object",
+    "is_allowed_sysctl_key",
     "set_nested_config_value",
     "privileged_cmd",
     "build_local_advisor_skill_block",

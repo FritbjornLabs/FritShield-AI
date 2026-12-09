@@ -1,6 +1,9 @@
 """
 Security helper utilities for Sentinel Stack:
 - Strict allowlist + defense-in-depth command validator for AI Advisor recommendations
+- Secret redaction for logs, alerts, and forensic ledger records
+- Ollama URL normalization and loopback verification
+- Strict JSON object parsing for LLM structured outputs
 - Prompt-injection framing for untrusted log lines and remote content
 - Hardened dot-path nested configuration rule updater (blocks security kill-switches)
 - Symlink-safe path containment verification
@@ -10,13 +13,15 @@ Security helper utilities for Sentinel Stack:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import shlex
 import stat
 import tempfile
-from typing import Any, Dict, Iterable, List, Tuple
+import urllib.parse
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 # Shell operators / control chars that shlex.split does not safely execute or that enable chaining
@@ -236,6 +241,17 @@ PROTECTED_CONFIG_KEYS = {
     "host",
     "credentials_file",
     "unc_path",
+    "allowed_service_restarts",
+    "max_remediations_per_cycle",
+    "max_calls_per_day",
+    "cloud_fallback_enabled",
+    "ollama_circuit_breaker_threshold",
+    "ollama_circuit_breaker_cooldown_seconds",
+    "sftp_outage_threshold",
+    "sftp_outage_cooldown_seconds",
+    "max_files_per_scan",
+    "max_walk_depth",
+    "require_mount",
 }
 
 
@@ -250,6 +266,73 @@ def privileged_cmd(command: List[str]) -> List[str]:
 
 _UFW_PORT_SPEC_RE = re.compile(r"^[0-9]{1,5}(?::[0-9]{1,5})?(?:/(tcp|udp))?$", re.IGNORECASE)
 _UFW_ADDR_RE = re.compile(r"^(?:any|[0-9a-fA-F:./]+)$")
+_USBGUARD_ID_RE = re.compile(r"^[0-9]{1,6}$")
+MAX_REMEDIATION_COMMAND_LENGTH = 512
+
+DEFAULT_OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
+
+_PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PEM_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*")
+_GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+_GOOGLE_OAUTH_TOKEN_RE = re.compile(r"\bAQ\.[0-9A-Za-z_-]{20,}\b")
+_TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{7,12}:[A-Za-z0-9_-]{30,}")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+)([^\s\"',;\r\n]+)"
+)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{8,})")
+_SECRET_QUOTED_KV_RE = re.compile(
+    r"(?i)(['\"]?(?:HOST_PASSWORD|SSH_PASSWORD|TELEGRAM_BOT_TOKEN|GEMINI_API_KEY|"
+    r"ALERT_WEBHOOK_SECRET|NTFY_TOKEN|webhook_hmac_secret|ntfy_token|bot_token|"
+    r"api_key|apikey|password|passwd|secret|token)['\"]?[ \t]*[:=][ \t]*)"
+    r"(['\"])([^'\"\r\n]+)\2"
+)
+_SECRET_UNQUOTED_KV_RE = re.compile(
+    r"(?i)(\b(?:HOST_PASSWORD|SSH_PASSWORD|TELEGRAM_BOT_TOKEN|GEMINI_API_KEY|"
+    r"ALERT_WEBHOOK_SECRET|NTFY_TOKEN|webhook_hmac_secret|ntfy_token|bot_token|"
+    r"api_key|apikey|password|passwd|secret|token)[ \t]*[=:][ \t]*)"
+    r"([^\s\"',;&}\]\r\n]+)"
+)
+
+
+def is_allowed_sysctl_key(param_name: str) -> bool:
+    """
+    Returns True if `param_name` is a syntactically valid kernel parameter matching
+    one of the approved hardening prefixes (`_ALLOWED_SYSCTL_PREFIXES`).
+    """
+    if not isinstance(param_name, str) or not param_name or ".." in param_name:
+        return False
+    if not re.fullmatch(r"^[a-z0-9_.-]+$", param_name):
+        return False
+    return any(
+        param_name == p or (p.endswith((".", "_")) and param_name.startswith(p))
+        for p in _ALLOWED_SYSCTL_PREFIXES
+    )
+
+
+def _is_valid_ufw_port_spec(spec: str) -> bool:
+    if not _UFW_PORT_SPEC_RE.fullmatch(spec):
+        return False
+    port_part = spec.split("/", 1)[0]
+    if ":" in port_part:
+        lo_s, hi_s = port_part.split(":", 1)
+        lo, hi = int(lo_s), int(hi_s)
+        return 1 <= lo <= hi <= 65535
+    port_num = int(port_part)
+    return 1 <= port_num <= 65535
+
+
+def _is_valid_ufw_addr(addr: str) -> bool:
+    if not _UFW_ADDR_RE.fullmatch(addr):
+        return False
+    if addr == "any":
+        return True
+    try:
+        ipaddress.ip_network(addr, strict=False)
+        return True
+    except ValueError:
+        return False
 
 
 def _validate_ufw_rule_args(rule_args: List[str]) -> bool:
@@ -268,7 +351,7 @@ def _validate_ufw_rule_args(rule_args: List[str]) -> bool:
         return False
     # Simple port/service form: `ufw deny 27036/udp` or `ufw deny 8080`
     if len(tokens) == 1:
-        return bool(_UFW_PORT_SPEC_RE.fullmatch(tokens[0]))
+        return _is_valid_ufw_port_spec(tokens[0])
     # Extended form MUST include `from` or `to` (rejects invalid `ufw deny udp 27036`)
     if "from" not in tokens and "to" not in tokens:
         return False
@@ -280,15 +363,15 @@ def _validate_ufw_rule_args(rule_args: List[str]) -> bool:
                 return False
             idx += 2
         elif tok in ("from", "to"):
-            if idx + 1 >= len(tokens) or not _UFW_ADDR_RE.fullmatch(tokens[idx + 1]):
+            if idx + 1 >= len(tokens) or not _is_valid_ufw_addr(tokens[idx + 1]):
                 return False
             idx += 2
         elif tok == "port":
-            if idx + 1 >= len(tokens) or not _UFW_PORT_SPEC_RE.fullmatch(tokens[idx + 1]):
+            if idx + 1 >= len(tokens) or not _is_valid_ufw_port_spec(tokens[idx + 1]):
                 return False
             idx += 2
         elif tok == "comment":
-            if idx + 1 >= len(tokens):
+            if idx + 1 >= len(tokens) or len(tokens[idx + 1]) > 64:
                 return False
             idx += 2
         else:
@@ -307,11 +390,14 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
             return (len(args) == 1), "daemon-reload takes no arguments."
         if len(args) != 2 or not _UNIT_NAME_RE.fullmatch(args[1]) or args[1].startswith("-"):
             return False, f"Invalid systemctl unit argument: {args[1:]}"
-        if args[0] in ("restart", "reload", "start", "reset-failed") and args[1] in _PROTECTED_SYSTEMCTL_UNITS:
+        unit_norm = args[1] if "." in args[1] else f"{args[1]}.service"
+        if args[0] in ("restart", "reload", "start", "reset-failed") and unit_norm in _PROTECTED_SYSTEMCTL_UNITS:
             return False, f"Blocked mutating systemctl action on protected unit '{args[1]}'."
         return True, "OK"
 
     if binary == "ufw":
+        if args.count("--force") > 1:
+            return False, f"Blocked duplicate --force flag in ufw command: {args}"
         clean_args = [a for a in args if a != "--force"]
         if not clean_args:
             return False, f"Blocked empty ufw subcommand: {args}"
@@ -332,7 +418,7 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
             if (
                 len(clean_args) >= 4
                 and clean_args[1].isdigit()
-                and int(clean_args[1]) >= 1
+                and 1 <= int(clean_args[1]) <= 9999
                 and clean_args[2] in ("deny", "reject")
                 and _validate_ufw_rule_args(clean_args[3:])
             ):
@@ -385,10 +471,10 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
     if binary == "sysctl":
         if len(args) == 2 and args[0] == "-w" and _SYSCTL_ASSIGN_RE.fullmatch(args[1]):
             param_name = args[1].split("=", 1)[0]
-            if not any(param_name == p or param_name.startswith(p) for p in _ALLOWED_SYSCTL_PREFIXES):
+            if not is_allowed_sysctl_key(param_name):
                 return False, f"Blocked non-hardening sysctl parameter '{param_name}'."
             return True, "OK"
-        if len(args) == 2 and args[0] == "-n" and re.fullmatch(r"^[a-z0-9_.-]+$", args[1]):
+        if len(args) == 2 and args[0] == "-n" and re.fullmatch(r"^[a-z0-9_.-]+$", args[1]) and ".." not in args[1]:
             return True, "OK"
         return False, f"Blocked disallowed sysctl arguments: {args}"
 
@@ -425,6 +511,7 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
             and args[1] == "set"
             and _IFACE_NAME_RE.fullmatch(args[2])
             and not args[2].startswith("-")
+            and args[2].lower() != "lo"
             and args[3] in ("down", "up")
         ):
             return True, "OK"
@@ -470,7 +557,11 @@ def _validate_allowed_binary_args(binary: str, args: List[str]) -> Tuple[bool, s
         return False, f"Blocked disallowed kill arguments: {args}"
 
     if binary == "usbguard":
-        if args and args[0] in ("list-devices", "block-device", "reject-device"):
+        if (
+            len(args) == 2
+            and args[0] in ("block-device", "allow-device", "reject-device")
+            and _USBGUARD_ID_RE.fullmatch(args[1])
+        ):
             return True, "OK"
         return False, f"Blocked disallowed usbguard arguments: {args}"
 
@@ -501,10 +592,25 @@ def validate_remediation_command(cmd_str: str) -> Tuple[bool, List[str], str]:
     """
     Validates an AI-suggested shell command before execution using a strict allowlist
     plus defense-in-depth pattern checks.
+
+    Guardrails & failure paths:
+    - Rejects non-string/empty inputs, commands > 512 characters, and non-printable/control ASCII.
+    - Rejects shell metacharacters, dangerous patterns, invalid quoting, sudo option flags,
+      disallowed binaries, and unapproved per-binary subcommands/arguments.
     Returns (is_safe, parsed_argv, reason).
     """
     if not isinstance(cmd_str, str) or not cmd_str.strip():
         return False, [], "Empty command string."
+
+    if len(cmd_str) > MAX_REMEDIATION_COMMAND_LENGTH:
+        return (
+            False,
+            [],
+            f"Remediation command exceeds max length ({len(cmd_str)} > {MAX_REMEDIATION_COMMAND_LENGTH}).",
+        )
+
+    if any(ord(ch) < 32 or ord(ch) == 127 or not ch.isprintable() for ch in cmd_str):
+        return False, [], "Blocked non-printable or control character in remediation command."
 
     raw = cmd_str.strip()
     for token in FORBIDDEN_SHELL_TOKENS:
@@ -562,6 +668,196 @@ def wrap_untrusted_logs(journal_lines: str, max_chars: int = 2400) -> str:
         f"{cleaned}\n"
         "</UNTRUSTED_SYSTEM_LOGS>"
     )
+
+
+def redact_secrets(text: str, extra_secrets: Optional[Iterable[str]] = None) -> str:
+    """
+    Redacts known secret formats and credential assignments from untrusted/log text.
+
+    Guardrails & failure paths:
+    - Coerces `None` to `""` and non-string values via `str(text)`.
+    - Masks optional `extra_secrets` (longest first), PEM private key blocks/headers,
+      Google AI (`AIza...`) and OAuth (`AQ....`) tokens, Telegram bot tokens,
+      `Authorization`/`Bearer` headers, and env/JSON credential assignments
+      (`HOST_PASSWORD`, `SSH_PASSWORD`, `webhook_hmac_secret`, `ntfy_token`, `password=`,
+      `token=`, `api_key=`, `secret=`).
+    - Leaves normal log prose (e.g. `Failed password for root`) and empty assignments intact.
+    """
+    if text is None:
+        return ""
+    out = text if isinstance(text, str) else str(text)
+    if not out:
+        return ""
+
+    if extra_secrets:
+        literals = sorted({str(s) for s in extra_secrets if s}, key=len, reverse=True)
+        for literal in literals:
+            out = out.replace(literal, "[REDACTED]")
+
+    out = _PEM_PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", out)
+    out = _PEM_PRIVATE_KEY_HEADER_RE.sub("[REDACTED]", out)
+    out = _GOOGLE_API_KEY_RE.sub("[REDACTED]", out)
+    out = _GOOGLE_OAUTH_TOKEN_RE.sub("[REDACTED]", out)
+    out = _TELEGRAM_BOT_TOKEN_RE.sub("[REDACTED]", out)
+    out = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
+    out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", out)
+    out = _SECRET_QUOTED_KV_RE.sub(r"\1\2[REDACTED]\2", out)
+    out = _SECRET_UNQUOTED_KV_RE.sub(r"\1[REDACTED]", out)
+    return out
+
+
+_SENSITIVE_DICT_KEYS = frozenset(
+    {
+        "host_password",
+        "ssh_password",
+        "telegram_bot_token",
+        "gemini_api_key",
+        "alert_webhook_secret",
+        "ntfy_token",
+        "webhook_hmac_secret",
+        "bot_token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "authorization",
+    }
+)
+
+
+def redact_secrets_in_obj(value: Any, extra_secrets: Optional[Iterable[str]] = None) -> Any:
+    """
+    Recursively redacts secrets from nested dicts/lists/strings, masking values
+    under sensitive keys (e.g. `token`, `password`, `HOST_PASSWORD`, `Authorization`).
+    """
+    if isinstance(value, str):
+        return redact_secrets(value, extra_secrets=extra_secrets)
+    if isinstance(value, dict):
+        out: Dict[Any, Any] = {}
+        for k, v in value.items():
+            clean_k = redact_secrets(k, extra_secrets=extra_secrets) if isinstance(k, str) else k
+            if isinstance(k, str) and k.strip().lower() in _SENSITIVE_DICT_KEYS:
+                if isinstance(v, str):
+                    out[clean_k] = "[REDACTED]" if v else v
+                elif v is None or isinstance(v, (bool, int, float)):
+                    out[clean_k] = "[REDACTED]" if v else v
+                else:
+                    out[clean_k] = "[REDACTED]"
+            else:
+                out[clean_k] = redact_secrets_in_obj(v, extra_secrets=extra_secrets)
+        return out
+    if isinstance(value, list):
+        return [redact_secrets_in_obj(v, extra_secrets=extra_secrets) for v in value]
+    if isinstance(value, tuple):
+        return [redact_secrets_in_obj(v, extra_secrets=extra_secrets) for v in value]
+    return value
+
+
+def resolve_ollama_chat_url(url: Optional[str] = None) -> str:
+    """
+    Normalizes an Ollama base or chat endpoint URL to `<scheme>://<netloc>[<prefix>]/api/chat`.
+
+    Guardrails & failure paths:
+    - Blank/None input resolves to `http://127.0.0.1:11434/api/chat`.
+    - Accepts both base URLs (e.g. `http://127.0.0.1:11434`) and full `/api/chat` URLs.
+    - Rejects non-http(s) schemes (e.g. `file://`), missing host/netloc, or embedded
+      userinfo credentials by raising `ValueError`.
+    """
+    raw = (url or "").strip() if url is not None else ""
+    if not raw:
+        return DEFAULT_OLLAMA_CHAT_URL
+    parsed = urllib.parse.urlparse(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid Ollama URL (expected http/https with host): {url!r}")
+    if "@" in (parsed.netloc or "") or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Ollama URL must not include embedded credentials.")
+    if not parsed.hostname:
+        raise ValueError(f"Invalid Ollama URL (missing hostname): {url!r}")
+
+    path = (parsed.path or "").rstrip("/")
+    if path.endswith("/api/chat"):
+        norm_path = path
+    elif path.endswith("/api"):
+        norm_path = f"{path}/chat"
+    else:
+        norm_path = f"{path}/api/chat" if path else "/api/chat"
+
+    return urllib.parse.urlunparse((scheme, parsed.netloc, norm_path, "", "", ""))
+
+
+def is_loopback_ollama_url(url: str) -> bool:
+    """
+    Returns True iff `url` is a valid http/https URL targeting a loopback host
+    (`localhost`, `127.0.0.0/8`, or `::1`) with no embedded credentials.
+
+    Failure paths:
+    - Never raises; returns False for non-strings, empty values, malformed URLs,
+      non-http(s) schemes, embedded credentials, or non-loopback hosts/IPs.
+    """
+    if not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return False
+    if "@" in (parsed.netloc or "") or parsed.username is not None or parsed.password is not None:
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    norm_host = host.rstrip(".").lower()
+    if norm_host == "localhost":
+        return True
+    try:
+        return bool(ipaddress.ip_address(norm_host).is_loopback)
+    except ValueError:
+        return False
+
+
+def _reject_non_finite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+
+
+def parse_strict_json_object(raw: str) -> Optional[Dict[str, Any]]:
+    """
+    Strictly parses an LLM text payload into a JSON object (`dict`).
+
+    Guardrails & failure paths:
+    - Strips surrounding whitespace and optional outer markdown code fences (` ```json ... ``` `).
+    - Rejects non-finite JSON constants (`NaN`, `Infinity`, `-Infinity`).
+    - Never guesses or repairs truncated/malformed JSON and never coerces invalid JSON to `{}`.
+    - Returns `None` for non-strings, blank inputs, invalid/truncated JSON, or non-dict JSON
+      values (arrays, strings, numbers, booleans, null).
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].lstrip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+        if not text:
+            return None
+
+    try:
+        parsed = json.loads(text, parse_constant=_reject_non_finite_json)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+    return parsed
 
 
 def is_safe_path_within(path: str, allowed_roots: Iterable[str], reject_symlink: bool = True) -> Tuple[bool, str]:

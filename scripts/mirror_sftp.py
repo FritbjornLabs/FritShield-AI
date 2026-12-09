@@ -26,13 +26,26 @@ from pathlib import Path
 import paramiko
 
 REPO_DIR = Path(__file__).resolve().parent.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+try:
+    from sentinel_modules.security_utils import redact_secrets
+except Exception:
+    def redact_secrets(text: str, extra_secrets=None) -> str:  # type: ignore[misc]
+        return "" if text is None else str(text)
+
 DEFAULT_ENV_FILE = REPO_DIR / "website-sentinel-agent" / ".env"
 DEFAULT_REMOTE_HTTPS_URL = "https://fritbjornlabs.com/repos/sentinel-stack.git"
 DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
+DEFAULT_GIT_TIMEOUT = 120
+DEFAULT_SSH_TIMEOUT = 20
 
 
 def load_env(env_path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
+    if env_path.is_symlink():
+        raise RuntimeError(f"Refusing to read symlinked env file: {env_path}")
     if env_path.is_file():
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -47,6 +60,7 @@ def load_env(env_path: Path) -> dict[str, str]:
         "SSH_PORT",
         "SSH_KEY_PATH",
         "SSH_KNOWN_HOSTS",
+        "SSH_TIMEOUT",
         "REMOTE_GIT_REPO_PATH",
         "REMOTE_GIT_HTTPS_URL",
     ):
@@ -55,12 +69,36 @@ def load_env(env_path: Path) -> dict[str, str]:
     return values
 
 
-def run_git(args: list[str], cwd: Path | None = None, capture: bool = True) -> str:
+def _parse_ssh_port(raw_port: str) -> int:
+    try:
+        port = int(str(raw_port or "22").strip())
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid SSH_PORT value: {raw_port!r}") from exc
+    if not (1 <= port <= 65535):
+        raise RuntimeError(f"SSH_PORT out of range (1..65535): {port}")
+    return port
+
+
+def _parse_ssh_timeout(raw_timeout: str) -> int:
+    try:
+        timeout = int(str(raw_timeout or DEFAULT_SSH_TIMEOUT).strip())
+    except ValueError:
+        timeout = DEFAULT_SSH_TIMEOUT
+    return max(5, min(120, timeout))
+
+
+def run_git(
+    args: list[str],
+    cwd: Path | None = None,
+    capture: bool = True,
+    timeout: int = DEFAULT_GIT_TIMEOUT,
+) -> str:
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=capture,
+        timeout=timeout,
         check=True,
     )
     return proc.stdout.strip() if capture else ""
@@ -116,21 +154,31 @@ def upload_file_atomic(
     ensure_remote_dir(sftp, remote_dir, created_cache)
 
     tmp_path = f"{remote_path}.tmp.{os.getpid()}"
-    sftp.put(str(local_path), tmp_path)
     try:
-        sftp.posix_rename(tmp_path, remote_path)
-    except Exception:
-        # Fallback if server lacks posix-rename extension
+        sftp.put(str(local_path), tmp_path)
         try:
-            sftp.remove(remote_path)
-        except FileNotFoundError:
+            sftp.posix_rename(tmp_path, remote_path)
+        except Exception:
+            # Fallback if server lacks posix-rename extension
+            try:
+                sftp.remove(remote_path)
+            except FileNotFoundError:
+                pass
+            sftp.rename(tmp_path, remote_path)
+    except Exception:
+        try:
+            sftp.remove(tmp_path)
+        except Exception:
             pass
-        sftp.rename(tmp_path, remote_path)
+        raise
     return True
 
 
 def verify_https_mirror(remote_https_url: str, branch: str, expected_head: str) -> bool:
-    out = run_git(["ls-remote", remote_https_url, f"refs/heads/{branch}"])
+    if not remote_https_url.startswith("https://"):
+        print("[FAIL] Refusing non-HTTPS remote mirror verification URL.")
+        return False
+    out = run_git(["ls-remote", remote_https_url, f"refs/heads/{branch}"], timeout=60)
     if not out:
         print(f"[FAIL] HTTPS mirror returned empty ref for refs/heads/{branch}")
         return False
@@ -143,10 +191,11 @@ def verify_https_mirror(remote_https_url: str, branch: str, expected_head: str) 
 
 
 def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTPClient]:
-    host = env.get("HOST_ADDR", "")
-    user = env.get("HOST_USER", "")
+    host = (env.get("HOST_ADDR", "") or "").strip()
+    user = (env.get("HOST_USER", "") or "").strip()
     password = env.get("HOST_PASSWORD", "")
-    port = int(env.get("SSH_PORT", "22"))
+    port = _parse_ssh_port(env.get("SSH_PORT", "22"))
+    timeout = _parse_ssh_timeout(env.get("SSH_TIMEOUT", str(DEFAULT_SSH_TIMEOUT)))
     key_path = os.path.expanduser(env.get("SSH_KEY_PATH", "")) if env.get("SSH_KEY_PATH") else ""
     known_hosts = Path(os.path.expanduser(env.get("SSH_KNOWN_HOSTS", str(DEFAULT_KNOWN_HOSTS))))
 
@@ -163,9 +212,9 @@ def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTP
         "hostname": host,
         "port": port,
         "username": user,
-        "timeout": 20,
-        "banner_timeout": 20,
-        "auth_timeout": 20,
+        "timeout": timeout,
+        "banner_timeout": timeout,
+        "auth_timeout": timeout,
     }
     if key_path and os.path.isfile(key_path):
         connect_kwargs["key_filename"] = key_path
@@ -174,8 +223,25 @@ def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTP
     else:
         raise RuntimeError("Neither SSH_KEY_PATH nor HOST_PASSWORD is configured.")
 
-    client.connect(**connect_kwargs)
-    return client, client.open_sftp()
+    sftp = None
+    try:
+        client.connect(**connect_kwargs)
+        sftp = client.open_sftp()
+        chan = sftp.get_channel()
+        if chan is not None:
+            chan.settimeout(timeout)
+        return client, sftp
+    except Exception:
+        if sftp is not None:
+            try:
+                sftp.close()
+            except Exception:
+                pass
+        try:
+            client.close()
+        except Exception:
+            pass
+        raise
 
 
 def main() -> int:
@@ -330,4 +396,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"[ERROR] {redact_secrets(str(exc))}", file=sys.stderr)
+        sys.exit(1)

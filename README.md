@@ -98,11 +98,11 @@ Hardware sizing depends primarily on **ClamAV's resident signature database** (~
 
 #### Python Virtualenv Dependencies (`/opt/sentinel-healer/venv`)
 
-Installed automatically by `install.sh`:
+Installed automatically by `install.sh` from pinned version ranges in `requirements.txt` (and `website-sentinel-agent/requirements.txt` for the remote Website Sentinel venv):
 - `google-genai` (Google AI Studio / Gemini API client for cloud escalation & `agent-hands`)
 - `pydantic` (strict structured JSON schema validation for AI Advisor responses)
 - `pyautogui` and `pillow` (ROI screen capture, settle detection, keyboard/mouse automation for `agent-hands`)
-- *(Optional for standalone Website Sentinel bridge)*: `paramiko` (SSH/SFTP transport in the Website Sentinel venv)
+- *(Optional for standalone Website Sentinel bridge)*: `paramiko` (SSH/SFTP transport in `website-sentinel-agent/venv`)
 
 #### Local AI & Operator Console Runtimes (`bootstrap.sh`)
 
@@ -144,7 +144,7 @@ Installed automatically by `install.sh`:
 │                             SENTINEL STACK                                 │
 ├─────────────────────────────────┬──────────────────────────────────────────┤
 │  1. Local System Sentinel       │  2. Hybrid AI Advisor (Cost-Capped)      │
-│     (self_healer.py daemon)     │     - Tier 1: Local Ollama gemma4-smart  │
+│     (self_healer.py daemon)     │     - Tier 1: Local Ollama gemma4-fast   │
 │     - Systemd Watchdog +        │       ($0.00, structured Pydantic JSON)  │
 │       Circuit Breaker           │     - Tier 2: Gemini Flash-Lite fallback │
 │     - Golden-Master Vault &     │       (severity + confidence + daily cap)│
@@ -203,7 +203,7 @@ Installed automatically by `install.sh`:
 8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
    - Invoked **only** when deterministic remediation leaves unresolved anomalies (zero tokens spent on healthy or auto-healed cycles).
    - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-fast`, `num_ctx 4096`, `num_predict 512`, `timeout_seconds 180`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-3.1-flash-lite` -> `gemini-3.5-flash-lite`) with per-anomaly cloud escalation backoff (`cloud_escalation_cooldown_seconds: 3600`) so persistent anomalies cannot drain the daily cloud budget.
-   - **Autonomous Security & Port Authority (`auto_execute_advice: true`, `auto_execute_max_risk: "high"`, `auto_apply_config_rules: true`)**: Confident diagnoses (`confidence >= 0.70`) automatically execute validated single-binary containment commands (`ufw deny/reject`, `iptables/ip6tables -A/-I INPUT ... -j DROP|REJECT`, `kill`, `systemctl`, `sysctl`, `chmod`, `ip link`, `usbguard`, `clamdscan`) and atomically apply safe `suggested_config_rule` updates (with Golden-Master Vault backup first) so the AI can independently decide whether to kill/block or allow unauthorized listening ports without human babysitting, while protected OS/session daemons and protected config keys remain strictly guarded.
+   - **Safe-by-Default Advisory Queue (`auto_execute_advice: false`, `auto_execute_max_risk: "low"`, `auto_apply_config_rules: false` in `config/sentinel_config.example.json`)**: By default, unresolved diagnoses are queued to `/var/lib/sentinel-healer/pending_advice.json` for explicit operator review (`sudo sentinel-healer advice` / `apply-advice`). Operators who explicitly opt in to autonomous execution (`auto_execute_advice: true`) remain guarded by confidence floors (`auto_execute_min_confidence: 0.70`), risk caps, strict single-binary command allowlists (`validate_remediation_command`), dynamic destructive-action confirmation checks, Golden-Master Vault backups before config rule updates, and protected OS daemon / protected config key guards.
    - Per-anomaly local cooldown is **optional** (`cooldown_enabled: false` by default; opt in anytime with `cooldown_enabled: true` and `cooldown_seconds_per_anomaly`), and repeated consultations refresh active `pending` advice entries in place with a `consult_count` counter while preserving applied/executed history.
    - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or autonomous execution to reject shell pipes, command chaining, firewall opening commands, and dangerous binaries, and supports dot-path nested configuration updates with automatic integer list coercion.
 
@@ -227,6 +227,7 @@ sentinel-stack/
 ├── AGENTS.md                           # AI agent safety & governance rules
 ├── bootstrap.sh                        # Installs Ollama, OpenCode CLI, Gemma 4 models & custom profiles
 ├── install.sh                          # Installs system deps, auditd rules, modules, systemd service & configs
+├── requirements.txt                    # Pinned Python dependency ranges for /opt/sentinel-healer/venv
 ├── self_healer.py                      # Unified Local/EDR/Remote Sentinel Daemon & AI Advisor CLI
 ├── agent_hands.py                      # Local-first desktop hands (Ollama Gemma 4 / Auto / Gemini) + Telegram Admin
 ├── sentinel_modules/                   # Modular core security & automation engines
@@ -252,7 +253,7 @@ sentinel-stack/
 │   └── mirror_sftp.py                  # Idempotent SFTP bare-repo mirror publisher (objects-first)
 ├── systemd/
 │   └── sentinel-healer.service         # Hardened systemd daemon unit file
-├── website-sentinel-agent/             # Hardened SFTP-native multi-root Website Sentinel (v3.2) + user timer
+├── website-sentinel-agent/             # Hardened SFTP-native multi-root Website Sentinel (v3.2) + user timer (uses pinned requirements.txt)
 └── tests/
     └── test_sentinel_stack.py          # Automated unit & integration test suite (unittest)
 ```
@@ -316,12 +317,12 @@ Live configuration lives at `/etc/sentinel-healer/sentinel_config.json` (templat
 | Section | Key Settings | Description |
 |---|---|---|
 | `global` | `interval_seconds`, `vault_dir`, `quarantine_dir`, `forensics_dir`, `state_file`, `baseline_storage_path`, `forensic_ledger_path` | Daemon scan cadence (default `300s`) and protected `/var/lib/sentinel-healer` paths including the hash-chained forensic ledger. |
-| `local_sentinel` | `enabled`, `critical_services`, `malware_protection`, `file_integrity` (`watched_globs`), `process_guard` (`high_resource_consecutive_cycles`, `auto_kill_high_resource_processes`), `auth_guard`, `system_health`, `network_perimeter`, `peripherals`, `remediation` | Full local host defense policy, SSH brute-force thresholds, expanded FIM globs, allowlists, and remediation toggles (`enable_ufw_auto_block` defaults to `false`). |
+| `local_sentinel` | `enabled`, `critical_services`, `malware_protection`, `file_integrity` (`watched_globs`), `process_guard` (`high_resource_consecutive_cycles`, `auto_kill_high_resource_processes`), `auth_guard`, `system_health`, `network_perimeter`, `peripherals`, `remediation` (`max_remediations_per_cycle`, `allowed_service_restarts`, `enable_ufw_auto_block`) | Full local host defense policy, SSH brute-force thresholds, expanded FIM globs, allowlists, blast-radius cap (`10`), and remediation toggles (`enable_ufw_auto_block` defaults to `false`). |
 | `kernel_edr` | `enabled`, `realtime_inotify`, `audit_log_path`, `rules_file`, `watched_persistence_paths`, `watched_temp_paths` | Out-of-the-box kernel-level `auditd` syscall parser + real-time pure-Python Linux `inotify` watcher. Enabled (`true`) by default. |
-| `alerting` | `enabled`, `min_severity`, `cooldown_seconds`, `telegram`, `webhook` (with HMAC-SHA256), `ntfy`, `remote_syslog` | Off-box real-time alerting. Credentials can be supplied via `/etc/sentinel-healer/.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `NTFY_URL`, `SYSLOG_HOST`). |
-| `website_sentinel` | `enabled`, `working_dir`, `python_bin`, `script_path`, `env_file`, `args`, `timeout_seconds`, `max_retries` | Optional subprocess bridge to a standalone remote Website Sentinel installation. Disabled (`false`) by default. |
-| `network_sentinel` | `enabled`, `targets`, `suspicious_extensions`, `deep_hash_interval_cycles`, `malware_scan_new_or_modified` | Mounted SMB/NFS network-drive & NAS integrity, timestomp, permission, and ClamAV guard. Disabled (`false`) by default until target mounts are configured. |
-| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `cloud_fallback_enabled`, `model`, `fallback_model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_enabled`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_low_risk_advice` | Hardened hybrid AI triage routing with prompt-injection delimiters, command validation, local confidence floor (`0.65`), severity threshold (`high`), optional per-anomaly cooldown (`cooldown_enabled: false` by default; `21600s` when enabled), and hard daily cloud call cap (`10`). |
+| `alerting` | `enabled`, `min_severity`, `cooldown_seconds`, `telegram`, `webhook` (with HMAC-SHA256), `ntfy`, `remote_syslog` | Off-box real-time alerting with automatic secret redaction. Credentials can be supplied via `/etc/sentinel-healer/.env` (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_SECRET`, `NTFY_URL`, `SYSLOG_HOST`). |
+| `website_sentinel` | `enabled`, `working_dir`, `python_bin`, `script_path`, `env_file`, `args`, `timeout_seconds`, `max_retries`, `sftp_outage_threshold`, `sftp_outage_cooldown_seconds` | Optional subprocess bridge to a standalone remote Website Sentinel installation with SFTP outage circuit-breaker settings. Disabled (`false`) by default. |
+| `network_sentinel` | `enabled`, `targets` (`require_mount`, `protocol`), `suspicious_extensions`, `deep_hash_interval_cycles`, `max_files_per_scan`, `max_walk_depth`, `stale_mount_cooldown_seconds`, `malware_scan_new_or_modified` | Mounted SMB/NFS/GVFS network-drive & NAS integrity, mount verification, depth/file caps, stale-mount cooldowns, timestomp, permission, and ClamAV guard. Disabled (`false`) by default until target mounts are configured. |
+| `ai_advisor` | `enabled`, `provider` (`ollama_first` \| `ollama_only` \| `gemini_only`), `ollama_model`, `ollama_circuit_breaker_threshold`, `ollama_circuit_breaker_cooldown_seconds`, `cloud_fallback_enabled`, `model`, `fallback_model`, `min_local_confidence`, `auto_escalate_min_severity`, `cooldown_enabled`, `cooldown_seconds_per_anomaly`, `max_calls_per_day`, `auto_execute_advice`, `auto_execute_max_risk`, `auto_apply_config_rules`, `auto_execute_low_risk_advice` | Hardened hybrid AI triage routing with prompt-injection delimiters, command validation, Ollama circuit breaker, local confidence floor (`0.65`), severity threshold (`high`), optional per-anomaly cooldown (`cooldown_enabled: false` by default; `21600s` when enabled), safe default `auto_execute_advice: false` / `auto_execute_max_risk: "low"` / `auto_apply_config_rules: false`, and hard daily cloud call cap (`10`). |
 
 > **Low-RAM Hosts (< 14 GB RAM):** Set `"ollama_model": "gemma4-fast"` under `ai_advisor` in `/etc/sentinel-healer/sentinel_config.json`.
 >
@@ -418,10 +419,10 @@ agent-hands --provider ollama --tg-message "Channel update!" --tg-every 30m --tg
 Sentinel Stack is designed around **defense-in-depth safety controls**:
 
 - **Audit-Only Default (`--dry-run`)**: Running `self_healer.py` manually never mutates the system unless `--enforce` is explicitly passed.
-- **Human-in-the-Loop AI Actions**: `auto_execute_low_risk_advice` is `false` by default. AI diagnoses are queued to `pending_advice.json`; escalating to cloud (`escalate`) or applying advice (`apply-advice`) requires explicit operator approval and automatically backs up `sentinel_config.json` to the Golden-Master Vault first.
+- **Human-in-the-Loop AI Actions**: `auto_execute_advice`, `auto_apply_config_rules`, and `auto_execute_low_risk_advice` are all `false` by default in `config/sentinel_config.example.json` (with `auto_execute_max_risk: "low"`). AI diagnoses are queued to `pending_advice.json`; escalating to cloud (`escalate`) or applying advice (`apply-advice`) requires explicit operator approval and automatically backs up `sentinel_config.json` to the Golden-Master Vault first.
 - **Service Circuit Breakers**: Stops restarting flapping units after 3 attempts within 15 minutes to avoid cascading failures.
 - **Zero-Cost Local Priority**: Healthy scans consume zero LLM tokens. Unresolved anomalies hit local Ollama (`$0.00`) first; cloud escalation is gated by severity, confidence, optional per-anomaly cooldowns (`cooldown_enabled`), and a hard daily budget.
-- **Zero-Secret Repository Discipline**: `.env`, `sentinel_config.json`, `state.json`, `pending_advice.json`, and backup files are excluded via `.gitignore`.
+- **Secret Redaction & Zero-Secret Repository Discipline**: `redact_secrets` strips API keys, bot tokens, Authorization headers, PEM private keys, and credential assignments from off-box alerts and tamper-evident `ForensicLedger` entries before writing/dispatching, while `.env`, `sentinel_config.json`, `state.json`, `pending_advice.json`, and backup files are excluded via `.gitignore`.
 
 ---
 
