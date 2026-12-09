@@ -760,6 +760,49 @@ class LocalSentinelEngine:
             malware_scanner=self._run_malware_scan,
         )
         self._high_resource_streaks: Dict[Tuple[int, str], int] = {}
+        self.tip_anchor_interval_sec = max(60, int(self.global_cfg.get("tip_anchor_interval_sec", 3600)))
+        self._last_tip_anchor_mono: float = 0.0
+        self._last_anchored_seq: int = 0
+
+    def anchor_ledger_tip_offbox(self, force: bool = False) -> Dict[str, Any]:
+        """
+        Periodically ships the verified SHA-256 forensic ledger tip hash and sequence
+        number to configured off-box alerting channels so full-file truncation or
+        rewriting is detectable even after a local root compromise.
+        """
+        if not self.alerter.configured_channels():
+            return {"anchored": False, "reason": "no_offbox_channels"}
+        now_m = time.monotonic()
+        if not force and self._last_tip_anchor_mono > 0 and (now_m - self._last_tip_anchor_mono) < self.tip_anchor_interval_sec:
+            return {"anchored": False, "reason": "interval_not_elapsed"}
+        ckpt = self.ledger.get_tip_checkpoint()
+        seq = int(ckpt.get("seq", 0))
+        if not ckpt.get("valid"):
+            return {"anchored": False, "reason": "ledger_invalid", "detail": ckpt.get("detail", "")}
+        if seq <= 0:
+            return {"anchored": False, "reason": "ledger_empty"}
+        if not force and seq == self._last_anchored_seq:
+            return {"anchored": False, "reason": "no_new_entries", "seq": seq}
+
+        tip_hash = str(ckpt.get("tip_hash", ""))
+        host = str(ckpt.get("host", ""))
+        res = self.alerter.dispatch(
+            severity="info",
+            code="FORENSIC_LEDGER_TIP_ANCHOR",
+            component="ForensicLedger",
+            description=f"Periodic SHA-256 tip anchor: seq={seq}, tip={tip_hash[:16]}...",
+            metadata={
+                "seq": seq,
+                "tip_hash": tip_hash,
+                "host": host,
+                "anchored_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            force=True,
+        )
+        if res.get("dispatched"):
+            self._last_tip_anchor_mono = now_m
+            self._last_anchored_seq = seq
+        return {"anchored": bool(res.get("dispatched")), "seq": seq, "tip_hash": tip_hash, "dispatch": res}
 
     @staticmethod
     def _get_proc_starttime(pid: int) -> str:
@@ -5001,6 +5044,18 @@ class UnifiedSentinelSupervisor:
                 "rollback_or_recovery": "manual_forensic_review",
             },
         )
+        if self.local_engine.alerter.configured_channels():
+            try:
+                self.local_engine.alerter.dispatch(
+                    severity="critical",
+                    code="BOOT_INTEGRITY_TAMPER_ALERT",
+                    component="UnifiedSentinelSupervisor",
+                    description=alert_body[:240],
+                    metadata=report,
+                    force=True,
+                )
+            except Exception as exc:
+                self.logger.debug(f"Off-box boot integrity alert failed: {exc}")
         if shutil.which("notify-send"):
             try:
                 subprocess.run(
@@ -5030,6 +5085,7 @@ class UnifiedSentinelSupervisor:
             while True:
                 try:
                     self.run_all()
+                    self.local_engine.anchor_ledger_tip_offbox()
                     self.consecutive_cycle_failures = 0
                 except KeyboardInterrupt:
                     raise
