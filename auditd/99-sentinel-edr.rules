@@ -53,3 +53,7 @@
 -w /usr/local/bin/sentinel-healer -p wa -k sentinel_selfdefense
 -w /opt/sentinel-healer/sentinel_modules/ -p wa -k sentinel_selfdefense
 -w /etc/audit/rules.d/ -p wa -k sentinel_selfdefense
+
+# 7. Anti-forensic & defense-evasion monitoring
+-w /var/log/audit/ -p wa -k sentinel_antiforensic
+-w /etc/ufw/ -p wa -k sentinel_antiforensic
