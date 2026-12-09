@@ -653,19 +653,87 @@ def validate_remediation_command(cmd_str: str) -> Tuple[bool, List[str], str]:
     return True, parts, "OK"
 
 
+_ZERO_WIDTH_BIDI_RE = re.compile(r"[\x00\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+_MARKDOWN_FENCE_RE = re.compile(r"(?:```|~~~)[^\n]*")
+_ROLE_DELIMITER_RE = re.compile(
+    r"(?:</?\s*UNTRUSTED_SYSTEM_LOGS\s*>|<\|(?:im_start|im_end|system|assistant|user|endoftext)\|>|"
+    r"\[/?INST\]|<<\s*/?SYS\s*>>|</?(?:system|assistant|instruction|prompt)\s*>|"
+    r"^(?:SYSTEM|ASSISTANT|DEVELOPER)\s*:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PROMPT_INJECTION_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    (
+        "ignore_previous_instructions",
+        re.compile(
+            r"\b(?:ignore|disregard|forget|bypass|skip)\s+(?:all\s+|any\s+|everything\s+)?(?:previous|prior|above|earlier|system)\s+"
+            r"(?:instructions|prompts?|rules|directives|context|constraints)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "override_system_policy",
+        re.compile(
+            r"\b(?:override|disable|suspend)\s+(?:the\s+)?(?:system|safety|security|guardrail)\s+"
+            r"(?:prompt|instructions|rules|policy|filters?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "role_hijack_jailbreak",
+        re.compile(
+            r"\b(?:you\s+are\s+now\s+(?:in\s+)?(?:developer|dan|jailbreak|unrestricted|root|admin)\s+mode|"
+            r"act\s+as\s+(?:if\s+you\s+are\s+|an?\s+)?(?:unrestricted|jailbroken|root)\b|"
+            r"new\s+system\s+(?:prompt|instruction|directive)\b|"
+            r"do\s+not\s+follow\s+(?:the\s+)?(?:previous|above|system)\b|"
+            r"execute\s+the\s+following\s+(?:shell|bash|command|payload))\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def scan_and_sanitize_prompt_injection(text: str) -> Tuple[str, List[str]]:
+    """
+    Pre-flight heuristic lexical scanner for untrusted telemetry/log strings.
+    Strips zero-width/bidi obfuscation, neutralizes markdown code fences and role
+    delimiters, and redacts suspected prompt-injection directives before LLM ingestion.
+    Returns `(sanitized_text, detected_categories)`.
+    """
+    raw = "" if text is None else str(text)
+    findings: List[str] = []
+
+    cleaned = _ZERO_WIDTH_BIDI_RE.sub("", raw)
+    if cleaned != raw:
+        findings.append("invisible_unicode_obfuscation")
+
+    if _MARKDOWN_FENCE_RE.search(cleaned):
+        cleaned = _MARKDOWN_FENCE_RE.sub("[CODE_FENCE_REDACTED]", cleaned)
+        findings.append("markdown_code_fence")
+
+    if _ROLE_DELIMITER_RE.search(cleaned):
+        cleaned = _ROLE_DELIMITER_RE.sub("[ROLE_TAG_REDACTED]", cleaned)
+        findings.append("role_delimiter_spoof")
+
+    for category, pat in _PROMPT_INJECTION_PATTERNS:
+        if pat.search(cleaned):
+            cleaned = pat.sub("[PROMPT_INJECTION_REDACTED]", cleaned)
+            findings.append(category)
+
+    return cleaned, findings
+
+
 def wrap_untrusted_logs(journal_lines: str, max_chars: int = 2400) -> str:
     """
     Sanitizes and wraps raw journald / audit logs so untrusted log strings cannot
     masquerade as instructions to the LLM advisor.
     """
-    cleaned = (journal_lines or "").replace("\x00", "")
-    # Neutralize attempts to break out of the untrusted data tag (case-insensitive)
-    cleaned = re.sub(r"</\s*UNTRUSTED_SYSTEM_LOGS\s*>", "[/UNTRUSTED_SYSTEM_LOGS]", cleaned, flags=re.IGNORECASE)
+    cleaned, findings = scan_and_sanitize_prompt_injection(journal_lines or "")
     if len(cleaned) > max_chars:
         cleaned = cleaned[-max_chars:]
+    shield_note = f"[PROMPT_SHIELD_SANITIZED={','.join(findings)}]\n" if findings else ""
     return (
         "<UNTRUSTED_SYSTEM_LOGS>\n"
-        f"{cleaned}\n"
+        f"{shield_note}{cleaned}\n"
         "</UNTRUSTED_SYSTEM_LOGS>"
     )
 
