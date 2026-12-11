@@ -16,7 +16,9 @@ Higher-context native AI orchestrator integrated with `sentinel-stack`:
 
 from __future__ import annotations
 
+import hmac
 import os
+import secrets
 import socket
 import time
 import uuid
@@ -56,6 +58,7 @@ class FritnetHostHive:
         self.require_interactive_confirmation = bool(require_interactive_confirmation)
 
         self._node_tokens: Dict[str, str] = {}
+        self._pairing_codes: Dict[str, Dict[str, Any]] = {}
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.rule_version: int = 0
         self.suspicious_hashes: Set[str] = set()
@@ -95,6 +98,51 @@ class FritnetHostHive:
                 self._node_tokens[nid] = tok
                 return tok
         return None
+
+    def create_pairing_code(self, node_id: Optional[str] = None, ttl_sec: int = 300) -> str:
+        """Creates a single-use, time-limited pairing code for zero-scp node enrollment."""
+        raw = secrets.token_hex(6).upper()
+        code = f"FRIT-{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
+        self._pairing_codes[code] = {
+            "node_id": sanitize_node_id(node_id) if node_id else None,
+            "expires_at": time.time() + max(30, min(3600, int(ttl_sec))),
+        }
+        return code
+
+    def redeem_pairing_code(self, pair_code: str, node_id: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        Verifies and consumes a single-use pairing code in constant time.
+        Returns `(ok, message, permanent_0600_token)`.
+        """
+        submitted = str(pair_code or "").strip().upper()
+        if not submitted:
+            return False, "Missing pairing code", None
+
+        matched_key: Optional[str] = None
+        for key in list(self._pairing_codes.keys()):
+            if hmac.compare_digest(submitted, key):
+                matched_key = key
+                break
+        if matched_key is None:
+            return False, "Invalid or already-used pairing code", None
+
+        entry = self._pairing_codes.pop(matched_key)
+        if time.time() > float(entry["expires_at"]):
+            return False, "Pairing code expired", None
+
+        nid = sanitize_node_id(node_id)
+        if entry["node_id"] and entry["node_id"] != nid:
+            return False, f"Pairing code bound to node '{entry['node_id']}', not '{nid}'", None
+
+        token = self.register_node(nid)
+        self._record_ledger(
+            "hive_node_paired",
+            "info",
+            "NODE_PAIRED",
+            f"Paired node '{nid}' via single-use pairing code",
+            {"node_id": nid},
+        )
+        return True, f"Paired node {nid}", token
 
     def _record_ledger(self, event_type: str, severity: str, code: str, description: str, metadata: Dict[str, Any]) -> None:
         if self.ledger is not None:
