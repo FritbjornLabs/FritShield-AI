@@ -15,6 +15,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from sentinel_modules.fritnet_client_ai import FritnetClientAI, calculate_shannon_entropy
 from sentinel_modules.fritnet_host_hive import FritnetHostHive
+from sentinel_modules.fritnet_transport import (
+    FritnetHiveServer,
+    build_ufw_hive_commands,
+    discover_hive_host,
+    run_client_sync_cycle,
+)
 from sentinel_modules.hive_protocol import (
     ensure_node_token,
     load_node_token,
@@ -230,6 +236,49 @@ class TestFritnetTwoTierHive(unittest.TestCase):
         ledger_ok, count, ledger_msg = self.ledger.verify()
         self.assertTrue(ledger_ok, ledger_msg)
         self.assertGreaterEqual(count, 3)
+
+    def test_live_http_hive_server_discovery_sync_and_ufw_rules(self) -> None:
+        cmds = build_ufw_hive_commands(port=8790, subnets=["192.168.1.0/24"])
+        self.assertTrue(any("192.168.1.0/24" in c and "8790" in c for c in cmds))
+        self.assertTrue(any("100.64.0.0/10" in c and "8790" in c for c in cmds))
+
+        hive = FritnetHostHive(ledger=self.ledger, token_dir=self.token_dir, snapshot_path=self.snapshot_path)
+        tok = hive.register_node("laptop-02")
+        hive.enqueue_task("hash_lookup", {"hashes": ["abcd" * 16]})
+        hive.publish_rule_broadcast(
+            suspicious_hashes=["abcd" * 16],
+            blocked_indicators=[],
+            heuristic_patterns=[],
+            reason="initial_seed",
+        )
+
+        srv = FritnetHiveServer(hive, bind_host="127.0.0.1", port=0)
+        host, port = srv.start()
+        try:
+            found = discover_hive_host(port=port, candidates=[host], scan_local_subnet=False, timeout=1.0)
+            self.assertIsNotNone(found)
+            self.assertEqual(found["url"], f"http://{host}:{port}")
+
+            client = FritnetClientAI(
+                node_id="laptop-02",
+                token=tok,
+                resource_reader=lambda: {"cpu_percent": 10.0, "ram_percent": 20.0, "gpu_available": False},
+                network_reader=lambda: {
+                    "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                    "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                    "active_sockets_summary": {"listening": 1, "established": 1, "external_established": 0},
+                },
+                service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+                ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+            )
+            sync_res = run_client_sync_cycle(client, found["url"])
+            self.assertTrue(sync_res["ok"])
+            self.assertTrue(sync_res["broadcast_applied"])
+            self.assertEqual(sync_res["tasks_processed"], 1)
+            self.assertIn("abcd" * 16, client.suspicious_hashes)
+            self.assertTrue(os.path.isfile(self.snapshot_path))
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":
