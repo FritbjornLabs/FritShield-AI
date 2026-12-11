@@ -1,0 +1,447 @@
+"""
+Tier 2: Fritnet Host Hive Orchestrator (`fritnet-host-hive`).
+
+Higher-context native AI orchestrator integrated with `sentinel-stack`:
+1. Ingests signed `client_telemetry_digest` payloads from Fritnet workstations,
+   performs cross-node correlation (shared suspicious hashes, lateral movement,
+   synchronized anomalies), and publishes signed `host_rule_broadcast` updates.
+2. Orchestrates multi-target deep scanning across local/mounted host drives
+   (`NetworkSentinelEngine`), `website-sentinel` (SFTP/HTTP/TLS integrity), and
+   remote assigned client targets.
+3. Manages the bidirectional `hive_task_delegation` queue to distribute
+   non-sensitive analysis tasks to idle Fritnet clients.
+4. Logs every rule broadcast and remediation to the SHA-256 `ForensicLedger` and
+   exports a zero-touch sanitized JSON snapshot for `FritShield-HUD`.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from .hive_protocol import (
+    HIVE_SCHEMA_VERSION,
+    build_hive_task_delegation,
+    build_host_rule_broadcast,
+    ensure_node_token,
+    sanitize_node_id,
+    validate_client_telemetry_digest,
+    validate_hive_task_delegation,
+    verify_hive_payload,
+)
+from .ledger import ForensicLedger
+from .security_utils import atomic_write_json, redact_secrets_in_obj
+
+DEFAULT_HIVE_SNAPSHOT_PATH = "/run/sentinel-healer/hive_snapshot.json"
+MAX_RING_ITEMS = 100
+
+
+class FritnetHostHive:
+    """Tier-2 Host Hive Orchestrator & Cross-Node Correlator."""
+
+    def __init__(
+        self,
+        ledger: Optional[ForensicLedger] = None,
+        token_dir: Optional[str] = None,
+        snapshot_path: str = DEFAULT_HIVE_SNAPSHOT_PATH,
+        require_interactive_confirmation: bool = True,
+    ) -> None:
+        self.hostname = socket.gethostname()
+        self.ledger = ledger
+        self.token_dir = token_dir
+        self.snapshot_path = snapshot_path
+        self.require_interactive_confirmation = bool(require_interactive_confirmation)
+
+        self._node_tokens: Dict[str, str] = {}
+        self.nodes: Dict[str, Dict[str, Any]] = {}
+        self.rule_version: int = 0
+        self.suspicious_hashes: Set[str] = set()
+        self.blocked_indicators: Set[str] = set()
+        self.heuristic_patterns: Set[str] = set()
+
+        # Cross-node correlation tracking
+        self._hash_to_nodes: Dict[str, Set[str]] = {}
+        self._ip_to_nodes: Dict[str, Set[str]] = {}
+        self.correlation_alerts: List[Dict[str, Any]] = []
+        self.rule_broadcasts: List[Dict[str, Any]] = []
+        self.tasks: Dict[str, Dict[str, Any]] = {}
+        self.website_sentinel_feed: Dict[str, Any] = {"status": "idle", "targets": []}
+        self.host_drives_summary: Dict[str, Any] = {"status": "idle", "anomalies": []}
+        self.remote_targets_feed: List[Dict[str, Any]] = []
+
+    def register_node(self, node_id: str, token: Optional[str] = None) -> str:
+        """Registers a Fritnet client node and returns its `0600` HMAC token."""
+        nid = sanitize_node_id(node_id)
+        if token:
+            self._node_tokens[nid] = token
+            return token
+        if self.token_dir:
+            tok = ensure_node_token(os.path.join(self.token_dir, f"{nid}.token"))
+            self._node_tokens[nid] = tok
+            return tok
+        raise ValueError("Either token or token_dir must be provided to register a node")
+
+    def _get_node_token(self, node_id: str) -> Optional[str]:
+        nid = sanitize_node_id(node_id)
+        if nid in self._node_tokens:
+            return self._node_tokens[nid]
+        if self.token_dir:
+            path = os.path.join(self.token_dir, f"{nid}.token")
+            if os.path.isfile(path):
+                tok = ensure_node_token(path)
+                self._node_tokens[nid] = tok
+                return tok
+        return None
+
+    def _record_ledger(self, event_type: str, severity: str, code: str, description: str, metadata: Dict[str, Any]) -> None:
+        if self.ledger is not None:
+            self.ledger.append(
+                event_type=event_type,
+                severity=severity,
+                component="fritnet-host-hive",
+                code=code,
+                description=description,
+                metadata=metadata,
+            )
+
+    def ingest_client_digest(self, digest: Dict[str, Any]) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Verifies and ingests a `client_telemetry_digest`, runs cross-node correlation,
+        and returns `(ok, message, optional_host_rule_broadcast)`.
+        """
+        ok, msg = validate_client_telemetry_digest(digest)
+        if not ok:
+            return False, msg, None
+
+        nid = sanitize_node_id(digest["node_id"])
+        token = self._get_node_token(nid)
+        if not token:
+            return False, f"Unregistered node_id: {nid}", None
+        if not verify_hive_payload(digest, token):
+            self._record_ledger(
+                "hive_auth_failure",
+                "high",
+                "INVALID_DIGEST_SIGNATURE",
+                f"Rejected client_telemetry_digest with invalid HMAC from {nid}",
+                {"node_id": nid, "digest_id": digest.get("digest_id")},
+            )
+            return False, f"Invalid HMAC signature for node {nid}", None
+
+        now = time.time()
+        events = list(digest.get("filtered_events", []))
+        self.nodes[nid] = {
+            "node_id": nid,
+            "hostname": digest.get("hostname", nid),
+            "last_seen_epoch": round(now, 3),
+            "attestation_score": float(digest.get("attestation_score", 0.0)),
+            "inference_mode": digest.get("inference_mode", "deterministic_fallback"),
+            "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
+            "escalated_count": len(events),
+            "resource_metrics": dict(digest.get("resource_metrics", {})),
+            "dns_integrity": dict(digest.get("dns_integrity", {})),
+            "service_health": dict(digest.get("service_health", {})),
+        }
+
+        new_hashes: List[str] = []
+        new_ips: List[str] = []
+
+        for ev in events:
+            sha = str(ev.get("sha256", "")).lower().strip()
+            rip = str(ev.get("remote_ip", "")).strip()
+            sev = str(ev.get("severity", "low")).lower()
+            if sha:
+                nodes_set = self._hash_to_nodes.setdefault(sha, set())
+                nodes_set.add(nid)
+                if len(nodes_set) >= 2 and sha not in self.suspicious_hashes:
+                    new_hashes.append(sha)
+                    self._add_correlation_alert(
+                        "cross_node_shared_hash",
+                        "critical",
+                        f"Shared suspicious hash {sha[:16]}... detected across {len(nodes_set)} nodes",
+                        sorted(nodes_set),
+                        {"sha256": sha},
+                    )
+                elif sev == "critical" and sha not in self.suspicious_hashes:
+                    new_hashes.append(sha)
+
+            if rip:
+                ip_nodes = self._ip_to_nodes.setdefault(rip, set())
+                ip_nodes.add(nid)
+                if len(ip_nodes) >= 2 and rip not in self.blocked_indicators:
+                    new_ips.append(rip)
+                    self._add_correlation_alert(
+                        "cross_node_lateral_or_c2_ip",
+                        "high",
+                        f"Synchronized anomalous IP {rip} reported across {len(ip_nodes)} nodes",
+                        sorted(ip_nodes),
+                        {"remote_ip": rip},
+                    )
+
+        broadcast: Optional[Dict[str, Any]] = None
+        if new_hashes or new_ips:
+            broadcast = self.publish_rule_broadcast(
+                suspicious_hashes=new_hashes,
+                blocked_indicators=new_ips,
+                heuristic_patterns=[],
+                reason="cross_node_correlation",
+            )
+
+        return True, f"Ingested digest from {nid}", broadcast
+
+    def _add_correlation_alert(
+        self,
+        alert_type: str,
+        severity: str,
+        summary: str,
+        nodes: List[str],
+        metadata: Dict[str, Any],
+    ) -> None:
+        alert = {
+            "alert_id": str(uuid.uuid4()),
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "epoch": round(time.time(), 3),
+            "alert_type": alert_type,
+            "severity": severity,
+            "summary": summary,
+            "nodes": nodes,
+            "metadata": redact_secrets_in_obj(metadata),
+        }
+        self.correlation_alerts.append(alert)
+        if len(self.correlation_alerts) > MAX_RING_ITEMS:
+            self.correlation_alerts = self.correlation_alerts[-MAX_RING_ITEMS:]
+        self._record_ledger("hive_correlation", severity, alert_type.upper(), summary, alert)
+
+    def publish_rule_broadcast(
+        self,
+        *,
+        suspicious_hashes: List[str],
+        blocked_indicators: List[str],
+        heuristic_patterns: List[str],
+        reason: str,
+        target_nodes: Optional[List[str]] = None,
+        signing_node_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Publishes a new signed `host_rule_broadcast` and logs it to `ForensicLedger`."""
+        self.rule_version += 1
+        self.suspicious_hashes.update(str(h).lower().strip() for h in suspicious_hashes if h)
+        self.blocked_indicators.update(str(i).strip() for i in blocked_indicators if i)
+        self.heuristic_patterns.update(str(p).strip() for p in heuristic_patterns if p)
+
+        # If a specific signing_node_id is given, sign with its token; otherwise sign with first available or unsigned
+        tok = self._get_node_token(signing_node_id) if signing_node_id else None
+        if not tok and self._node_tokens:
+            tok = next(iter(self._node_tokens.values()))
+
+        broadcast = build_host_rule_broadcast(
+            rule_version=self.rule_version,
+            suspicious_hashes=sorted(self.suspicious_hashes),
+            blocked_indicators=sorted(self.blocked_indicators),
+            heuristic_patterns=sorted(self.heuristic_patterns),
+            reason=reason,
+            target_nodes=target_nodes,
+            token=tok,
+        )
+        self.rule_broadcasts.append(broadcast)
+        if len(self.rule_broadcasts) > MAX_RING_ITEMS:
+            self.rule_broadcasts = self.rule_broadcasts[-MAX_RING_ITEMS:]
+
+        self._record_ledger(
+            "hive_rule_broadcast",
+            "info",
+            f"RULE_V{self.rule_version}",
+            f"Published host_rule_broadcast v{self.rule_version}: {reason}",
+            {
+                "rule_version": self.rule_version,
+                "hashes_count": len(self.suspicious_hashes),
+                "indicators_count": len(self.blocked_indicators),
+                "require_interactive_confirmation": self.require_interactive_confirmation,
+            },
+        )
+        return broadcast
+
+    def sign_broadcast_for_node(self, broadcast: Dict[str, Any], node_id: str) -> Dict[str, Any]:
+        """Signs an existing rule broadcast with a specific node's `0600` token."""
+        tok = self._get_node_token(node_id)
+        if not tok:
+            raise ValueError(f"Unknown node_id: {node_id}")
+        return build_host_rule_broadcast(
+            rule_version=int(broadcast["rule_version"]),
+            suspicious_hashes=list(broadcast["suspicious_hashes"]),
+            blocked_indicators=list(broadcast["blocked_indicators"]),
+            heuristic_patterns=list(broadcast["heuristic_patterns"]),
+            reason=str(broadcast["reason"]),
+            target_nodes=list(broadcast.get("target_nodes", ["*"])),
+            token=tok,
+        )
+
+    def enqueue_task(
+        self,
+        task_type: str,
+        payload: Dict[str, Any],
+        priority: int = 5,
+        max_runtime_sec: int = 30,
+    ) -> Dict[str, Any]:
+        """Enqueues a non-sensitive task into the `hive_task_delegation` queue."""
+        task = build_hive_task_delegation(
+            task_type=task_type,
+            payload=payload,
+            priority=priority,
+            max_runtime_sec=max_runtime_sec,
+            status="queued",
+        )
+        self.tasks[task["task_id"]] = task
+        return task
+
+    def dispatch_pending_tasks(self) -> List[Dict[str, Any]]:
+        """Dispatches queued tasks to idle Fritnet clients within CPU/RAM thresholds."""
+        idle_nodes = [
+            nid for nid, info in self.nodes.items()
+            if info.get("resource_metrics", {}).get("idle_for_delegation", False)
+        ]
+        if not idle_nodes:
+            return []
+
+        dispatched: List[Dict[str, Any]] = []
+        queued = sorted(
+            (t for t in self.tasks.values() if t["status"] == "queued"),
+            key=lambda x: x.get("priority", 5),
+        )
+        for idx, task in enumerate(queued):
+            target_nid = idle_nodes[idx % len(idle_nodes)]
+            tok = self._get_node_token(target_nid)
+            signed_task = build_hive_task_delegation(
+                task_id=task["task_id"],
+                task_type=task["task_type"],
+                payload=task["payload"],
+                assigned_to=target_nid,
+                priority=task["priority"],
+                max_runtime_sec=task["max_runtime_sec"],
+                status="dispatched",
+                token=tok,
+            )
+            self.tasks[task["task_id"]] = signed_task
+            dispatched.append(signed_task)
+        return dispatched
+
+    def submit_task_result(self, task_envelope: Dict[str, Any]) -> Tuple[bool, str]:
+        """Processes a completed/rejected `hive_task_delegation` envelope from a client."""
+        ok, msg = validate_hive_task_delegation(task_envelope)
+        if not ok:
+            return False, msg
+        tid = task_envelope["task_id"]
+        if tid not in self.tasks:
+            return False, f"Unknown task_id: {tid}"
+        nid = task_envelope.get("assigned_to", "")
+        tok = self._get_node_token(nid) if nid else None
+        if tok and task_envelope.get("signature") and not verify_hive_payload(task_envelope, tok):
+            return False, "Invalid task result signature"
+
+        if task_envelope["status"] == "rejected":
+            # Re-queue so another idle client can pick it up
+            requeued = build_hive_task_delegation(
+                task_id=tid,
+                task_type=task_envelope["task_type"],
+                payload=task_envelope["payload"],
+                priority=task_envelope["priority"],
+                max_runtime_sec=task_envelope["max_runtime_sec"],
+                status="queued",
+            )
+            self.tasks[tid] = requeued
+            return True, f"Task {tid} rejected by {nid}; re-queued"
+
+        self.tasks[tid] = dict(task_envelope)
+        return True, f"Task {tid} recorded with status={task_envelope['status']}"
+
+    def run_host_drive_scan(self, network_sentinel: Any) -> Dict[str, Any]:
+        """Integrates `NetworkSentinelEngine` deep/fast scans into the Host Hive."""
+        if network_sentinel is None or not hasattr(network_sentinel, "run_cycle"):
+            self.host_drives_summary = {"status": "unavailable", "anomalies": []}
+            return self.host_drives_summary
+        result = network_sentinel.run_cycle()
+        self.host_drives_summary = redact_secrets_in_obj({
+            "status": "scanned",
+            "scanned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "result": result,
+        })
+        return self.host_drives_summary
+
+    def ingest_website_sentinel_feed(self, feed: Dict[str, Any]) -> None:
+        """Records latest `website-sentinel` SFTP/HTTP/TLS integrity scan feed."""
+        self.website_sentinel_feed = redact_secrets_in_obj(dict(feed or {}))
+
+    def audit_remote_targets(
+        self,
+        targets: List[Dict[str, Any]],
+        checker: Optional[Callable[[str, int], Tuple[bool, str]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Polls remote WAN / assigned client targets for reachability and TLS posture."""
+        results: List[Dict[str, Any]] = []
+        for target in targets or []:
+            host = str(target.get("host", "")).strip()
+            port = int(target.get("port", 443))
+            name = str(target.get("name", host))
+            if not host:
+                continue
+            if checker is not None:
+                ok, detail = checker(host, port)
+            else:
+                try:
+                    with socket.create_connection((host, port), timeout=5):
+                        ok, detail = True, "reachable"
+                except OSError as exc:
+                    ok, detail = False, str(exc)
+            results.append({
+                "name": name,
+                "host": host,
+                "port": port,
+                "reachable": bool(ok),
+                "detail": detail,
+                "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+        self.remote_targets_feed = results
+        return results
+
+    def build_hud_snapshot(self) -> Dict[str, Any]:
+        """Builds a sanitized zero-touch telemetry snapshot for `FritShield-HUD`."""
+        task_counts = {"queued": 0, "dispatched": 0, "completed": 0, "failed": 0}
+        for t in self.tasks.values():
+            st = t.get("status", "queued")
+            if st in task_counts:
+                task_counts[st] += 1
+
+        snapshot = {
+            "schema_version": HIVE_SCHEMA_VERSION,
+            "collected_at": round(time.time(), 3),
+            "host": self.hostname,
+            "rule_version": self.rule_version,
+            "connected_nodes": list(self.nodes.values()),
+            "node_count": len(self.nodes),
+            "correlation_alerts": self.correlation_alerts[-20:],
+            "recent_broadcasts": [
+                {
+                    "broadcast_id": b.get("broadcast_id"),
+                    "rule_version": b.get("rule_version"),
+                    "reason": b.get("reason"),
+                    "timestamp": b.get("timestamp"),
+                    "hashes_count": len(b.get("suspicious_hashes", [])),
+                    "indicators_count": len(b.get("blocked_indicators", [])),
+                }
+                for b in self.rule_broadcasts[-10:]
+            ],
+            "delegation_queue": task_counts,
+            "website_sentinel": self.website_sentinel_feed,
+            "host_drives": self.host_drives_summary,
+            "remote_targets": self.remote_targets_feed,
+            "ledger_tip": self.ledger.get_tip_checkpoint() if self.ledger else None,
+        }
+        return redact_secrets_in_obj(snapshot)
+
+    def export_hud_snapshot(self, snapshot_path: Optional[str] = None) -> str:
+        """Atomically writes the sanitized hive snapshot for `FritShield-HUD`."""
+        target = snapshot_path or self.snapshot_path
+        snapshot = self.build_hud_snapshot()
+        atomic_write_json(target, snapshot, mode=0o644)
+        return target
