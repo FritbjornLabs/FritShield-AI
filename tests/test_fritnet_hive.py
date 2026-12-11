@@ -19,6 +19,7 @@ from sentinel_modules.fritnet_transport import (
     FritnetHiveServer,
     build_ufw_hive_commands,
     discover_hive_host,
+    pair_with_hive_host,
     run_client_sync_cycle,
 )
 from sentinel_modules.hive_protocol import (
@@ -277,6 +278,40 @@ class TestFritnetTwoTierHive(unittest.TestCase):
             self.assertEqual(sync_res["tasks_processed"], 1)
             self.assertIn("abcd" * 16, client.suspicious_hashes)
             self.assertTrue(os.path.isfile(self.snapshot_path))
+        finally:
+            srv.stop()
+
+    def test_single_use_pairing_and_replay_rejection(self) -> None:
+        hive = FritnetHostHive(ledger=self.ledger, token_dir=self.token_dir, snapshot_path=self.snapshot_path)
+        code = hive.create_pairing_code(ttl_sec=120)
+        srv = FritnetHiveServer(hive, bind_host="127.0.0.1", port=0)
+        host, port = srv.start()
+        try:
+            url = f"http://{host}:{port}"
+            client_tok_path = os.path.join(self.tmpdir.name, "laptop_03.token")
+            tok = pair_with_hive_host(url, code, "laptop-03", client_tok_path)
+            self.assertGreaterEqual(len(tok), 64)
+            self.assertEqual(stat.S_IMODE(os.stat(client_tok_path).st_mode), 0o600)
+
+            # Replay of the same single-use code must fail (401)
+            with self.assertRaises(Exception):
+                pair_with_hive_host(url, code, "laptop-04", os.path.join(self.tmpdir.name, "laptop_04.token"))
+
+            # Paired client can immediately sync without scp
+            client = FritnetClientAI(
+                node_id="laptop-03",
+                token_path=client_tok_path,
+                resource_reader=lambda: {"cpu_percent": 10.0, "ram_percent": 20.0, "gpu_available": False},
+                network_reader=lambda: {
+                    "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                    "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                    "active_sockets_summary": {"listening": 1, "established": 0, "external_established": 0},
+                },
+                service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+                ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+            )
+            sync_res = run_client_sync_cycle(client, url)
+            self.assertTrue(sync_res["ok"])
         finally:
             srv.stop()
 
