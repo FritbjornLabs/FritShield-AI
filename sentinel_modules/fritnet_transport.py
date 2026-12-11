@@ -301,6 +301,13 @@ class FritnetHiveServer:
                         latest = hive.rule_broadcasts[-1]
                         signed_bcast = hive.sign_broadcast_for_node(latest, nid)
                     hive.export_hud_snapshot()
+                    node_info = hive.nodes.get(nid, {})
+                    print(
+                        f"[fritnet-host-hive] [HANDSHAKE] node={nid} score={node_info.get('attestation_score')} "
+                        f"mode={node_info.get('inference_mode')} escalated={node_info.get('escalated_count', 0)} "
+                        f"filtered={node_info.get('noise_filtered_count', 0)}",
+                        flush=True,
+                    )
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -339,7 +346,26 @@ class FritnetHiveServer:
                         self._send_json(status, {"ok": False, "error": msg})
                         return
                     hive.export_hud_snapshot()
+                    print(
+                        f"[fritnet-host-hive] [TASK] {msg}",
+                        flush=True,
+                    )
                     self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
+                    return
+
+                if self.path == "/hive/v1/cloud_escalate":
+                    ok, msg, record = hive.handle_cloud_escalation(body)
+                    if not ok or not record:
+                        status = HTTPStatus.UNAUTHORIZED if "unauthorized" in msg.lower() else HTTPStatus.BAD_REQUEST
+                        self._send_json(status, {"ok": False, "error": msg})
+                        return
+                    hive.export_hud_snapshot()
+                    print(
+                        f"[fritnet-host-hive] [CLOUD_PROXY] node={record.get('node_id')} "
+                        f"verdict={(record.get('verdict') or {}).get('verdict')}",
+                        flush=True,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "escalation": record})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -418,12 +444,14 @@ def run_client_sync_cycle(
     host_url: str,
     raw_events: Optional[List[Dict[str, Any]]] = None,
     timeout: int = 10,
+    escalate_to_host: bool = True,
 ) -> Dict[str, Any]:
     """
     Executes one full Tier-1 <-> Tier-2 sync cycle over HTTP:
     1. Prepares signed `client_telemetry_digest` (Ollama or deterministic fallback)
     2. Sends handshake to Host `/hive/v1/handshake` and applies any returned `host_rule_broadcast`
-    3. Polls `/hive/v1/tasks/poll`, executes any delegated tasks, and posts `/hive/v1/tasks/result`
+    3. Proxies any high/critical escalated anomalies to Host `/hive/v1/cloud_escalate`
+    4. Polls `/hive/v1/tasks/poll`, executes any delegated tasks, and posts `/hive/v1/tasks/result`
     """
     base = host_url.rstrip("/")
     digest = client.prepare_connection_handshake(raw_events=raw_events)
@@ -433,6 +461,21 @@ def run_client_sync_cycle(
     bcast_applied = False
     if isinstance(bcast, dict):
         bcast_applied, _ = client.apply_host_rule_broadcast(bcast)
+
+    escalations_sent = 0
+    if escalate_to_host:
+        for ev in digest.get("filtered_events", [])[:3]:
+            if ev.get("severity") in ("high", "critical"):
+                try:
+                    client.request_host_cloud_escalation(
+                        base,
+                        anomaly_summary=f"{ev.get('type')}: {ev.get('path') or ev.get('remote_ip') or 'anomaly'}",
+                        context_payload=ev,
+                        severity=str(ev.get("severity", "high")),
+                    )
+                    escalations_sent += 1
+                except Exception:
+                    pass
 
     poll_req = sign_hive_payload(
         {"node_id": client.node_id, "epoch": round(time.time(), 3)},
@@ -450,5 +493,6 @@ def run_client_sync_cycle(
         "attestation_score": digest.get("attestation_score"),
         "inference_mode": digest.get("inference_mode"),
         "broadcast_applied": bcast_applied,
+        "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
     }

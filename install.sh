@@ -155,6 +155,9 @@ if isinstance(pg.get("allowed_processes"), list):
 if "blocked_listening_ports" not in pg:
     pg["blocked_listening_ports"] = []
     changed = True
+if isinstance(pg.get("allowed_listening_ports"), list) and 8790 not in pg["allowed_listening_ports"]:
+    pg["allowed_listening_ports"].append(8790)
+    changed = True
 
 # Upgrade AI Advisor timeout, context budget, & low-VRAM Ollama model so packaged skills + structured JSON never truncate/timeout
 ai_cfg = live.setdefault("ai_advisor", {})

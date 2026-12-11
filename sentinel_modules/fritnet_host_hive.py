@@ -17,13 +17,16 @@ Higher-context native AI orchestrator integrated with `sentinel-stack`:
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import secrets
 import socket
 import time
+import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from .fritnet_client_ai import FritnetClientAI
 from .hive_protocol import (
     HIVE_SCHEMA_VERSION,
     build_hive_task_delegation,
@@ -31,11 +34,12 @@ from .hive_protocol import (
     ensure_node_token,
     sanitize_node_id,
     validate_client_telemetry_digest,
+    validate_cloud_escalation_request,
     validate_hive_task_delegation,
     verify_hive_payload,
 )
 from .ledger import ForensicLedger
-from .security_utils import atomic_write_json, redact_secrets_in_obj
+from .security_utils import atomic_write_json, parse_strict_json_object, redact_secrets_in_obj, wrap_untrusted_logs
 
 DEFAULT_HIVE_SNAPSHOT_PATH = "/run/sentinel-healer/hive_snapshot.json"
 MAX_RING_ITEMS = 100
@@ -73,6 +77,8 @@ class FritnetHostHive:
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.website_sentinel_feed: Dict[str, Any] = {"status": "idle", "targets": []}
         self.host_drives_summary: Dict[str, Any] = {"status": "idle", "anomalies": []}
+        self.clam_scan_summary: Dict[str, Any] = {"status": "idle", "infected": []}
+        self.cloud_escalations: List[Dict[str, Any]] = []
         self.remote_targets_feed: List[Dict[str, Any]] = []
 
     def register_node(self, node_id: str, token: Optional[str] = None) -> str:
@@ -420,6 +426,121 @@ class FritnetHostHive:
         """Records latest `website-sentinel` SFTP/HTTP/TLS integrity scan feed."""
         self.website_sentinel_feed = redact_secrets_in_obj(dict(feed or {}))
 
+    def run_host_clam_scan(
+        self,
+        paths: Optional[List[str]] = None,
+        runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Runs a Host ClamAV scan across target paths and logs any detections."""
+        res = FritnetClientAI.run_clam_scan(paths or ["/tmp", "/var/tmp", "/dev/shm"], runner=runner)
+        res["scanned_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.clam_scan_summary = redact_secrets_in_obj(res)
+        if res.get("status") == "infected":
+            self._record_ledger(
+                "hive_clam_detection",
+                "critical",
+                "CLAM_INFECTED",
+                f"Host ClamAV scan detected {len(res.get('infected', []))} infected file(s)",
+                self.clam_scan_summary,
+            )
+        return self.clam_scan_summary
+
+    def handle_cloud_escalation(
+        self,
+        request_payload: Dict[str, Any],
+        advisor_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Handles a client's `cloud_escalation_request` on the Host so clients never
+        call cloud APIs directly. Evaluates via Host Ollama (`gemma4-smart`) or
+        injected `advisor_fn`, logs to `ForensicLedger`, and returns the verdict.
+        """
+        ok, msg = validate_cloud_escalation_request(request_payload)
+        if not ok:
+            return False, msg, None
+        nid = sanitize_node_id(request_payload["node_id"])
+        tok = self._get_node_token(nid)
+        if not tok or not verify_hive_payload(request_payload, tok):
+            return False, f"Unauthorized cloud escalation request from {nid}", None
+
+        verdict: Dict[str, Any]
+        if advisor_fn is not None:
+            verdict = dict(advisor_fn(request_payload))
+        else:
+            verdict = self._query_host_ollama_escalation(request_payload)
+
+        record = redact_secrets_in_obj({
+            "request_id": request_payload["request_id"],
+            "node_id": nid,
+            "severity": request_payload["severity"],
+            "anomaly_summary": request_payload["anomaly_summary"],
+            "verdict": verdict,
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        })
+        self.cloud_escalations.append(record)
+        if len(self.cloud_escalations) > MAX_RING_ITEMS:
+            self.cloud_escalations = self.cloud_escalations[-MAX_RING_ITEMS:]
+
+        self._record_ledger(
+            "hive_cloud_escalation",
+            request_payload.get("severity", "high"),
+            "HOST_CLOUD_PROXY",
+            f"Proxied AI escalation for {nid}: {request_payload['anomaly_summary'][:120]}",
+            record,
+        )
+        return True, "ok", record
+
+    @staticmethod
+    def _query_host_ollama_escalation(request_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Evaluates a client escalation using the Host's local `gemma4-smart` Ollama endpoint."""
+        framed = wrap_untrusted_logs(
+            json.dumps({
+                "node_id": request_payload.get("node_id"),
+                "severity": request_payload.get("severity"),
+                "summary": request_payload.get("anomaly_summary"),
+                "context": request_payload.get("context_payload"),
+            }, sort_keys=True),
+            max_chars=2400,
+        )
+        body = {
+            "model": "gemma4-smart",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are Fritnet Host Hive Tier-2 AI. Triage the client escalation. "
+                        "Respond ONLY with JSON: {\"verdict\": \"benign|suspicious|malicious\", \"recommended_action\": \"...\", \"confidence\": 0.0}."
+                    ),
+                },
+                {"role": "user", "content": framed},
+            ],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1},
+        }
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/chat",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else ""
+            parsed = parse_strict_json_object(content) if isinstance(content, str) else None
+            if parsed:
+                parsed["provider"] = "host_ollama_gemma4_smart"
+                return parsed
+        except Exception:
+            pass
+        return {
+            "verdict": "suspicious" if request_payload.get("severity") in ("high", "critical") else "review",
+            "recommended_action": "quarantine_or_review_on_host",
+            "confidence": 0.6,
+            "provider": "host_deterministic_fallback",
+        }
+
     def audit_remote_targets(
         self,
         targets: List[Dict[str, Any]],
@@ -482,6 +603,8 @@ class FritnetHostHive:
             "delegation_queue": task_counts,
             "website_sentinel": self.website_sentinel_feed,
             "host_drives": self.host_drives_summary,
+            "clam_scan": self.clam_scan_summary,
+            "cloud_escalations": self.cloud_escalations[-10:],
             "remote_targets": self.remote_targets_feed,
             "ledger_tip": self.ledger.get_tip_checkpoint() if self.ledger else None,
         }
