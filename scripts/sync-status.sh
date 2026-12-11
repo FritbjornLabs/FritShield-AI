@@ -82,8 +82,10 @@ check_file_match() {
 
 check_file_match "sentinel-healer binary" "${REPO_DIR}/self_healer.py" "/usr/local/bin/sentinel-healer" 1
 check_file_match "agent_hands.py"         "${REPO_DIR}/agent_hands.py" "/opt/sentinel-healer/agent_hands.py" 0
+check_file_match "fritnet_hive.py"        "${REPO_DIR}/fritnet_hive.py" "/opt/sentinel-healer/fritnet_hive.py" 0
 check_file_match "agent_hands.ts bridge"  "${REPO_DIR}/opencode/tools/agent_hands.ts" "${HOME}/.config/opencode/tools/agent_hands.ts" 0
 check_file_match "systemd unit"           "${REPO_DIR}/systemd/sentinel-healer.service" "/etc/systemd/system/sentinel-healer.service" 0
+check_file_match "hive systemd unit"      "${REPO_DIR}/systemd/fritnet-host-hive.service" "/etc/systemd/system/fritnet-host-hive.service" 0
 check_file_match "AGENTS.md"              "${REPO_DIR}/AGENTS.md" "${HOME}/AGENTS.md" 0
 
 if [ -d /opt/sentinel-healer/sentinel_modules ]; then
