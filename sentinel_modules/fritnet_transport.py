@@ -271,6 +271,22 @@ class FritnetHiveServer:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
                     return
 
+                if self.path == "/hive/v1/pair":
+                    pair_code = str(body.get("pair_code", "")).strip()
+                    nid_raw = str(body.get("node_id", "")).strip()
+                    try:
+                        nid = sanitize_node_id(nid_raw)
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_node_id"})
+                        return
+                    ok, msg, tok = hive.redeem_pairing_code(pair_code, nid)
+                    if not ok or not tok:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": msg})
+                        return
+                    hive.export_hud_snapshot()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "node_id": nid, "token": tok, "message": msg})
+                    return
+
                 if self.path == "/hive/v1/handshake":
                     ok, msg, broadcast = hive.ingest_client_digest(body)
                     if not ok:
@@ -353,6 +369,48 @@ def _post_hive_json(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dic
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def pair_with_hive_host(
+    host_url: str,
+    pair_code: str,
+    node_id: str,
+    token_path: str,
+    timeout: int = 10,
+) -> str:
+    """
+    Redeems a single-use pairing code with the Fritnet Host and atomically
+    stores the resulting `0600` HMAC token at `token_path` (rejecting symlinks).
+    """
+    if os.path.islink(token_path):
+        raise ValueError(f"Refusing symlink token path: {token_path}")
+    nid = sanitize_node_id(node_id)
+    base = host_url.rstrip("/")
+    resp = _post_hive_json(
+        f"{base}/hive/v1/pair",
+        {"pair_code": pair_code.strip(), "node_id": nid},
+        timeout=timeout,
+    )
+    token = resp.get("token")
+    if not resp.get("ok") or not isinstance(token, str) or len(token) < 32:
+        raise ValueError(resp.get("error", "Pairing failed"))
+
+    parent = os.path.dirname(os.path.abspath(token_path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(token_path, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token.strip() + "\n")
+            f.flush()
+    except Exception:
+        raise
+    return token.strip()
 
 
 def run_client_sync_cycle(

@@ -36,6 +36,7 @@ from sentinel_modules.fritnet_transport import (
     FritnetHiveServer,
     configure_local_hive_network,
     discover_hive_host,
+    pair_with_hive_host,
     run_client_sync_cycle,
 )
 from sentinel_modules.hive_protocol import DEFAULT_NODE_TOKEN_DIR, sanitize_node_id
@@ -53,6 +54,8 @@ def main() -> int:
     p_host.add_argument("--snapshot-path", default=DEFAULT_HIVE_SNAPSHOT_PATH)
     p_host.add_argument("--ledger-path", default="/var/lib/sentinel-healer/forensic_ledger.jsonl")
     p_host.add_argument("--register-node", action="append", default=[], help="Pre-register a client node_id")
+    p_host.add_argument("--pair", action="store_true", help="Print a single-use pairing code for a new client")
+    p_host.add_argument("--pair-ttl", type=int, default=300, help="Pairing code TTL in seconds (default: 300)")
     p_host.add_argument("--configure-network", action="store_true", help="Apply LAN/VPN UFW rule via pkexec")
 
     p_client = sub.add_parser("client", help="Run Tier-1 Fritnet Client AI edge agent")
@@ -60,6 +63,7 @@ def main() -> int:
     p_client.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
     p_client.add_argument("--node-id", default=sanitize_node_id(socket.gethostname()))
     p_client.add_argument("--token-path", default=os.path.expanduser("~/.config/fritshield-net/node.token"))
+    p_client.add_argument("--pair", default="", help="Single-use pairing code from Host (zero-scp enrollment)")
     p_client.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
     p_client.add_argument("--ollama-model", default="gemma4-fast")
     p_client.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
@@ -98,6 +102,10 @@ def main() -> int:
         for nid in args.register_node:
             tok = hive.register_node(nid)
             print(f"[hive] Registered node '{sanitize_node_id(nid)}' (token file: {os.path.join(args.token_dir, sanitize_node_id(nid) + '.token')}, len={len(tok)})")
+        if args.pair:
+            code = hive.create_pairing_code(ttl_sec=args.pair_ttl)
+            print(f"[hive] Single-use pairing code (valid {args.pair_ttl}s): {code}")
+            print(f"[hive] On your laptop, run: python3 ~/sentinel-stack/fritnet_hive.py client --pair {code}")
         hive.export_hud_snapshot()
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
         host, port = srv.start()
@@ -126,6 +134,10 @@ def main() -> int:
                 return 1
             host_url = found["url"]
             print(f"[fritnet-client-ai] Auto-discovered Host at {host_url}")
+
+        if args.pair:
+            pair_with_hive_host(host_url, args.pair, args.node_id, args.token_path)
+            print(f"[fritnet-client-ai] Paired node '{args.node_id}' and saved 0600 token to {args.token_path}")
 
         client = FritnetClientAI(
             node_id=args.node_id,
