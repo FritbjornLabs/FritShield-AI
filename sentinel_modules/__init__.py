@@ -43,4 +43,7 @@ __all__ = [
     "build_local_advisor_skill_block",
     "build_web_forensic_skill_block",
     "harden_process_memory_dumpable",
+    "FritnetClientAI",
+    "FritnetHostHive",
+    "HIVE_SCHEMA_VERSION",
 ]
