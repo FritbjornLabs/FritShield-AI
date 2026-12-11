@@ -109,7 +109,7 @@ def main() -> int:
         hive.export_hud_snapshot()
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
         host, port = srv.start()
-        print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})")
+        print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})", flush=True)
         stop = False
 
         def _sig(*_a):
@@ -118,7 +118,23 @@ def main() -> int:
 
         signal.signal(signal.SIGINT, _sig)
         signal.signal(signal.SIGTERM, _sig)
+        last_maint = 0.0
         while not stop:
+            now = time.time()
+            if now - last_maint >= 600.0:
+                last_maint = now
+                clam_res = hive.run_host_clam_scan(["/tmp", "/var/tmp", "/dev/shm"])
+                print(f"[fritnet-host-hive] [CLAM] status={clam_res.get('status')} infected={len(clam_res.get('infected', []))}", flush=True)
+                ws_state = REPO_ROOT / "website-sentinel-agent" / "audit_state.json"
+                if ws_state.is_file():
+                    try:
+                        with open(ws_state, "r", encoding="utf-8") as wf:
+                            hive.ingest_website_sentinel_feed({"status": "active", "audit_state": json.load(wf)})
+                    except Exception:
+                        pass
+                if hive.nodes and not any(t.get("status") in ("queued", "dispatched") for t in hive.tasks.values()):
+                    hive.enqueue_task("clam_scan", {"paths": ["/tmp", "/var/tmp", "/dev/shm"]})
+                hive.export_hud_snapshot()
             time.sleep(0.5)
         srv.stop()
         return 0
@@ -146,8 +162,9 @@ def main() -> int:
             ollama_model=args.ollama_model,
         )
         while True:
-            res = run_client_sync_cycle(client, host_url)
-            print(json.dumps(res))
+            live_events = client.collect_live_events()
+            res = run_client_sync_cycle(client, host_url, raw_events=live_events)
+            print(json.dumps(res), flush=True)
             if args.once:
                 break
             time.sleep(max(5, args.interval))

@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .hive_protocol import (
     build_client_telemetry_digest,
+    build_cloud_escalation_request,
     build_hive_task_delegation,
     ensure_node_token,
     sanitize_node_id,
@@ -246,6 +247,108 @@ class FritnetClientAI:
             except Exception:
                 services[unit] = "unknown"
         return services
+
+    def collect_live_events(self, temp_dirs: Tuple[str, ...] = SUSPICIOUS_TEMP_PREFIXES) -> List[Dict[str, Any]]:
+        """
+        Collects real workstation events (temp-dir scripts/binaries, external sockets,
+        and recent warning/error journal entries) for local noise filtering & triage.
+        """
+        events: List[Dict[str, Any]] = []
+
+        # 1. Inspect temp directories for unsigned scripts or high-entropy binaries
+        for d in temp_dirs:
+            if not os.path.isdir(d):
+                continue
+            try:
+                for entry in os.scandir(d):
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    fpath = entry.path
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
+                            continue
+                        with open(fpath, "rb") as fh:
+                            data = fh.read(65536)
+                        sha = hashlib.sha256(data).hexdigest() if st.st_size <= 65536 else ""
+                        ent = calculate_shannon_entropy(data)
+                        events.append({
+                            "type": "file",
+                            "path": fpath,
+                            "sha256": sha,
+                            "entropy": ent,
+                            "signed": False if fpath.endswith(UNSIGNED_SCRIPT_EXTS) else None,
+                            "severity": "low",
+                        })
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+
+        # 2. Check recent warning+ journal entries for OS/security signals
+        try:
+            out = subprocess.check_output(
+                ["journalctl", "-p", "warning..emerg", "-n", "15", "--no-pager", "-o", "cat"],
+                text=True,
+                timeout=3,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                ln = line.strip()
+                if not ln:
+                    continue
+                low = ln.lower()
+                if any(k in low for k in ("unauthorized", "failed password", "authentication failure", "segfault", "audit")):
+                    events.append({
+                        "type": "journal",
+                        "path": "",
+                        "reason": redact_secrets(ln[:200]),
+                        "severity": "medium",
+                    })
+                else:
+                    events.append({"type": "journal", "path": "/var/log/journal", "severity": "low"})
+        except Exception:
+            pass
+
+        return events
+
+    @staticmethod
+    def run_clam_scan(
+        paths: List[str],
+        runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Runs a lightweight ClamAV scan (`clamdscan` or `clamscan`) on target paths."""
+        clean_paths = [str(p).strip() for p in (paths or []) if str(p).strip() and os.path.exists(str(p).strip())]
+        if not clean_paths:
+            return {"status": "skipped", "reason": "no_existing_paths", "infected": []}
+
+        scanner = None
+        for candidate in ("clamdscan", "clamscan"):
+            if runner is not None or subprocess.run(["which", candidate], capture_output=True).returncode == 0:
+                scanner = candidate
+                break
+        if not scanner:
+            return {"status": "unavailable", "reason": "clamav_not_installed", "infected": []}
+
+        cmd = [scanner, "--no-summary", "--infected", *clean_paths[:10]]
+        if runner is not None:
+            rc, stdout, stderr = runner(cmd)
+        else:
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                rc, stdout, stderr = res.returncode, res.stdout, res.stderr
+            except Exception as exc:
+                return {"status": "error", "error": str(exc), "infected": []}
+
+        infected = [ln.strip() for ln in (stdout or "").splitlines() if "FOUND" in ln]
+        status = "clean" if rc == 0 else ("infected" if rc == 1 else "error")
+        return {
+            "status": status,
+            "scanner": scanner,
+            "scanned_paths": clean_paths[:10],
+            "infected": infected,
+            "detail": (stderr or "").strip()[:240],
+        }
 
     def triage_local_events(self, raw_events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         """
@@ -509,6 +612,11 @@ class FritnetClientAI:
                         result = {"host": host, "port": port, "reachable": True, "peer": str(sock.getpeername())}
                 except OSError as exc:
                     result = {"host": host, "port": port, "reachable": False, "error": str(exc)}
+        elif ttype == "clam_scan":
+            scan_paths = list(payload.get("paths") or ["/tmp", "/var/tmp", "/dev/shm"])
+            result = self.run_clam_scan(scan_paths)
+            if result.get("status") == "infected":
+                status = "completed"
         elif ttype == "log_chunk_summary":
             chunk = str(payload.get("log_chunk", ""))
             framed = wrap_untrusted_logs(chunk, max_chars=2000)
@@ -532,3 +640,31 @@ class FritnetClientAI:
             result=result,
             token=self.token or None,
         )
+
+    def request_host_cloud_escalation(
+        self,
+        host_url: str,
+        anomaly_summary: str,
+        context_payload: Dict[str, Any],
+        severity: str = "high",
+        timeout: int = 30,
+    ) -> Dict[str, Any]:
+        """
+        Proxies a client's ambiguous/critical anomaly to the Fritnet Host Hive
+        (`/hive/v1/cloud_escalate`) so client machines never call cloud APIs directly.
+        """
+        req_payload = build_cloud_escalation_request(
+            node_id=self.node_id,
+            anomaly_summary=anomaly_summary,
+            context_payload=context_payload,
+            severity=severity,
+            token=self.token or None,
+        )
+        req = urllib.request.Request(
+            f"{host_url.rstrip('/')}/hive/v1/cloud_escalate",
+            data=json.dumps(req_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
