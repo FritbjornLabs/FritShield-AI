@@ -26,7 +26,7 @@ HIVE_SCHEMA_VERSION = "1.0"
 DEFAULT_NODE_TOKEN_DIR = "/etc/sentinel-healer/hive_tokens"
 MAX_DIGEST_EVENTS = 200
 ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback"})
-ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary"})
+ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan"})
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
 
 
@@ -317,4 +317,45 @@ def validate_hive_task_delegation(payload: Dict[str, Any]) -> Tuple[bool, str]:
         return False, f"Unsupported task_type: {payload.get('task_type')!r}"
     if payload.get("status") not in ALLOWED_TASK_STATUSES:
         return False, f"Unsupported status: {payload.get('status')!r}"
+    return True, "ok"
+
+
+def build_cloud_escalation_request(
+    *,
+    node_id: str,
+    anomaly_summary: str,
+    context_payload: Dict[str, Any],
+    severity: str = "high",
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds (and optionally signs) a client-to-host cloud AI escalation proxy request."""
+    now = time.time()
+    req: Dict[str, Any] = {
+        "schema_type": "cloud_escalation_request",
+        "schema_version": HIVE_SCHEMA_VERSION,
+        "request_id": str(uuid.uuid4()),
+        "node_id": sanitize_node_id(node_id),
+        "timestamp": _utc_iso(now),
+        "epoch": round(now, 3),
+        "severity": str(severity).lower(),
+        "anomaly_summary": str(anomaly_summary)[:512],
+        "context_payload": dict(context_payload or {}),
+    }
+    req = redact_secrets_in_obj(req)
+    if token:
+        return sign_hive_payload(req, token)
+    return req
+
+
+def validate_cloud_escalation_request(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    """Validates structural integrity of `cloud_escalation_request`."""
+    if not isinstance(payload, dict):
+        return False, "Request must be a JSON object"
+    if payload.get("schema_type") != "cloud_escalation_request":
+        return False, "Invalid schema_type"
+    if payload.get("schema_version") != HIVE_SCHEMA_VERSION:
+        return False, f"Unsupported schema_version: {payload.get('schema_version')!r}"
+    for key in ("request_id", "node_id", "timestamp", "epoch", "severity", "anomaly_summary", "context_payload"):
+        if key not in payload:
+            return False, f"Missing required field: {key}"
     return True, "ok"

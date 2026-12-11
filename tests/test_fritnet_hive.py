@@ -315,6 +315,53 @@ class TestFritnetTwoTierHive(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_clam_scan_and_host_cloud_escalation_proxy(self) -> None:
+        hive = FritnetHostHive(ledger=self.ledger, token_dir=self.token_dir, snapshot_path=self.snapshot_path)
+        tok = hive.register_node("ws-team")
+
+        # 1. Host ClamAV scan (mocked runner)
+        clam_res = hive.run_host_clam_scan(["/tmp"], runner=lambda cmd: (1, "/tmp/eicar.txt: Eicar-Signature FOUND\n", ""))
+        self.assertEqual(clam_res["status"], "infected")
+        self.assertEqual(len(clam_res["infected"]), 1)
+
+        # 2. Client proxies cloud escalation to Host over HTTP
+        hive._query_host_ollama_escalation = lambda req_p: {
+            "verdict": "suspicious",
+            "recommended_action": "quarantine",
+            "confidence": 0.92,
+            "provider": "host_ollama_gemma4_smart",
+        }
+        srv = FritnetHiveServer(hive, bind_host="127.0.0.1", port=0)
+        host, port = srv.start()
+        try:
+            url = f"http://{host}:{port}"
+            client = FritnetClientAI(
+                node_id="ws-team",
+                token=tok,
+                resource_reader=lambda: {"cpu_percent": 20.0, "ram_percent": 30.0, "gpu_available": False},
+                network_reader=lambda: {
+                    "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                    "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                    "active_sockets_summary": {"listening": 1, "established": 0, "external_established": 0},
+                },
+                service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+                ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+            )
+            esc = client.request_host_cloud_escalation(
+                url,
+                anomaly_summary="unsigned_temp_script: /tmp/bad.sh",
+                context_payload={"path": "/tmp/bad.sh", "severity": "high"},
+                severity="high",
+            )
+            self.assertTrue(esc["ok"])
+            self.assertEqual(esc["escalation"]["node_id"], "ws-team")
+            self.assertIn("verdict", esc["escalation"]["verdict"])
+            snap = hive.build_hud_snapshot()
+            self.assertEqual(snap["clam_scan"]["status"], "infected")
+            self.assertEqual(len(snap["cloud_escalations"]), 1)
+        finally:
+            srv.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
