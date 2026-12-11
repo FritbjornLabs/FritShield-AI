@@ -1,0 +1,15 @@
+[Unit]
+Description=Fritnet Tier-1 Client Edge Sentinel & Handshake Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/sentinel-stack/fritnet_hive.py client --interval 30
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

@@ -397,8 +397,21 @@ if removed:
 PY
 fi
 
-# Install hardened systemd unit BEFORE refreshing baseline/vault so FIM vaults the new unit instead of reverting it
+# Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
+install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
+mkdir -p /etc/sentinel-healer/hive_tokens
+chmod 700 /etc/sentinel-healer/hive_tokens
+if [ -d "${TARGET_HOME}/.config/fritshield-net/hive_tokens" ]; then
+    for tok_file in "${TARGET_HOME}/.config/fritshield-net/hive_tokens"/*.token; do
+        [ -f "$tok_file" ] || continue
+        tok_base="$(basename "$tok_file")"
+        if [ ! -f "/etc/sentinel-healer/hive_tokens/${tok_base}" ]; then
+            install -m 600 "$tok_file" "/etc/sentinel-healer/hive_tokens/${tok_base}"
+        fi
+    done
+fi
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
+install -m 644 "${SCRIPT_DIR}/systemd/fritnet-host-hive.service" /etc/systemd/system/fritnet-host-hive.service
 systemctl daemon-reload
 
 # Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly installed units & watched globs are vaulted cleanly
@@ -406,5 +419,7 @@ systemctl daemon-reload
 
 systemctl enable sentinel-healer.service
 systemctl restart sentinel-healer.service
+systemctl enable fritnet-host-hive.service
+systemctl restart fritnet-host-hive.service
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."
 echo "Configure off-box alerts (Telegram/Webhook/ntfy/Syslog) or GEMINI_API_KEY in /etc/sentinel-healer/.env, then test with: sudo sentinel-healer test-alert"
