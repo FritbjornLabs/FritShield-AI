@@ -45,5 +45,9 @@ __all__ = [
     "harden_process_memory_dumpable",
     "FritnetClientAI",
     "FritnetHostHive",
+    "FritnetHiveServer",
+    "discover_hive_host",
+    "configure_local_hive_network",
+    "run_client_sync_cycle",
     "HIVE_SCHEMA_VERSION",
 ]

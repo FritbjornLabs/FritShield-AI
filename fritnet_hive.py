@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""
+Fritnet Two-Tier Native AI Hive CLI Runner (`fritnet-hive`).
+
+Allows modular deployment on both Host PC and Client Laptops:
+- `host`: Starts `FritnetHiveServer` (port 8790), registers nodes (`0600` tokens),
+  and exports snapshots for `FritShield-HUD` (`127.0.0.1:8787`).
+- `client`: Auto-discovers the Host on LAN/Tailscale/WireGuard (or uses `--host`),
+  runs `FritnetClientAI` pre-connection handshake, and syncs rules/tasks.
+- `discover`: Probes LAN/Tailscale/mDNS for an active Fritnet Host Hive.
+- `configure-network`: Inspects local LAN/VPN subnets and configures UFW rules
+  (via `pkexec` when `--apply` is passed) so nodes can see each other safely.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import sys
+import time
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if "/opt/sentinel-healer" not in sys.path and os.path.isdir("/opt/sentinel-healer"):
+    sys.path.append("/opt/sentinel-healer")
+
+from sentinel_modules.fritnet_client_ai import FritnetClientAI
+from sentinel_modules.fritnet_host_hive import DEFAULT_HIVE_SNAPSHOT_PATH, FritnetHostHive
+from sentinel_modules.fritnet_transport import (
+    DEFAULT_HIVE_PORT,
+    FritnetHiveServer,
+    configure_local_hive_network,
+    discover_hive_host,
+    run_client_sync_cycle,
+)
+from sentinel_modules.hive_protocol import DEFAULT_NODE_TOKEN_DIR, sanitize_node_id
+from sentinel_modules.ledger import ForensicLedger
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Fritnet Two-Tier Native AI Hive CLI")
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    p_host = sub.add_parser("host", help="Run Tier-2 Fritnet Host Hive server")
+    p_host.add_argument("--bind", default="0.0.0.0")
+    p_host.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
+    p_host.add_argument("--token-dir", default=DEFAULT_NODE_TOKEN_DIR)
+    p_host.add_argument("--snapshot-path", default=DEFAULT_HIVE_SNAPSHOT_PATH)
+    p_host.add_argument("--ledger-path", default="/var/lib/sentinel-healer/forensic_ledger.jsonl")
+    p_host.add_argument("--register-node", action="append", default=[], help="Pre-register a client node_id")
+    p_host.add_argument("--configure-network", action="store_true", help="Apply LAN/VPN UFW rule via pkexec")
+
+    p_client = sub.add_parser("client", help="Run Tier-1 Fritnet Client AI edge agent")
+    p_client.add_argument("--host", default="", help="Host URL or IP (auto-discovers if omitted)")
+    p_client.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
+    p_client.add_argument("--node-id", default=sanitize_node_id(socket.gethostname()))
+    p_client.add_argument("--token-path", default=os.path.expanduser("~/.config/fritshield-net/node.token"))
+    p_client.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
+    p_client.add_argument("--ollama-model", default="gemma4-fast")
+    p_client.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
+    p_client.add_argument("--interval", type=int, default=30)
+
+    p_disc = sub.add_parser("discover", help="Discover Fritnet Host Hive on LAN/Tailscale")
+    p_disc.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
+    p_disc.add_argument("--candidate", action="append", default=[])
+
+    p_net = sub.add_parser("configure-network", help="Inspect/apply LAN & VPN UFW rules for Hive transport")
+    p_net.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
+    p_net.add_argument("--apply", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.mode == "configure-network":
+        res = configure_local_hive_network(port=args.port, apply=args.apply)
+        print(json.dumps(res, indent=2))
+        return 0 if not res["errors"] else 1
+
+    if args.mode == "discover":
+        found = discover_hive_host(port=args.port, candidates=args.candidate)
+        print(json.dumps(found or {"found": False}, indent=2))
+        return 0 if found else 1
+
+    if args.mode == "host":
+        if args.configure_network:
+            net_res = configure_local_hive_network(port=args.port, apply=True)
+            print(json.dumps({"network": net_res}, indent=2))
+        ledger = ForensicLedger(args.ledger_path) if os.access(os.path.dirname(args.ledger_path) or "/", os.W_OK) else None
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=args.token_dir,
+            snapshot_path=args.snapshot_path,
+        )
+        for nid in args.register_node:
+            tok = hive.register_node(nid)
+            print(f"[hive] Registered node '{sanitize_node_id(nid)}' (token file: {os.path.join(args.token_dir, sanitize_node_id(nid) + '.token')}, len={len(tok)})")
+        hive.export_hud_snapshot()
+        srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
+        host, port = srv.start()
+        print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})")
+        stop = False
+
+        def _sig(*_a):
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        while not stop:
+            time.sleep(0.5)
+        srv.stop()
+        return 0
+
+    if args.mode == "client":
+        host_url = args.host.strip()
+        if host_url and not host_url.startswith("http"):
+            host_url = f"http://{host_url}:{args.port}"
+        if not host_url:
+            found = discover_hive_host(port=args.port, candidates=[f"{socket.gethostname()}.local"])
+            if not found:
+                print("[fritnet-client-ai] Could not auto-discover Fritnet Host on LAN/Tailscale.", file=sys.stderr)
+                return 1
+            host_url = found["url"]
+            print(f"[fritnet-client-ai] Auto-discovered Host at {host_url}")
+
+        client = FritnetClientAI(
+            node_id=args.node_id,
+            token_path=args.token_path,
+            ollama_url=args.ollama_url,
+            ollama_model=args.ollama_model,
+        )
+        while True:
+            res = run_client_sync_cycle(client, host_url)
+            print(json.dumps(res))
+            if args.once:
+                break
+            time.sleep(max(5, args.interval))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
