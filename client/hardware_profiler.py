@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""
+64-Bit Hardware Profiler & Multi-Tier Ollama Model Matrix (`client/hardware_profiler.py`).
+
+100% Python 3 standard library. Detects CPU cores, RAM, and optional GPU VRAM on
+modern 64-bit Ubuntu/Debian workstations (`x86_64` / `amd64` and `aarch64` / `arm64`),
+selects the optimal AI tier (Tier 0-3), persists `/etc/fritnet/client_tier.json` (0640),
+writes `/etc/systemd/system/ollama.service.d/fritnet-limits.conf`, and supports
+automatic runtime downgrade on consecutive timeouts or low available RAM (< 512 MB).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+from typing import Any, Dict, Optional
+
+SUPPORTED_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
+DEFAULT_TIER_CONFIG_PATH = "/etc/fritnet/client_tier.json"
+DEFAULT_OLLAMA_DROPIN_PATH = "/etc/systemd/system/ollama.service.d/fritnet-limits.conf"
+MIN_FREE_RAM_MB = 512.0
+
+
+def validate_64bit_architecture(arch: Optional[str] = None) -> str:
+    """Validates that the host runs a supported 64-bit architecture (`x86_64` or `arm64`)."""
+    raw = (arch or platform.machine() or "").strip().lower()
+    if raw not in SUPPORTED_64BIT_ARCHES:
+        raise RuntimeError(
+            f"Unsupported architecture '{raw}'. Fritnet requires 64-bit x86_64/amd64 or aarch64/arm64."
+        )
+    return "x86_64" if raw in ("x86_64", "amd64") else "arm64"
+
+
+def read_meminfo_mb() -> Dict[str, float]:
+    """Reads `MemTotal` and `MemAvailable` in MiB from `/proc/meminfo`."""
+    total_kb = 0.0
+    avail_kb = 0.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total_kb = float(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return {
+        "total_mb": round(total_kb / 1024.0, 1),
+        "available_mb": round(avail_kb / 1024.0, 1),
+        "total_gb": round(total_kb / (1024.0 * 1024.0), 2),
+    }
+
+
+def detect_gpu_vram_gb() -> float:
+    """Detects discrete GPU VRAM in GiB via `nvidia-smi` or `rocm-smi` (returns 0.0 if none)."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        mibs = [float(x.strip()) for x in out.splitlines() if x.strip()]
+        if mibs:
+            return round(max(mibs) / 1024.0, 2)
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ["rocm-smi", "--showmeminfo", "vram"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        )
+        m = re.search(r"Total Memory \(B\):\s*(\d+)", out)
+        if m:
+            return round(int(m.group(1)) / (1024.0 ** 3), 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def build_tier_profile(
+    tier: int,
+    *,
+    arch: str,
+    cpu_cores: int,
+    ram_gb: float,
+    vram_gb: float = 0.0,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds the exact configuration dictionary for Tier 0, 1, 2, or 3."""
+    t = max(0, min(3, int(tier)))
+    if t == 0:
+        return {
+            "tier": 0,
+            "tier_name": "deterministic_only",
+            "ai_mode": "deterministic_only",
+            "model": None,
+            "fallback_model": None,
+            "num_threads": 0,
+            "num_ctx": 0,
+            "keep_alive": "0s",
+            "ollama_timeout_sec": 10,
+            "cpu_quota": "25%",
+            "nice": 10,
+            "delegation_eligible": False,
+            "arch": arch,
+            "cpu_cores": cpu_cores,
+            "ram_gb": ram_gb,
+            "vram_gb": vram_gb,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    if t == 1:
+        model = model_override or ("qwen2.5:0.5b" if ram_gb < 6.0 else "qwen2.5:1.5b")
+        return {
+            "tier": 1,
+            "tier_name": "modern_dual_core_64bit",
+            "ai_mode": "ollama",
+            "model": model,
+            "fallback_model": "qwen2.5:0.5b",
+            "num_threads": 1,
+            "num_ctx": 1024,
+            "keep_alive": "90s",
+            "ollama_timeout_sec": 30,
+            "cpu_quota": "50%",
+            "nice": 10,
+            "delegation_eligible": True,
+            "arch": arch,
+            "cpu_cores": cpu_cores,
+            "ram_gb": ram_gb,
+            "vram_gb": vram_gb,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    if t == 2:
+        model = model_override or "gemma4-fast"
+        return {
+            "tier": 2,
+            "tier_name": "standard_multicore_64bit",
+            "ai_mode": "ollama",
+            "model": model,
+            "fallback_model": "qwen2.5:1.5b",
+            "num_threads": max(2, cpu_cores - 2),
+            "num_ctx": 2048,
+            "keep_alive": "180s",
+            "ollama_timeout_sec": 20,
+            "cpu_quota": "75%",
+            "nice": 10,
+            "delegation_eligible": True,
+            "arch": arch,
+            "cpu_cores": cpu_cores,
+            "ram_gb": ram_gb,
+            "vram_gb": vram_gb,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    model = model_override or "gemma4-smart"
+    return {
+        "tier": 3,
+        "tier_name": "high_spec_or_gpu_64bit",
+        "ai_mode": "ollama",
+        "model": model,
+        "fallback_model": "gemma4-fast",
+        "num_threads": max(2, cpu_cores - 2),
+        "num_ctx": 8192,
+        "keep_alive": "300s",
+        "ollama_timeout_sec": 20,
+        "cpu_quota": "90%",
+        "nice": 10,
+        "delegation_eligible": True,
+        "arch": arch,
+        "cpu_cores": cpu_cores,
+        "ram_gb": ram_gb,
+        "vram_gb": vram_gb,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def detect_hardware_profile(
+    *,
+    arch: Optional[str] = None,
+    cpu_cores: Optional[int] = None,
+    ram_gb: Optional[float] = None,
+    vram_gb: Optional[float] = None,
+    tier_override: Optional[int] = None,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Detects 64-bit hardware specs and selects the matching Tier 0-3 profile."""
+    norm_arch = validate_64bit_architecture(arch)
+    cores = int(cpu_cores if cpu_cores is not None else (os.cpu_count() or 2))
+    mem = read_meminfo_mb()
+    total_gb = float(ram_gb if ram_gb is not None else mem["total_gb"])
+    gpu_vram = float(vram_gb if vram_gb is not None else detect_gpu_vram_gb())
+
+    if tier_override is not None:
+        selected_tier = max(0, min(3, int(tier_override)))
+    elif gpu_vram >= 6.0 or (cores >= 8 and total_gb >= 15.0):
+        selected_tier = 3
+    elif cores >= 4 and total_gb >= 7.0:
+        selected_tier = 2
+    elif cores >= 2 and total_gb >= 3.5:
+        selected_tier = 1
+    else:
+        selected_tier = 0
+
+    return build_tier_profile(
+        selected_tier,
+        arch=norm_arch,
+        cpu_cores=cores,
+        ram_gb=round(total_gb, 2),
+        vram_gb=round(gpu_vram, 2),
+        model_override=model_override,
+    )
+
+
+def write_tier_config(profile: Dict[str, Any], config_path: str = DEFAULT_TIER_CONFIG_PATH) -> str:
+    """Atomically writes `client_tier.json` with `0640` permissions (rejecting symlinks)."""
+    if os.path.islink(config_path):
+        raise ValueError(f"Refusing symlink config path: {config_path}")
+    parent = os.path.dirname(os.path.abspath(config_path))
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+    tmp_path = f"{config_path}.tmp.{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o640)
+    try:
+        try:
+            os.fchmod(fd, 0o640)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(profile, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+        os.replace(tmp_path, config_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return config_path
+
+
+def load_tier_config(config_path: str = DEFAULT_TIER_CONFIG_PATH) -> Optional[Dict[str, Any]]:
+    """Loads `client_tier.json` if present and valid."""
+    if os.path.islink(config_path) or not os.path.isfile(config_path):
+        return None
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def write_ollama_systemd_dropin(
+    profile: Dict[str, Any],
+    dropin_path: str = DEFAULT_OLLAMA_DROPIN_PATH,
+) -> str:
+    """Writes `/etc/systemd/system/ollama.service.d/fritnet-limits.conf` for tier resource limits."""
+    if os.path.islink(dropin_path):
+        raise ValueError(f"Refusing symlink drop-in path: {dropin_path}")
+    parent = os.path.dirname(os.path.abspath(dropin_path))
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+
+    threads = max(1, int(profile.get("num_threads") or 1))
+    keep_alive = str(profile.get("keep_alive") or "90s")
+    content = (
+        "# Managed by Fritnet Hardware Profiler — do not edit manually\n"
+        "[Service]\n"
+        f"Environment=\"OLLAMA_NUM_THREADS={threads}\"\n"
+        "Environment=\"OLLAMA_MAX_LOADED_MODELS=1\"\n"
+        f"Environment=\"OLLAMA_KEEP_ALIVE={keep_alive}\"\n"
+    )
+    tmp_path = f"{dropin_path}.tmp.{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+        os.replace(tmp_path, dropin_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return dropin_path
+
+
+def should_auto_downgrade(consecutive_timeouts: int, available_ram_mb: Optional[float] = None) -> bool:
+    """Returns True if runtime watchdog should step down one tier."""
+    if int(consecutive_timeouts) >= 2:
+        return True
+    avail = available_ram_mb if available_ram_mb is not None else read_meminfo_mb()["available_mb"]
+    return avail > 0 and avail < MIN_FREE_RAM_MB
+
+
+def downgrade_tier(
+    config_path: str = DEFAULT_TIER_CONFIG_PATH,
+    dropin_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Steps down one tier (e.g. 2 -> 1 -> 0) and persists the downgraded profile."""
+    current = load_tier_config(config_path)
+    if current is None:
+        current = detect_hardware_profile()
+    new_tier = max(0, int(current.get("tier", 1)) - 1)
+    downgraded = build_tier_profile(
+        new_tier,
+        arch=str(current.get("arch", "x86_64")),
+        cpu_cores=int(current.get("cpu_cores", 2)),
+        ram_gb=float(current.get("ram_gb", 4.0)),
+        vram_gb=float(current.get("vram_gb", 0.0)),
+    )
+    write_tier_config(downgraded, config_path=config_path)
+    if dropin_path and downgraded["ai_mode"] == "ollama":
+        write_ollama_systemd_dropin(downgraded, dropin_path=dropin_path)
+    return downgraded
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Fritnet 64-bit Hardware Profiler & Tier Selector")
+    parser.add_argument("--tier", type=int, choices=[0, 1, 2, 3], default=None)
+    parser.add_argument("--model", default=None, help="Override Ollama model for selected tier")
+    parser.add_argument("--write-config", action="store_true", help="Write client_tier.json (0640)")
+    parser.add_argument("--apply-systemd", action="store_true", help="Write Ollama systemd drop-in limits")
+    parser.add_argument("--downgrade", action="store_true", help="Step down one tier in client_tier.json")
+    parser.add_argument("--config-path", default=DEFAULT_TIER_CONFIG_PATH)
+    parser.add_argument("--dropin-path", default=DEFAULT_OLLAMA_DROPIN_PATH)
+    args = parser.parse_args()
+
+    try:
+        if args.downgrade:
+            profile = downgrade_tier(
+                config_path=args.config_path,
+                dropin_path=args.dropin_path if args.apply_systemd else None,
+            )
+        else:
+            profile = detect_hardware_profile(tier_override=args.tier, model_override=args.model)
+            if args.write_config:
+                write_tier_config(profile, config_path=args.config_path)
+            if args.apply_systemd and profile.get("ai_mode") == "ollama":
+                write_ollama_systemd_dropin(profile, dropin_path=args.dropin_path)
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+    print(json.dumps(profile, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

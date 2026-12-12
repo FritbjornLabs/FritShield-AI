@@ -25,7 +25,7 @@ from .security_utils import redact_secrets_in_obj
 HIVE_SCHEMA_VERSION = "1.0"
 DEFAULT_NODE_TOKEN_DIR = "/etc/sentinel-healer/hive_tokens"
 MAX_DIGEST_EVENTS = 200
-ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback"})
+ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback", "deterministic_only"})
 ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan"})
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
 
@@ -146,6 +146,9 @@ def build_client_telemetry_digest(
     filtered_events: List[Dict[str, Any]],
     noise_filtered_count: int,
     resource_metrics: Dict[str, Any],
+    hardware_tier: Optional[int] = None,
+    active_model: Optional[str] = None,
+    outbox_queued: int = 0,
     token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Builds (and optionally signs) a v1.0 `client_telemetry_digest` payload."""
@@ -169,6 +172,9 @@ def build_client_telemetry_digest(
         "filtered_events": list(filtered_events)[:MAX_DIGEST_EVENTS],
         "noise_filtered_count": max(0, int(noise_filtered_count)),
         "resource_metrics": dict(resource_metrics),
+        "hardware_tier": int(hardware_tier) if hardware_tier is not None else None,
+        "active_model": str(active_model) if active_model else None,
+        "outbox_queued": max(0, int(outbox_queued)),
     }
     digest = redact_secrets_in_obj(digest)
     if token:

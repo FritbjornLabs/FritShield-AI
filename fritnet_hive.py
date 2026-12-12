@@ -29,6 +29,7 @@ if str(REPO_ROOT) not in sys.path:
 if "/opt/sentinel-healer" not in sys.path and os.path.isdir("/opt/sentinel-healer"):
     sys.path.append("/opt/sentinel-healer")
 
+from client.outbox import OutboxStore
 from sentinel_modules.fritnet_client_ai import FritnetClientAI
 from sentinel_modules.fritnet_host_hive import DEFAULT_HIVE_SNAPSHOT_PATH, FritnetHostHive
 from sentinel_modules.fritnet_transport import (
@@ -159,11 +160,12 @@ def main() -> int:
             node_id=args.node_id,
             token_path=args.token_path,
             ollama_url=args.ollama_url,
-            ollama_model=args.ollama_model,
+            ollama_model=args.ollama_model if args.ollama_model != "gemma4-fast" else None,
         )
+        outbox = OutboxStore()
         while True:
             live_events = client.collect_live_events()
-            res = run_client_sync_cycle(client, host_url, raw_events=live_events)
+            res = run_client_sync_cycle(client, host_url, raw_events=live_events, outbox=outbox)
             print(json.dumps(res), flush=True)
             if args.once:
                 break
