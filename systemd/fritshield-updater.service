@@ -1,0 +1,22 @@
+[Unit]
+Description=FritShield Suite Auto-Update Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/updater/suite_updater.py --daemon
+Restart=always
+RestartSec=30
+Nice=10
+RuntimeDirectory=sentinel-healer
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fritshield-updater
+
+[Install]
+WantedBy=multi-user.target

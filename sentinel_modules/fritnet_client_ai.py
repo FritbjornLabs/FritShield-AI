@@ -87,10 +87,12 @@ class FritnetClientAI:
         token: Optional[str] = None,
         token_path: Optional[str] = None,
         ollama_url: Optional[str] = None,
-        ollama_model: str = "gemma4-fast",
+        ollama_model: Optional[str] = None,
         max_cpu_percent: float = 80.0,
         max_ram_percent: float = 85.0,
-        ollama_timeout_sec: int = 15,
+        ollama_timeout_sec: Optional[int] = None,
+        tier_config_path: str = "/etc/fritnet/client_tier.json",
+        tier_profile: Optional[Dict[str, Any]] = None,
         resource_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         network_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         service_reader: Optional[Callable[[], Dict[str, Any]]] = None,
@@ -109,10 +111,11 @@ class FritnetClientAI:
         if not is_loopback_ollama_url(resolved):
             raise ValueError(f"FritnetClientAI requires a loopback Ollama URL, got: {resolved!r}")
         self.ollama_url = resolved
-        self.ollama_model = (ollama_model or "gemma4-fast").strip()
+        self.tier_config_path = tier_config_path
+        self._load_tier_profile(tier_profile, ollama_model=ollama_model, ollama_timeout_sec=ollama_timeout_sec)
         self.max_cpu_percent = max(10.0, min(100.0, float(max_cpu_percent)))
         self.max_ram_percent = max(10.0, min(100.0, float(max_ram_percent)))
-        self.ollama_timeout_sec = max(3, int(ollama_timeout_sec))
+        self.consecutive_timeouts: int = 0
 
         self._resource_reader = resource_reader
         self._network_reader = network_reader
@@ -451,8 +454,65 @@ class FritnetClientAI:
         summary = "deterministic_ok" if not notes and not escalated_events else f"deterministic_flags:{','.join(notes) or len(escalated_events)}"
         return score, summary
 
+    def _load_tier_profile(
+        self,
+        tier_profile: Optional[Dict[str, Any]] = None,
+        *,
+        ollama_model: Optional[str] = None,
+        ollama_timeout_sec: Optional[int] = None,
+    ) -> None:
+        profile = dict(tier_profile) if isinstance(tier_profile, dict) else None
+        if profile is None and os.path.isfile(self.tier_config_path) and not os.path.islink(self.tier_config_path):
+            try:
+                with open(self.tier_config_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    profile = loaded
+            except Exception:
+                profile = None
+
+        if profile:
+            self.hardware_tier = int(profile.get("tier", 2))
+            self.ai_mode = str(profile.get("ai_mode", "ollama"))
+            self.num_ctx = max(512, int(profile.get("num_ctx") or 1024))
+            default_model = str(profile.get("model") or "gemma4-fast")
+            default_timeout = int(profile.get("ollama_timeout_sec") or 20)
+        else:
+            self.hardware_tier = 2
+            self.ai_mode = "ollama"
+            self.num_ctx = 2048
+            default_model = "gemma4-fast"
+            default_timeout = 15
+
+        self.ollama_model = (ollama_model or default_model).strip()
+        self.ollama_timeout_sec = max(3, int(ollama_timeout_sec if ollama_timeout_sec is not None else default_timeout))
+
+    def _maybe_auto_downgrade(self, timed_out: bool, available_ram_mb: Optional[float] = None) -> None:
+        if timed_out:
+            self.consecutive_timeouts += 1
+        else:
+            self.consecutive_timeouts = 0
+        low_ram = available_ram_mb is not None and 0 < available_ram_mb < 512.0
+        if self.consecutive_timeouts >= 2 or low_ram:
+            if self.hardware_tier > 0:
+                self.hardware_tier -= 1
+                self.consecutive_timeouts = 0
+                if self.hardware_tier == 0:
+                    self.ai_mode = "deterministic_only"
+                    self.ollama_model = ""
+                    self.num_ctx = 0
+                elif self.hardware_tier == 1:
+                    self.ollama_model = "qwen2.5:0.5b"
+                    self.num_ctx = 1024
+                    self.ollama_timeout_sec = 30
+                elif self.hardware_tier == 2:
+                    self.ollama_model = "gemma4-fast"
+                    self.num_ctx = 2048
+
     def _query_ollama_json(self, system_prompt: str, user_prompt: str) -> Optional[Dict[str, Any]]:
-        """Queries loopback Ollama `/api/chat` and returns strictly parsed JSON or None."""
+        """Queries loopback Ollama with `format: json` and tier-matched `num_ctx`."""
+        if self.ai_mode == "deterministic_only" or not self.ollama_model:
+            return None
         payload = {
             "model": self.ollama_model,
             "messages": [
@@ -461,8 +521,9 @@ class FritnetClientAI:
             ],
             "stream": False,
             "format": "json",
-            "options": {"temperature": 0.1},
+            "options": {"temperature": 0.1, "num_ctx": self.num_ctx},
         }
+        timed_out = False
         try:
             if self._ollama_requester is not None:
                 resp = self._ollama_requester(self.ollama_url, payload, self.ollama_timeout_sec)
@@ -475,12 +536,18 @@ class FritnetClientAI:
                 )
                 with urllib.request.urlopen(req, timeout=self.ollama_timeout_sec) as r:
                     resp = json.loads(r.read().decode("utf-8"))
+        except (TimeoutError, socket.timeout):
+            timed_out = True
+            self._maybe_auto_downgrade(timed_out=True)
+            return None
         except Exception:
             return None
 
+        self._maybe_auto_downgrade(timed_out=False)
         if not isinstance(resp, dict):
             return None
-        content = ((resp.get("message") or {}).get("content")) if isinstance(resp.get("message"), dict) else None
+        # Support both /api/chat (message.content) and /api/generate (response)
+        content = ((resp.get("message") or {}).get("content")) if isinstance(resp.get("message"), dict) else resp.get("response")
         if isinstance(content, dict):
             return content
         if isinstance(content, str):
@@ -498,10 +565,10 @@ class FritnetClientAI:
         services = self.collect_service_health()
         escalated, noise_filtered = self.triage_local_events(raw_events or [])
 
-        inference_mode = "deterministic_fallback"
+        inference_mode = "deterministic_only" if self.ai_mode == "deterministic_only" else "deterministic_fallback"
         score, _ = self._deterministic_posture_eval(network, services, escalated)
 
-        if not resources.get("throttled", False):
+        if self.ai_mode == "ollama" and not resources.get("throttled", False):
             prompt_data = wrap_untrusted_logs(
                 json.dumps({
                     "dns": network.get("dns_integrity", {}),
@@ -524,6 +591,8 @@ class FritnetClientAI:
                 else:
                     score = round(ai_score, 2)
                 inference_mode = "ollama"
+            elif self.ai_mode == "deterministic_only":
+                inference_mode = "deterministic_only"
 
         return build_client_telemetry_digest(
             node_id=self.node_id,
@@ -537,6 +606,8 @@ class FritnetClientAI:
             filtered_events=escalated,
             noise_filtered_count=noise_filtered,
             resource_metrics=resources,
+            hardware_tier=self.hardware_tier,
+            active_model=self.ollama_model or None,
             token=self.token or None,
         )
 
