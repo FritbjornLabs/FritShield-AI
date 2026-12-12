@@ -203,9 +203,14 @@ def update_single_repo(
         )
 
     if reconciler is not None:
-        reconciler(repo)
+        repo_ctx = dict(repo)
+        repo_ctx["_changed_files"] = changed_files
+        reconciler(repo_ctx)
     if service_restarter is not None and units:
-        service_restarter(units)
+        if service_restarter is _default_service_restarter:
+            _default_service_restarter(units, repo_path=path)
+        else:
+            service_restarter(units)
 
     return {
         "name": name,
@@ -217,10 +222,22 @@ def update_single_repo(
     }
 
 
+def _repo_owner_name(repo_path: str) -> Optional[str]:
+    if not repo_path or not os.path.exists(repo_path):
+        return None
+    try:
+        import pwd
+        uid = os.stat(repo_path).st_uid
+        return pwd.getpwuid(uid).pw_name
+    except Exception:
+        return None
+
+
 def _default_reconciler(repo: Dict[str, Any]) -> None:
     if os.geteuid() != 0:
         return
     repo_path = str(repo.get("local_path") or "")
+    changed_files = [str(f) for f in (repo.get("_changed_files") or [])]
     if repo.get("name") == "sentinel-stack" and os.path.isdir(repo_path):
         import shutil
         hive_src = os.path.join(repo_path, "fritnet_hive.py")
@@ -233,6 +250,21 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             if os.path.isdir(src_dir):
                 shutil.rmtree(dst_dir, ignore_errors=True)
                 shutil.copytree(src_dir, dst_dir)
+
+        installer_triggers = ("install-client.sh", "install.sh", "systemd/", "requirements.txt")
+        needs_installer = any(
+            cf == t or cf.startswith(t) for cf in changed_files for t in installer_triggers
+        )
+        if needs_installer:
+            if os.path.isfile("/etc/fritnet/client_tier.json") and not os.path.exists("/usr/local/bin/sentinel-healer"):
+                client_inst = os.path.join(repo_path, "install-client.sh")
+                if os.path.isfile(client_inst):
+                    subprocess.run(["bash", client_inst], cwd=repo_path, capture_output=True, timeout=180)
+            elif os.path.exists("/usr/local/bin/sentinel-healer"):
+                host_inst = os.path.join(repo_path, "install.sh")
+                if os.path.isfile(host_inst):
+                    subprocess.run(["bash", host_inst], cwd=repo_path, capture_output=True, timeout=180)
+
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
         subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, timeout=15)
@@ -244,11 +276,25 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 os.chmod(fp, 0o600)
 
 
-def _default_service_restarter(units: List[str]) -> None:
+def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
     if os.geteuid() != 0:
         return
+    owner = _repo_owner_name(repo_path)
     for unit in units:
-        subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
+        if unit == "sentinel-console.service" and owner:
+            subprocess.run(
+                ["systemctl", "--machine", f"{owner}@.host", "--user", "try-restart", unit],
+                capture_output=True,
+                timeout=15,
+            )
+            continue
+        res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
+        if res.returncode != 0 and owner:
+            subprocess.run(
+                ["systemctl", "--machine", f"{owner}@.host", "--user", "try-restart", unit],
+                capture_output=True,
+                timeout=15,
+            )
 
 
 def run_update_cycle(
