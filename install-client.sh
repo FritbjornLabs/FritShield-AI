@@ -120,6 +120,30 @@ if [ -f "$USER_UNIT_FILE" ] || [ -L "${TARGET_HOME}/.config/systemd/user/default
     rm -f "$USER_UNIT_FILE" "${TARGET_HOME}/.config/systemd/user/default.target.wants/fritnet-client-ai.service"
 fi
 
+# Write /etc/fritnet/update_repos.json and updater.conf for fritshield-updater.service
+python3 - "$TARGET_HOME" << 'PY'
+import json, os, sys
+home = sys.argv[1]
+repos = []
+specs = [
+    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["fritnet-client-ai.service"]),
+    ("sentinel-console", os.path.join(home, "sentinel-console"), ["sentinel-console.service"]),
+    ("fritshield-net", os.path.join(home, "fritshield-net"), []),
+]
+for name, path, units in specs:
+    if os.path.isdir(os.path.join(path, ".git")):
+        repos.append({"name": name, "local_path": path, "remote_name": "origin", "branch": "main", "service_units": units})
+with open("/etc/fritnet/update_repos.json", "w", encoding="utf-8") as f:
+    json.dump(repos, f, indent=2)
+    f.write("\n")
+os.chmod("/etc/fritnet/update_repos.json", 0o644)
+if not os.path.exists("/etc/fritnet/updater.conf"):
+    with open("/etc/fritnet/updater.conf", "w", encoding="utf-8") as f:
+        json.dump({"auto_update": True, "poll_interval_sec": 900}, f, indent=2)
+        f.write("\n")
+    os.chmod("/etc/fritnet/updater.conf", 0o644)
+PY
+
 # Install fritshield-updater.service if present
 if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
     install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service

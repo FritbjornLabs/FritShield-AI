@@ -39,32 +39,45 @@ GIT_FETCH_TIMEOUT_SEC = 30
 
 
 def discover_default_repos(home_dir: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Auto-discovers local Fritbjörn Labs suite checkouts."""
-    base = Path(home_dir or Path.home())
-    candidates = [
-        {
-            "name": "sentinel-stack",
-            "local_path": str(base / "sentinel-stack"),
-            "remote_name": "origin",
-            "branch": "main",
-            "service_units": ["sentinel-healer.service", "fritnet-host-hive.service", "fritnet-client-ai.service"],
-        },
-        {
-            "name": "sentinel-console",
-            "local_path": str(base / "sentinel-console"),
-            "remote_name": "origin",
-            "branch": "main",
-            "service_units": ["sentinel-console.service"],
-        },
-        {
-            "name": "fritshield-net",
-            "local_path": str(base / "fritshield-net"),
-            "remote_name": "origin",
-            "branch": "main",
-            "service_units": [],
-        },
-    ]
-    return [c for c in candidates if os.path.isdir(os.path.join(c["local_path"], ".git"))]
+    """Auto-discovers local Fritbjörn Labs suite checkouts (including `/home/*` when running as root)."""
+    bases: List[Path] = [Path(home_dir or Path.home())]
+    if os.geteuid() == 0 and home_dir is None and os.path.isdir("/home"):
+        for entry in sorted(os.listdir("/home")):
+            p = Path("/home") / entry
+            if p.is_dir() and p not in bases:
+                bases.append(p)
+
+    found: List[Dict[str, Any]] = []
+    seen_paths = set()
+    for base in bases:
+        candidates = [
+            {
+                "name": "sentinel-stack",
+                "local_path": str(base / "sentinel-stack"),
+                "remote_name": "origin",
+                "branch": "main",
+                "service_units": ["sentinel-healer.service", "fritnet-host-hive.service", "fritnet-client-ai.service"],
+            },
+            {
+                "name": "sentinel-console",
+                "local_path": str(base / "sentinel-console"),
+                "remote_name": "origin",
+                "branch": "main",
+                "service_units": ["sentinel-console.service"],
+            },
+            {
+                "name": "fritshield-net",
+                "local_path": str(base / "fritshield-net"),
+                "remote_name": "origin",
+                "branch": "main",
+                "service_units": [],
+            },
+        ]
+        for c in candidates:
+            if c["local_path"] not in seen_paths and os.path.isdir(os.path.join(c["local_path"], ".git")):
+                seen_paths.add(c["local_path"])
+                found.append(c)
+    return found
 
 
 def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]:
@@ -101,7 +114,7 @@ def load_repos_manifest(manifest_path: str = DEFAULT_REPOS_MANIFEST) -> List[Dic
 
 def _run_git(repo_path: str, args: List[str], timeout: int = GIT_FETCH_TIMEOUT_SEC) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "-C", repo_path, *args],
+        ["git", "-c", f"safe.directory={repo_path}", "-C", repo_path, *args],
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -204,9 +217,22 @@ def update_single_repo(
     }
 
 
-def _default_reconciler(_repo: Dict[str, Any]) -> None:
+def _default_reconciler(repo: Dict[str, Any]) -> None:
     if os.geteuid() != 0:
         return
+    repo_path = str(repo.get("local_path") or "")
+    if repo.get("name") == "sentinel-stack" and os.path.isdir(repo_path):
+        import shutil
+        hive_src = os.path.join(repo_path, "fritnet_hive.py")
+        if os.path.isfile(hive_src):
+            shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
+            os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
+        for sub_pkg in ("sentinel_modules", "client", "updater"):
+            src_dir = os.path.join(repo_path, sub_pkg)
+            dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
+            if os.path.isdir(src_dir):
+                shutil.rmtree(dst_dir, ignore_errors=True)
+                shutil.copytree(src_dir, dst_dir)
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
         subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, timeout=15)
