@@ -502,11 +502,25 @@ def run_client_sync_cycle(
         )
         poll_resp = _post_hive_json(f"{base}/hive/v1/tasks/poll", poll_req, timeout=timeout)
         for task in poll_resp.get("tasks", []):
-            result_env = client.execute_delegated_task(task)
+            try:
+                result_env = client.execute_delegated_task(task)
+            except Exception as task_exc:
+                import sys
+                print(f"[fritnet-client-ai] task {task.get('task_id')} failed: {task_exc}", file=sys.stderr, flush=True)
+                result_env = build_hive_task_delegation(
+                    task_id=str(task.get("task_id") or ""),
+                    task_type=str(task.get("task_type") or "endpoint_check"),
+                    payload=dict(task.get("payload") or {}),
+                    assigned_to=client.node_id,
+                    status="failed",
+                    result={"error": str(task_exc)},
+                    token=client.token or None,
+                )
             _post_hive_json(f"{base}/hive/v1/tasks/result", result_env, timeout=timeout)
             tasks_done += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        import sys
+        print(f"[fritnet-client-ai] task poll/exec error: {exc}", file=sys.stderr, flush=True)
 
     return {
         "ok": bool(handshake_resp.get("ok")),
