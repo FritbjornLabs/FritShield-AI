@@ -268,6 +268,13 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
         subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, timeout=15)
+        if repo_path and os.path.exists(repo_path) and os.path.isfile("/etc/fritnet/client_tier.json"):
+            try:
+                gid = os.stat(repo_path).st_gid
+                os.chown("/etc/fritnet/client_tier.json", 0, gid)
+                os.chmod("/etc/fritnet/client_tier.json", 0o640)
+            except Exception:
+                pass
     tok_dir = "/etc/sentinel-healer/hive_tokens"
     if os.path.isdir(tok_dir):
         for fn in os.listdir(tok_dir):

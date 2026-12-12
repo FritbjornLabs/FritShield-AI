@@ -60,6 +60,10 @@ PROF_ARGS=(--write-config --apply-systemd)
 [ -n "$TIER_ARG" ] && PROF_ARGS+=(--tier "$TIER_ARG")
 [ -n "$MODEL_ARG" ] && PROF_ARGS+=(--model "$MODEL_ARG")
 python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
+if [ -f /etc/fritnet/client_tier.json ] && id "$TARGET_USER" >/dev/null 2>&1; then
+    chown "root:$(id -gn "$TARGET_USER")" /etc/fritnet/client_tier.json
+    chmod 640 /etc/fritnet/client_tier.json
+fi
 
 AI_MODE="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
 TIER_NUM="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("tier", 1))')"
