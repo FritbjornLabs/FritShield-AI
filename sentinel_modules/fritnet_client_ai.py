@@ -316,42 +316,116 @@ class FritnetClientAI:
         return events
 
     @staticmethod
+    def _is_user_quarantinable_path(file_path: str) -> bool:
+        norm = os.path.abspath(file_path)
+        protected_prefixes = ("/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/etc/", "/boot/", "/sys/", "/proc/")
+        return not norm.startswith(protected_prefixes)
+
+    @staticmethod
+    def _quarantine_infected_file(
+        file_path: str,
+        signature: str,
+        quarantine_dir: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        norm = os.path.abspath(file_path)
+        if not os.path.isfile(norm) or os.path.islink(norm):
+            return {"path": norm, "quarantined": False, "reason": "missing_or_symlink"}
+        if not FritnetClientAI._is_user_quarantinable_path(norm):
+            return {"path": norm, "quarantined": False, "requires_approval": True, "reason": "protected_system_path"}
+        qdir = os.path.expanduser(quarantine_dir or "~/.local/state/fritnet-client/quarantine")
+        try:
+            os.makedirs(qdir, mode=0o700, exist_ok=True)
+            h = hashlib.sha256()
+            with open(norm, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            sha = h.hexdigest()
+            base = os.path.basename(norm)[:80]
+            dest = os.path.join(qdir, f"{sha}_{base}")
+            os.chmod(norm, 0o000)
+            os.replace(norm, dest)
+            receipt = {
+                "original_path": norm,
+                "quarantine_path": dest,
+                "sha256": sha,
+                "signature": signature,
+                "quarantined_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            with open(f"{dest}.json", "w", encoding="utf-8") as rf:
+                json.dump(receipt, rf, indent=2)
+            os.chmod(f"{dest}.json", 0o600)
+            return {"path": norm, "quarantined": True, "sha256": sha, "quarantine_path": dest}
+        except Exception as exc:
+            return {"path": norm, "quarantined": False, "requires_approval": True, "error": str(exc)}
+
+    @staticmethod
     def run_clam_scan(
         paths: List[str],
         runner: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+        auto_quarantine: bool = True,
+        quarantine_dir: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Runs a lightweight ClamAV scan (`clamdscan` or `clamscan`) on target paths."""
-        clean_paths = [str(p).strip() for p in (paths or []) if str(p).strip() and os.path.exists(str(p).strip())]
+        """Runs a ClamAV scan (`clamdscan` if active, else low-priority `clamscan`) on target paths."""
+        clean_paths = []
+        for p in paths or []:
+            expanded = os.path.expanduser(str(p).strip())
+            if expanded and os.path.exists(expanded):
+                clean_paths.append(expanded)
         if not clean_paths:
             return {"status": "skipped", "reason": "no_existing_paths", "infected": []}
 
-        scanner = None
-        for candidate in ("clamdscan", "clamscan"):
-            if runner is not None or subprocess.run(["which", candidate], capture_output=True).returncode == 0:
-                scanner = candidate
-                break
-        if not scanner:
+        has_clamdscan = runner is not None or subprocess.run(["which", "clamdscan"], capture_output=True).returncode == 0
+        has_clamscan = runner is not None or subprocess.run(["which", "clamscan"], capture_output=True).returncode == 0
+        if not has_clamdscan and not has_clamscan:
             return {"status": "unavailable", "reason": "clamav_not_installed", "infected": []}
 
-        cmd = [scanner, "--no-summary", "--infected", *clean_paths[:10]]
-        if scanner == "clamdscan":
-            cmd = [scanner, "--fdpass", "--no-summary", "--infected", *clean_paths[:10]]
-        if runner is not None:
-            rc, stdout, stderr = runner(cmd)
-        else:
-            try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-                rc, stdout, stderr = res.returncode, res.stdout, res.stderr
-            except Exception as exc:
-                return {"status": "error", "error": str(exc), "infected": []}
+        def _invoke(scanner_bin: str) -> Tuple[int, str, str]:
+            if scanner_bin == "clamdscan":
+                cmd = [scanner_bin, "--fdpass", "--no-summary", "--infected", *clean_paths[:10]]
+            else:
+                base_cmd = [scanner_bin, "--no-summary", "--infected", *clean_paths[:10]]
+                cmd = ["nice", "-n", "15", *base_cmd] if runner is None and subprocess.run(["which", "nice"], capture_output=True).returncode == 0 else base_cmd
+            if runner is not None:
+                return runner(cmd)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            return res.returncode, res.stdout, res.stderr
+
+        scanner = "clamdscan" if has_clamdscan else "clamscan"
+        try:
+            rc, stdout, stderr = _invoke(scanner)
+            # If clamd is stopped/idle (rc == 2), fall back seamlessly to one-shot clamscan
+            if scanner == "clamdscan" and rc == 2 and has_clamscan:
+                scanner = "clamscan"
+                rc, stdout, stderr = _invoke(scanner)
+        except Exception as exc:
+            return {"status": "error", "error": str(exc), "infected": []}
 
         infected = [ln.strip() for ln in (stdout or "").splitlines() if "FOUND" in ln]
+        quarantined: List[Dict[str, Any]] = []
+        requires_approval: List[Dict[str, Any]] = []
+        if rc == 1 and auto_quarantine:
+            for ln in infected:
+                if ":" in ln:
+                    fpath, sig = ln.rsplit(":", 1)
+                    qres = FritnetClientAI._quarantine_infected_file(
+                        fpath.strip(), sig.replace("FOUND", "").strip(), quarantine_dir=quarantine_dir
+                    )
+                    if qres.get("quarantined"):
+                        quarantined.append(qres)
+                    else:
+                        requires_approval.append(qres)
+
         status = "clean" if rc == 0 else ("infected" if rc == 1 else "error")
         return {
             "status": status,
             "scanner": scanner,
             "scanned_paths": clean_paths[:10],
             "infected": infected,
+            "quarantined": quarantined,
+            "requires_approval": requires_approval,
             "detail": (stderr or "").strip()[:240],
         }
 
@@ -688,7 +762,10 @@ class FritnetClientAI:
                     result = {"host": host, "port": port, "reachable": False, "error": str(exc)}
         elif ttype == "clam_scan":
             scan_paths = list(payload.get("paths") or ["/tmp", "/var/tmp", "/dev/shm"])
-            result = self.run_clam_scan(scan_paths)
+            result = self.run_clam_scan(
+                scan_paths,
+                auto_quarantine=bool(payload.get("auto_quarantine", True)),
+            )
             if result.get("status") == "infected":
                 status = "completed"
         elif ttype == "suite_update":

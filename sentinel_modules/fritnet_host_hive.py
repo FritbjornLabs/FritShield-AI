@@ -81,6 +81,9 @@ class FritnetHostHive:
         self.clam_scan_summary: Dict[str, Any] = {"status": "idle", "infected": []}
         self.cloud_escalations: List[Dict[str, Any]] = []
         self.remote_targets_feed: List[Dict[str, Any]] = []
+        self.auto_clam_on_redflag: bool = False
+        self._last_node_clam_epoch: Dict[str, float] = {}
+        self._last_node_redflag_clam_epoch: Dict[str, float] = {}
 
     def register_node(self, node_id: str, token: Optional[str] = None) -> str:
         """Registers a Fritnet client node and returns its `0600` HMAC token."""
@@ -245,6 +248,40 @@ class FritnetHostHive:
                 blocked_indicators=new_ips,
                 heuristic_patterns=[],
                 reason="cross_node_correlation",
+            )
+
+        # Red-flag targeted ClamAV orchestration: if client reports high/critical file anomaly,
+        # immediately push a targeted one-shot clam_scan task to that workstation (with 120s cooldown).
+        redflag_paths: List[str] = []
+        has_redflag = False
+        for ev in events:
+            sev = str(ev.get("severity", "low")).lower()
+            ev_type = str(ev.get("type", "")).lower()
+            ev_path = str(ev.get("path", "")).strip()
+            if sev in ("high", "critical") or ev_type in ("file_anomaly", "high_entropy_binary", "unsigned_script"):
+                has_redflag = True
+                if ev_path:
+                    parent_dir = os.path.dirname(ev_path) or ev_path
+                    if parent_dir not in redflag_paths:
+                        redflag_paths.append(parent_dir)
+
+        if self.auto_clam_on_redflag and has_redflag and (now - self._last_node_redflag_clam_epoch.get(nid, 0.0) >= 120.0):
+            self._last_node_redflag_clam_epoch[nid] = now
+            self._last_node_clam_epoch[nid] = now
+            scan_targets = redflag_paths[:5] if redflag_paths else ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"]
+            self.enqueue_task(
+                "clam_scan",
+                {"paths": scan_targets, "trigger": "red_flag", "auto_quarantine": True},
+                priority=1,
+                max_runtime_sec=180,
+                assigned_to=nid,
+            )
+            self._record_ledger(
+                "hive_redflag_clam_push",
+                "high",
+                "REDFLAG_CLAM_DISPATCHED",
+                f"Pushed targeted ClamAV scan to {nid} on red-flag event",
+                {"node_id": nid, "paths": scan_targets},
             )
 
         return True, f"Ingested digest from {nid}", broadcast
@@ -510,6 +547,80 @@ class FritnetHostHive:
     def ingest_website_sentinel_feed(self, feed: Dict[str, Any]) -> None:
         """Records latest `website-sentinel` SFTP/HTTP/TLS integrity scan feed."""
         self.website_sentinel_feed = redact_secrets_in_obj(dict(feed or {}))
+
+    @staticmethod
+    def is_node_idle(
+        node_info: Dict[str, Any],
+        max_cpu_pct: float = 35.0,
+        min_avail_mb: float = 512.0,
+    ) -> bool:
+        """Returns True if a workstation's telemetry shows it is idle enough for a scheduled scan."""
+        rm = node_info.get("resource_metrics") or {}
+        if not rm:
+            return False
+        if rm.get("throttled"):
+            return False
+        cpu = float(rm.get("cpu_percent", 100.0))
+        avail_mb = float(rm.get("mem_available_mb", 0.0))
+        if avail_mb <= 0.0:
+            # Fallback if only ram_percent is reported
+            return bool(rm.get("idle_for_delegation", False)) and cpu <= max_cpu_pct
+        return cpu <= max_cpu_pct and avail_mb >= min_avail_mb
+
+    @staticmethod
+    def is_host_idle(max_load_per_core: float = 0.65, min_avail_mb: float = 1024.0) -> bool:
+        """Returns True if the Host PC itself has low load and sufficient free RAM for idle scanning."""
+        try:
+            load_1m = os.getloadavg()[0]
+            cpus = max(1, os.cpu_count() or 1)
+            if (load_1m / cpus) > max_load_per_core:
+                return False
+            with open("/proc/meminfo", "r", encoding="utf-8") as mf:
+                for line in mf:
+                    if line.startswith("MemAvailable:"):
+                        kb = int(line.split()[1])
+                        return (kb / 1024.0) >= min_avail_mb
+        except Exception:
+            pass
+        return True
+
+    def schedule_idle_clam_scans(
+        self,
+        now: Optional[float] = None,
+        interval_sec: float = 21600.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Host-controlled idle-aware ClamAV scheduler: pushes scheduled `clam_scan` orders
+        only to connected workstations whose telemetry indicates they are idle.
+        """
+        ts = float(now if now is not None else time.time())
+        scheduled: List[Dict[str, Any]] = []
+        active_clam_targets = {
+            t.get("assigned_to")
+            for t in self.tasks.values()
+            if t.get("task_type") == "clam_scan" and t.get("status") in ("queued", "dispatched")
+        }
+        for nid, info in self.nodes.items():
+            if nid in active_clam_targets:
+                continue
+            if ts - self._last_node_clam_epoch.get(nid, 0.0) < interval_sec:
+                continue
+            if not self.is_node_idle(info):
+                continue
+            task = self.enqueue_task(
+                "clam_scan",
+                {
+                    "paths": ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"],
+                    "trigger": "idle_scheduled",
+                    "auto_quarantine": True,
+                },
+                priority=6,
+                max_runtime_sec=180,
+                assigned_to=nid,
+            )
+            self._last_node_clam_epoch[nid] = ts
+            scheduled.append(task)
+        return scheduled
 
     def run_host_clam_scan(
         self,
