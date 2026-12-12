@@ -305,7 +305,8 @@ class FritnetHiveServer:
                     hive.export_hud_snapshot()
                     node_info = hive.nodes.get(nid, {})
                     print(
-                        f"[fritnet-host-hive] [HANDSHAKE] node={nid} score={node_info.get('attestation_score')} "
+                        f"[fritnet-host-hive] [HANDSHAKE] node={nid} ver={node_info.get('software_version') or 'unknown'} "
+                        f"score={node_info.get('attestation_score')} "
                         f"mode={node_info.get('inference_mode')} escalated={node_info.get('escalated_count', 0)} "
                         f"filtered={node_info.get('noise_filtered_count', 0)}",
                         flush=True,
