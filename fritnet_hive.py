@@ -111,6 +111,7 @@ def main() -> int:
             token_dir=args.token_dir,
             snapshot_path=args.snapshot_path,
         )
+        hive.auto_clam_on_redflag = True
         for nid in args.register_node:
             tok = hive.register_node(nid)
             print(f"[hive] Registered node '{sanitize_node_id(nid)}' (token file: {os.path.join(args.token_dir, sanitize_node_id(nid) + '.token')}, len={len(tok)})")
@@ -131,14 +132,17 @@ def main() -> int:
         signal.signal(signal.SIGINT, _sig)
         signal.signal(signal.SIGTERM, _sig)
         last_maint = 0.0
+        last_host_clam = 0.0
         while not stop:
             now = time.time()
             if hive.drain_local_commands(args.command_db) > 0:
                 hive.export_hud_snapshot()
             if now - last_maint >= 600.0:
                 last_maint = now
-                clam_res = hive.run_host_clam_scan(["/tmp", "/var/tmp", "/dev/shm"])
-                print(f"[fritnet-host-hive] [CLAM] status={clam_res.get('status')} infected={len(clam_res.get('infected', []))}", flush=True)
+                if (now - last_host_clam >= 3600.0) and hive.is_host_idle():
+                    last_host_clam = now
+                    clam_res = hive.run_host_clam_scan(["/tmp", "/var/tmp", "/dev/shm"])
+                    print(f"[fritnet-host-hive] [CLAM] status={clam_res.get('status')} infected={len(clam_res.get('infected', []))}", flush=True)
                 ws_state = REPO_ROOT / "website-sentinel-agent" / "audit_state.json"
                 if ws_state.is_file():
                     try:
@@ -146,8 +150,7 @@ def main() -> int:
                             hive.ingest_website_sentinel_feed({"status": "active", "audit_state": json.load(wf)})
                     except Exception:
                         pass
-                if hive.nodes and not any(t.get("status") in ("queued", "dispatched") for t in hive.tasks.values()):
-                    hive.enqueue_task("clam_scan", {"paths": ["/tmp", "/var/tmp", "/dev/shm"]})
+                hive.schedule_idle_clam_scans(now=now)
                 hive.export_hud_snapshot()
             time.sleep(0.5)
         srv.stop()

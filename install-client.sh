@@ -62,9 +62,23 @@ PROF_ARGS=(--write-config --apply-systemd)
 python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
 
 AI_MODE="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
+TIER_NUM="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("tier", 1))')"
 MODEL_NAME="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("model") or "")')"
 CPU_QUOTA="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("cpu_quota", "50%"))')"
 NICE_VAL="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("nice", 10))')"
+
+# Ensure ClamAV CLI + freshclam signatures are installed on every workstation,
+# while keeping clamav-daemon disabled/idle (0 MB RAM) on low-RAM Tier 0/1 nodes
+# until the Host pushes an on-demand or idle-scheduled scan.
+if ! command -v clamscan >/dev/null 2>&1; then
+    echo "[install-client] Installing clamav & clamav-freshclam..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clamav clamav-freshclam || echo "[WARN] Could not install clamav automatically."
+fi
+systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
+if [ "${TIER_NUM:-1}" -le 1 ] 2>/dev/null; then
+    systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
+    echo "[install-client] Tier ${TIER_NUM}: clamav-daemon kept idle (0 MB RAM); Host-pushed scans will use one-shot clamscan."
+fi
 
 # Enforce 0600 on token file if present
 if [ -f "$TOKEN_FILE" ]; then
