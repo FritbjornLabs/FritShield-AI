@@ -203,7 +203,7 @@ def detect_hardware_profile(
         selected_tier = 3
     elif cores >= 4 and total_gb >= 7.0:
         selected_tier = 2
-    elif cores >= 2 and total_gb >= 3.5:
+    elif cores >= 2 and total_gb >= 3.0:
         selected_tier = 1
     else:
         selected_tier = 0
