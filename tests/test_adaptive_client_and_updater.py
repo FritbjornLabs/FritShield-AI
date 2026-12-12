@@ -220,6 +220,48 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertTrue(ledger.verify()[0])
         self.assertTrue(os.path.isfile(status_path))
 
+    def test_host_pushed_allowlisted_commands_dispatch_and_execute(self) -> None:
+        tok_dir = str(self.root / "tokens")
+        snap_path = str(self.root / "hive_snapshot.json")
+        cmd_db = str(self.root / "hive_commands.db")
+        ledger = ForensicLedger(str(self.root / "cmd_ledger.jsonl"))
+        hive = FritnetHostHive(ledger=ledger, token_dir=tok_dir, snapshot_path=snap_path)
+        tok = hive.register_node("ws-busy")
+
+        client = FritnetClientAI(
+            node_id="ws-busy",
+            token=tok,
+            resource_reader=lambda: {"cpu_percent": 95.0, "ram_percent": 50.0, "gpu_available": False},
+            network_reader=lambda: {
+                "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                "active_sockets_summary": {"listening": 1, "established": 0, "external_established": 0},
+            },
+            service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+            ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+        )
+        # Register node via handshake (cpu 95% -> throttled=True, idle_for_delegation=False)
+        hive.ingest_client_digest(client.prepare_connection_handshake())
+
+        # Unsupported command must be rejected
+        with self.assertRaises(ValueError):
+            FritnetHostHive.enqueue_local_command(cmd_db, "*", "arbitrary_shell")
+
+        # Enqueue allowlisted reapply_tier command -> drains & dispatches even though node is busy
+        row_id = FritnetHostHive.enqueue_local_command(cmd_db, "*", "reapply_tier")
+        self.assertGreater(row_id, 0)
+        drained = hive.drain_local_commands(cmd_db)
+        self.assertEqual(drained, 1)
+        dispatched = hive.dispatch_pending_tasks()
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0]["assigned_to"], "ws-busy")
+
+        completed = client.execute_delegated_task(dispatched[0])
+        self.assertEqual(completed["status"], "completed")
+        self.assertIn("tier", completed["result"])
+        ok_sub, _ = hive.submit_task_result(completed)
+        self.assertTrue(ok_sub)
+
 
 if __name__ == "__main__":
     unittest.main()

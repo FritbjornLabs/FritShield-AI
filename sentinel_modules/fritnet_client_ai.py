@@ -653,7 +653,8 @@ class FritnetClientAI:
             )
 
         resources = self.collect_resource_metrics()
-        if resources.get("throttled", False):
+        is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and task.get("task_type") in ("suite_update", "reapply_tier")
+        if resources.get("throttled", False) and not is_high_priority_cmd:
             return build_hive_task_delegation(
                 task_id=task["task_id"],
                 task_type=task["task_type"],
@@ -690,6 +691,50 @@ class FritnetClientAI:
             result = self.run_clam_scan(scan_paths)
             if result.get("status") == "infected":
                 status = "completed"
+        elif ttype == "suite_update":
+            home = os.path.expanduser("~")
+            repo_dirs = [
+                os.path.join(home, "sentinel-stack"),
+                os.path.join(home, "sentinel-console"),
+                os.path.join(home, "fritshield-net"),
+            ]
+            updated, up_to_date, skipped, errors = [], [], [], []
+            for rdir in repo_dirs:
+                if not os.path.isdir(os.path.join(rdir, ".git")):
+                    continue
+                rname = os.path.basename(rdir)
+                try:
+                    st_res = subprocess.run(["git", "-C", rdir, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+                    if st_res.returncode != 0 or st_res.stdout.strip():
+                        skipped.append(rname)
+                        continue
+                    pull_res = subprocess.run(["git", "-C", rdir, "pull", "--ff-only", "origin", "main"], capture_output=True, text=True, timeout=30)
+                    if pull_res.returncode != 0:
+                        errors.append(f"{rname}: {(pull_res.stderr or '').strip()[:120]}")
+                    elif "Already up to date" in (pull_res.stdout or ""):
+                        up_to_date.append(rname)
+                    else:
+                        updated.append(rname)
+                except Exception as exc:
+                    errors.append(f"{rname}: {exc}")
+            result = {
+                "updated": updated,
+                "up_to_date": up_to_date,
+                "skipped": skipped,
+                "errors": errors,
+                "needs_local_confirm": bool(updated),
+            }
+            if errors and not updated and not up_to_date:
+                status = "failed"
+        elif ttype == "reapply_tier":
+            try:
+                from client.hardware_profiler import detect_hardware_profile
+                prof = detect_hardware_profile()
+                self._load_tier_profile(prof)
+                result = {"tier": self.hardware_tier, "ai_mode": self.ai_mode, "model": self.ollama_model, "num_ctx": self.num_ctx}
+            except Exception as exc:
+                status = "failed"
+                result = {"error": str(exc)}
         elif ttype == "log_chunk_summary":
             chunk = str(payload.get("log_chunk", ""))
             framed = wrap_untrusted_logs(chunk, max_chars=2000)

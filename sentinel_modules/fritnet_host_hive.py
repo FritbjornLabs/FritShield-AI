@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import time
 import urllib.request
 import uuid
@@ -340,11 +341,13 @@ class FritnetHostHive:
         payload: Dict[str, Any],
         priority: int = 5,
         max_runtime_sec: int = 30,
+        assigned_to: str = "",
     ) -> Dict[str, Any]:
         """Enqueues a non-sensitive task into the `hive_task_delegation` queue."""
         task = build_hive_task_delegation(
             task_type=task_type,
             payload=payload,
+            assigned_to=assigned_to,
             priority=priority,
             max_runtime_sec=max_runtime_sec,
             status="queued",
@@ -353,13 +356,12 @@ class FritnetHostHive:
         return task
 
     def dispatch_pending_tasks(self) -> List[Dict[str, Any]]:
-        """Dispatches queued tasks to idle Fritnet clients within CPU/RAM thresholds."""
+        """Dispatches queued tasks to idle Fritnet clients (or targeted nodes for operator commands)."""
         idle_nodes = [
             nid for nid, info in self.nodes.items()
             if info.get("resource_metrics", {}).get("idle_for_delegation", False)
         ]
-        if not idle_nodes:
-            return []
+        all_nodes = list(self.nodes.keys())
 
         dispatched: List[Dict[str, Any]] = []
         queued = sorted(
@@ -367,7 +369,18 @@ class FritnetHostHive:
             key=lambda x: x.get("priority", 5),
         )
         for idx, task in enumerate(queued):
-            target_nid = idle_nodes[idx % len(idle_nodes)]
+            explicit_target = str(task.get("assigned_to") or "").strip()
+            if explicit_target:
+                if explicit_target not in self.nodes:
+                    continue
+                target_nid = explicit_target
+            elif int(task.get("priority", 5)) <= 2 and all_nodes:
+                target_nid = all_nodes[idx % len(all_nodes)]
+            elif idle_nodes:
+                target_nid = idle_nodes[idx % len(idle_nodes)]
+            else:
+                continue
+
             tok = self._get_node_token(target_nid)
             signed_task = build_hive_task_delegation(
                 task_id=task["task_id"],
@@ -382,6 +395,72 @@ class FritnetHostHive:
             self.tasks[task["task_id"]] = signed_task
             dispatched.append(signed_task)
         return dispatched
+
+    @staticmethod
+    def enqueue_local_command(db_path: str, target_node: str, task_type: str, payload: Optional[Dict[str, Any]] = None) -> int:
+        """Queues an allowlisted Host-to-Workstation command in a local SQLite IPC DB."""
+        from .hive_protocol import ALLOWED_TASK_TYPES
+        if task_type not in ALLOWED_TASK_TYPES:
+            raise ValueError(f"Unsupported command '{task_type}'. Allowed: {sorted(ALLOWED_TASK_TYPES)}")
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        with sqlite3.connect(db_path, timeout=10.0) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS host_commands (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target_node TEXT NOT NULL,
+                    task_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_epoch REAL NOT NULL,
+                    processed INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur = conn.execute(
+                "INSERT INTO host_commands (target_node, task_type, payload_json, created_epoch, processed) VALUES (?, ?, ?, ?, 0)",
+                (str(target_node or "*").strip(), task_type, json.dumps(payload or {}), time.time()),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def drain_local_commands(self, db_path: str) -> int:
+        """Drains pending allowlisted Host-to-Workstation commands from `db_path`."""
+        if not os.path.isfile(db_path):
+            return 0
+        count = 0
+        with sqlite3.connect(db_path, timeout=10.0) as conn:
+            conn.row_factory = sqlite3.Row
+            has_tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='host_commands'"
+            ).fetchone()
+            if not has_tbl:
+                return 0
+            rows = conn.execute(
+                "SELECT id, target_node, task_type, payload_json FROM host_commands WHERE processed = 0 ORDER BY id ASC"
+            ).fetchall()
+            for row in rows:
+                target = str(row["target_node"]).strip()
+                ttype = str(row["task_type"]).strip()
+                try:
+                    payload = json.loads(row["payload_json"])
+                except Exception:
+                    payload = {}
+                targets = list(self.nodes.keys()) if target in ("*", "all", "") else [sanitize_node_id(target)]
+                for nid in targets:
+                    self.enqueue_task(ttype, payload, priority=1, max_runtime_sec=60, assigned_to=nid)
+                    self._record_ledger(
+                        "hive_command_pushed",
+                        "info",
+                        ttype.upper(),
+                        f"Pushed allowlisted command '{ttype}' to node '{nid}'",
+                        {"target_node": nid, "task_type": ttype},
+                    )
+                    count += 1
+                conn.execute("UPDATE host_commands SET processed = 1 WHERE id = ?", (row["id"],))
+            conn.commit()
+        return count
 
     def submit_task_result(self, task_envelope: Dict[str, Any]) -> Tuple[bool, str]:
         """Processes a completed/rejected `hive_task_delegation` envelope from a client."""
