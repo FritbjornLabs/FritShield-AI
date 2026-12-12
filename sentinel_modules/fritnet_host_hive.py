@@ -430,36 +430,39 @@ class FritnetHostHive:
         if not os.path.isfile(db_path):
             return 0
         count = 0
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
-            conn.row_factory = sqlite3.Row
-            has_tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='host_commands'"
-            ).fetchone()
-            if not has_tbl:
-                return 0
-            rows = conn.execute(
-                "SELECT id, target_node, task_type, payload_json FROM host_commands WHERE processed = 0 ORDER BY id ASC"
-            ).fetchall()
-            for row in rows:
-                target = str(row["target_node"]).strip()
-                ttype = str(row["task_type"]).strip()
-                try:
-                    payload = json.loads(row["payload_json"])
-                except Exception:
-                    payload = {}
-                targets = list(self.nodes.keys()) if target in ("*", "all", "") else [sanitize_node_id(target)]
-                for nid in targets:
-                    self.enqueue_task(ttype, payload, priority=1, max_runtime_sec=60, assigned_to=nid)
-                    self._record_ledger(
-                        "hive_command_pushed",
-                        "info",
-                        ttype.upper(),
-                        f"Pushed allowlisted command '{ttype}' to node '{nid}'",
-                        {"target_node": nid, "task_type": ttype},
-                    )
-                    count += 1
-                conn.execute("UPDATE host_commands SET processed = 1 WHERE id = ?", (row["id"],))
-            conn.commit()
+        try:
+            with sqlite3.connect(db_path, timeout=10.0) as conn:
+                conn.row_factory = sqlite3.Row
+                has_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='host_commands'"
+                ).fetchone()
+                if not has_tbl:
+                    return 0
+                rows = conn.execute(
+                    "SELECT id, target_node, task_type, payload_json FROM host_commands WHERE processed = 0 ORDER BY id ASC"
+                ).fetchall()
+                for row in rows:
+                    target = str(row["target_node"]).strip()
+                    ttype = str(row["task_type"]).strip()
+                    try:
+                        payload = json.loads(row["payload_json"])
+                    except Exception:
+                        payload = {}
+                    targets = list(self.nodes.keys()) if target in ("*", "all", "") else [sanitize_node_id(target)]
+                    for nid in targets:
+                        self.enqueue_task(ttype, payload, priority=1, max_runtime_sec=60, assigned_to=nid)
+                        self._record_ledger(
+                            "hive_command_pushed",
+                            "info",
+                            ttype.upper(),
+                            f"Pushed allowlisted command '{ttype}' to node '{nid}'",
+                            {"target_node": nid, "task_type": ttype},
+                        )
+                        count += 1
+                    conn.execute("UPDATE host_commands SET processed = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+        except sqlite3.OperationalError:
+            return 0
         return count
 
     def submit_task_result(self, task_envelope: Dict[str, Any]) -> Tuple[bool, str]:
