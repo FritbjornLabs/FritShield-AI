@@ -54,6 +54,7 @@ def main() -> int:
     p_host.add_argument("--token-dir", default=DEFAULT_NODE_TOKEN_DIR)
     p_host.add_argument("--snapshot-path", default=DEFAULT_HIVE_SNAPSHOT_PATH)
     p_host.add_argument("--ledger-path", default="/var/lib/sentinel-healer/forensic_ledger.jsonl")
+    p_host.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
     p_host.add_argument("--register-node", action="append", default=[], help="Pre-register a client node_id")
     p_host.add_argument("--pair", action="store_true", help="Print a single-use pairing code for a new client")
     p_host.add_argument("--pair-ttl", type=int, default=300, help="Pairing code TTL in seconds (default: 300)")
@@ -78,12 +79,22 @@ def main() -> int:
     p_net.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
     p_net.add_argument("--apply", action="store_true")
 
+    p_push = sub.add_parser("push-command", help="Push an allowlisted command to connected workstations")
+    p_push.add_argument("--node", default="*", help="Target node_id or '*' for all connected nodes")
+    p_push.add_argument("--cmd", required=True, choices=["suite_update", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup"])
+    p_push.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
+
     args = parser.parse_args()
 
     if args.mode == "configure-network":
         res = configure_local_hive_network(port=args.port, apply=args.apply)
         print(json.dumps(res, indent=2))
         return 0 if not res["errors"] else 1
+
+    if args.mode == "push-command":
+        row_id = FritnetHostHive.enqueue_local_command(args.command_db, args.node, args.cmd)
+        print(json.dumps({"ok": True, "command_id": row_id, "node": args.node, "cmd": args.cmd}))
+        return 0
 
     if args.mode == "discover":
         found = discover_hive_host(port=args.port, candidates=args.candidate)
@@ -122,6 +133,8 @@ def main() -> int:
         last_maint = 0.0
         while not stop:
             now = time.time()
+            if hive.drain_local_commands(args.command_db) > 0:
+                hive.export_hud_snapshot()
             if now - last_maint >= 600.0:
                 last_maint = now
                 clam_res = hive.run_host_clam_scan(["/tmp", "/var/tmp", "/dev/shm"])

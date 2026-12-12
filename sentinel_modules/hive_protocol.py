@@ -26,7 +26,7 @@ HIVE_SCHEMA_VERSION = "1.0"
 DEFAULT_NODE_TOKEN_DIR = "/etc/sentinel-healer/hive_tokens"
 MAX_DIGEST_EVENTS = 200
 ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback", "deterministic_only"})
-ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan"})
+ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan", "suite_update", "reapply_tier"})
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
 
 
