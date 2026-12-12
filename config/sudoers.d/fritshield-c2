@@ -1,0 +1,8 @@
+# FritShield C2 least-privilege sudoers rules (Ubuntu / sudo-rs compatible)
+fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-nft-lockdown apply *
+fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-nft-lockdown check *
+fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-nft-lockdown remove
+fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-nft-lockdown status
+fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-key-promote *
+fritshield ALL=(root) NOPASSWD: /usr/bin/systemctl restart --no-block fritnet-client-ai.service
+fritshield ALL=(root) NOPASSWD: /usr/bin/systemctl is-active fritnet-client-ai.service

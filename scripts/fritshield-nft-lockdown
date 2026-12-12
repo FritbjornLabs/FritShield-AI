@@ -1,0 +1,371 @@
+#!/usr/bin/python3
+"""
+Root-owned nftables containment helper for FritShield / Fritnet.
+
+Installed at /usr/local/libexec/fritshield-nft-lockdown (0755 root:root) and
+invoked via tightly scoped sudoers rules by the unprivileged `fritshield` user.
+Strictly validates scalar CLI arguments in pure Python (zero shell invocation)
+and confines all firewall mutations to ``table inet fritshield_lockdown``.
+
+Accepted subcommands:
+  apply <host_ip_or_NONE> <ssh_port> <hive_port> [underlay_csv]
+  check <host_ip_or_NONE> <ssh_port> <hive_port> [underlay_csv]
+  remove
+  status
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from typing import List, Optional, Sequence, Tuple
+
+NFT_BIN = "/usr/sbin/nft"
+TABLE_FAMILY = "inet"
+TABLE_NAME = "fritshield_lockdown"
+
+LATERAL_IPV4_CIDRS: Tuple[str, ...] = (
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+)
+LATERAL_IPV6_CIDRS: Tuple[str, ...] = (
+    "fc00::/7",
+    "fe80::/10",
+)
+OVERLAY_VPN_SUBNETS: Tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("10.88.0.0/24"),
+)
+
+_PORT_TOKEN_RE = re.compile(r"^[0-9]{1,5}$")
+_MAX_UNDERLAY_ITEMS = 32
+
+
+def _validate_host_ip(raw_ip: Optional[str]) -> Optional[str]:
+    if raw_ip is None:
+        return None
+    if not isinstance(raw_ip, str) or not raw_ip or raw_ip != raw_ip.strip():
+        raise ValueError(f"Invalid host IP: {raw_ip!r}")
+    if "%" in raw_ip or "/" in raw_ip or any(ch.isspace() for ch in raw_ip):
+        raise ValueError(f"Invalid host IP characters: {raw_ip!r}")
+    addr = ipaddress.ip_address(raw_ip)
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError(f"Disallowed host IP (unspecified/multicast): {raw_ip!r}")
+    return str(addr)
+
+
+def _validate_port_arg(raw_port: str) -> int:
+    if not isinstance(raw_port, str) or not _PORT_TOKEN_RE.fullmatch(raw_port):
+        raise ValueError(f"Invalid port argument: {raw_port!r}")
+    val = int(raw_port)
+    if val < 1 or val > 65535:
+        raise ValueError(f"Port out of range (1..65535): {val}")
+    return val
+
+
+def _parse_underlay_csv(raw_csv: Optional[str]) -> Tuple[Tuple[int, ...], Tuple[str, ...]]:
+    if raw_csv is None or raw_csv == "":
+        return (), ()
+    if not isinstance(raw_csv, str) or any(ch.isspace() for ch in raw_csv) or ";" in raw_csv:
+        raise ValueError(f"Invalid underlay CSV: {raw_csv!r}")
+    parts = raw_csv.split(",")
+    if len(parts) > _MAX_UNDERLAY_ITEMS:
+        raise ValueError("Too many underlay CSV entries")
+    ports: List[int] = []
+    peers: List[str] = []
+    for tok in parts:
+        if not tok:
+            raise ValueError(f"Empty token in underlay CSV: {raw_csv!r}")
+        if _PORT_TOKEN_RE.fullmatch(tok):
+            ports.append(_validate_port_arg(tok))
+        else:
+            norm_ip = _validate_host_ip(tok)
+            if norm_ip is None:
+                raise ValueError(f"Invalid peer IP in underlay CSV: {tok!r}")
+            peers.append(norm_ip)
+    if peers and not ports:
+        raise ValueError("Underlay peers require at least one UDP port")
+    return tuple(sorted(set(ports))), tuple(sorted(set(peers)))
+
+
+def _is_overlay_vpn_ip(norm_ip: Optional[str]) -> bool:
+    if norm_ip is None:
+        return False
+    addr = ipaddress.ip_address(norm_ip)
+    if addr.version != 4:
+        return False
+    return any(addr in net for net in OVERLAY_VPN_SUBNETS)
+
+
+def _format_nft_set(items: Sequence[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    return "{ " + ", ".join(items) + " }"
+
+
+def render_lockdown_ruleset(
+    host_ip: Optional[str],
+    ssh_port: int,
+    hive_port: int,
+    underlay_ports: Tuple[int, ...] = (),
+    underlay_peers: Tuple[str, ...] = (),
+) -> str:
+    port_expr = _format_nft_set([str(p) for p in sorted({ssh_port, hive_port})])
+    input_rules: List[str] = ['        iifname "lo" accept']
+    output_rules: List[str] = ['        oifname "lo" accept']
+
+    if host_ip is not None:
+        host_addr = ipaddress.ip_address(host_ip)
+        if host_addr.version == 4:
+            input_rules.append(
+                f"        ip saddr {host_ip} tcp sport {port_expr} ct state established,related accept"
+            )
+            input_rules.append(
+                f"        ip saddr {host_ip} tcp dport {port_expr} ct state new,established,related accept"
+            )
+            output_rules.append(
+                f"        ip daddr {host_ip} tcp dport {port_expr} ct state new,established,related accept"
+            )
+            output_rules.append(
+                f"        ip daddr {host_ip} tcp sport {port_expr} ct state established,related accept"
+            )
+        else:
+            ndp = "        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept"
+            input_rules.append(ndp)
+            input_rules.append(
+                f"        ip6 saddr {host_ip} tcp sport {port_expr} ct state established,related accept"
+            )
+            input_rules.append(
+                f"        ip6 saddr {host_ip} tcp dport {port_expr} ct state new,established,related accept"
+            )
+            output_rules.append(ndp)
+            output_rules.append(
+                f"        ip6 daddr {host_ip} tcp dport {port_expr} ct state new,established,related accept"
+            )
+            output_rules.append(
+                f"        ip6 daddr {host_ip} tcp sport {port_expr} ct state established,related accept"
+            )
+
+        if underlay_ports:
+            udp_port_expr = _format_nft_set([str(p) for p in underlay_ports])
+            if underlay_peers:
+                v4_peers = [p for p in underlay_peers if ipaddress.ip_address(p).version == 4]
+                v6_peers = [p for p in underlay_peers if ipaddress.ip_address(p).version == 6]
+                if v4_peers:
+                    peer_expr4 = _format_nft_set(v4_peers)
+                    input_rules.append(
+                        f"        ip saddr {peer_expr4} udp sport {udp_port_expr} ct state established,related accept"
+                    )
+                    input_rules.append(
+                        f"        ip saddr {peer_expr4} udp dport {udp_port_expr} ct state new,established,related accept"
+                    )
+                    output_rules.append(
+                        f"        ip daddr {peer_expr4} udp dport {udp_port_expr} ct state new,established,related accept"
+                    )
+                    output_rules.append(
+                        f"        ip daddr {peer_expr4} udp sport {udp_port_expr} ct state established,related accept"
+                    )
+                if v6_peers:
+                    if host_addr.version != 6:
+                        ndp = "        icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept"
+                        input_rules.append(ndp)
+                        output_rules.append(ndp)
+                    peer_expr6 = _format_nft_set(v6_peers)
+                    input_rules.append(
+                        f"        ip6 saddr {peer_expr6} udp sport {udp_port_expr} ct state established,related accept"
+                    )
+                    input_rules.append(
+                        f"        ip6 saddr {peer_expr6} udp dport {udp_port_expr} ct state new,established,related accept"
+                    )
+                    output_rules.append(
+                        f"        ip6 daddr {peer_expr6} udp dport {udp_port_expr} ct state new,established,related accept"
+                    )
+                    output_rules.append(
+                        f"        ip6 daddr {peer_expr6} udp sport {udp_port_expr} ct state established,related accept"
+                    )
+            elif _is_overlay_vpn_ip(host_ip):
+                input_rules.append(
+                    f"        udp sport {udp_port_expr} ct state established,related accept"
+                )
+                output_rules.append(
+                    f"        udp dport {udp_port_expr} ct state established,related accept"
+                )
+
+    lateral_v4 = _format_nft_set(LATERAL_IPV4_CIDRS)
+    lateral_v6 = _format_nft_set(LATERAL_IPV6_CIDRS)
+    input_rules.append(f"        ip saddr {lateral_v4} counter drop")
+    input_rules.append(f"        ip6 saddr {lateral_v6} counter drop")
+    output_rules.append(f"        ip daddr {lateral_v4} counter drop")
+    output_rules.append(f"        ip6 daddr {lateral_v6} counter drop")
+
+    return "\n".join(
+        [
+            f"table {TABLE_FAMILY} {TABLE_NAME}",
+            f"flush table {TABLE_FAMILY} {TABLE_NAME}",
+            f"table {TABLE_FAMILY} {TABLE_NAME} {{",
+            "    chain input {",
+            "        type filter hook input priority -10; policy drop;",
+            *input_rules,
+            "    }",
+            "",
+            "    chain output {",
+            "        type filter hook output priority -10; policy drop;",
+            *output_rules,
+            "    }",
+            "}",
+            "",
+        ]
+    )
+
+
+def _run_nft(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [NFT_BIN, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        shell=False,
+    )
+
+
+def _is_table_absent(stderr: str, stdout: str = "") -> bool:
+    combined = f"{stderr}\n{stdout}".lower()
+    return "no such file or directory" in combined or "does not exist" in combined
+
+
+def _handle_check_or_apply(argv: Sequence[str], apply_changes: bool) -> int:
+    if len(argv) not in (3, 4):
+        print(
+            "Usage: fritshield-nft-lockdown {apply|check} <host_ip_or_NONE> <ssh_port> <hive_port> [underlay_csv]",
+            file=sys.stderr,
+        )
+        return 2
+
+    raw_host, raw_ssh, raw_hive = argv[0], argv[1], argv[2]
+    raw_underlay = argv[3] if len(argv) == 4 else None
+
+    try:
+        host_ip = None if raw_host == "NONE" else _validate_host_ip(raw_host)
+        ssh_port = _validate_port_arg(raw_ssh)
+        hive_port = _validate_port_arg(raw_hive)
+        underlay_ports, underlay_peers = _parse_underlay_csv(raw_underlay)
+    except ValueError as exc:
+        print(f"Invalid argument: {exc}", file=sys.stderr)
+        return 2
+
+    ruleset = render_lockdown_ruleset(
+        host_ip=host_ip,
+        ssh_port=ssh_port,
+        hive_port=hive_port,
+        underlay_ports=underlay_ports,
+        underlay_peers=underlay_peers,
+    )
+
+    tmpdir = tempfile.mkdtemp(prefix="fritshield-nft-")
+    os.chmod(tmpdir, 0o700)
+    ruleset_path = os.path.join(tmpdir, "ruleset.nft")
+    try:
+        fd = os.open(
+            ruleset_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            os.write(fd, ruleset.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        check_proc = _run_nft(["-c", "-f", ruleset_path])
+        if check_proc.returncode != 0:
+            if check_proc.stdout:
+                sys.stdout.write(check_proc.stdout)
+            if check_proc.stderr:
+                sys.stderr.write(check_proc.stderr)
+            return int(check_proc.returncode)
+
+        if not apply_changes:
+            if check_proc.stdout:
+                sys.stdout.write(check_proc.stdout)
+            return 0
+
+        apply_proc = _run_nft(["-f", ruleset_path])
+        if apply_proc.stdout:
+            sys.stdout.write(apply_proc.stdout)
+        if apply_proc.stderr:
+            sys.stderr.write(apply_proc.stderr)
+        return int(apply_proc.returncode)
+    finally:
+        try:
+            if os.path.exists(ruleset_path):
+                os.unlink(ruleset_path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+
+def _handle_remove(argv: Sequence[str]) -> int:
+    if len(argv) != 0:
+        print("Usage: fritshield-nft-lockdown remove", file=sys.stderr)
+        return 2
+    list_proc = _run_nft(["list", "table", TABLE_FAMILY, TABLE_NAME])
+    if list_proc.returncode != 0:
+        if _is_table_absent(list_proc.stderr, list_proc.stdout):
+            sys.stdout.write(f"table {TABLE_FAMILY} {TABLE_NAME} already absent\n")
+            return 0
+        if list_proc.stderr:
+            sys.stderr.write(list_proc.stderr)
+        return int(list_proc.returncode)
+
+    del_proc = _run_nft(["delete", "table", TABLE_FAMILY, TABLE_NAME])
+    if del_proc.stdout:
+        sys.stdout.write(del_proc.stdout)
+    if del_proc.stderr:
+        sys.stderr.write(del_proc.stderr)
+    return int(del_proc.returncode)
+
+
+def _handle_status(argv: Sequence[str]) -> int:
+    if len(argv) != 0:
+        print("Usage: fritshield-nft-lockdown status", file=sys.stderr)
+        return 2
+    proc = _run_nft(["list", "table", TABLE_FAMILY, TABLE_NAME])
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    return int(proc.returncode)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        print(
+            "Usage: fritshield-nft-lockdown {apply|check|remove|status} ...",
+            file=sys.stderr,
+        )
+        return 2
+    subcmd, rest = args[0], args[1:]
+    if subcmd == "apply":
+        return _handle_check_or_apply(rest, apply_changes=True)
+    if subcmd == "check":
+        return _handle_check_or_apply(rest, apply_changes=False)
+    if subcmd == "remove":
+        return _handle_remove(rest)
+    if subcmd == "status":
+        return _handle_status(rest)
+    print(f"Unknown subcommand: {subcmd!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

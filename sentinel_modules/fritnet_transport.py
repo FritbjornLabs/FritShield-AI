@@ -25,6 +25,7 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +40,7 @@ from .hive_protocol import (
     sign_hive_payload,
     verify_hive_payload,
 )
+from .nftables_containment import validate_host_ip
 
 DEFAULT_HIVE_PORT = 8790
 MAX_HIVE_BODY_BYTES = 512 * 1024
@@ -326,8 +328,7 @@ class FritnetHiveServer:
                     except ValueError:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_node_id"})
                         return
-                    tok = hive._get_node_token(nid)
-                    if not tok or not verify_hive_payload(body, tok):
+                    if not hive._verify_node_token_or_pending(nid, body):
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                         return
                     hive.dispatch_pending_tasks()
@@ -368,6 +369,54 @@ class FritnetHiveServer:
                     self._send_json(HTTPStatus.OK, {"ok": True, "escalation": record})
                     return
 
+                if self.path == "/hive/v1/c2/poll":
+                    res = hive.handle_c2_poll(body)
+                    if not res.get("ok"):
+                        err_code = str(res.get("error_code", ""))
+                        if err_code in ("INVALID_SIGNATURE", "UNREGISTERED_NODE"):
+                            status = HTTPStatus.UNAUTHORIZED
+                        elif err_code == "C2_KEY_UNCONFIGURED":
+                            status = HTTPStatus.SERVICE_UNAVAILABLE
+                        else:
+                            status = HTTPStatus.BAD_REQUEST
+                        self._send_json(status, res)
+                        return
+                    hive.export_hud_snapshot()
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if self.path == "/hive/v1/c2/ack":
+                    res = hive.handle_c2_ack(body)
+                    if not res.get("ok"):
+                        err_code = str(res.get("error_code", ""))
+                        if err_code in ("INVALID_SIGNATURE", "UNREGISTERED_NODE"):
+                            status = HTTPStatus.UNAUTHORIZED
+                        elif err_code == "LEDGER_COMMIT_FAILED":
+                            status = HTTPStatus.INTERNAL_SERVER_ERROR
+                        else:
+                            status = HTTPStatus.BAD_REQUEST
+                        self._send_json(status, res)
+                        return
+                    hive.export_hud_snapshot()
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if self.path == "/hive/v1/c2/quorum_check":
+                    res = hive.handle_quorum_check(body)
+                    if res.get("schema_type") == "c2_quorum_response":
+                        hive.export_hud_snapshot()
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    err_code = str(res.get("error_code", ""))
+                    if err_code in ("INVALID_SIGNATURE", "UNREGISTERED_NODE"):
+                        status = HTTPStatus.UNAUTHORIZED
+                    elif err_code == "C2_KEY_UNCONFIGURED":
+                        status = HTTPStatus.SERVICE_UNAVAILABLE
+                    else:
+                        status = HTTPStatus.BAD_REQUEST
+                    self._send_json(status, res)
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
         class _ReusableHTTPServer(ThreadingHTTPServer):
@@ -395,6 +444,42 @@ def _post_hive_json(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dic
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def poll_c2_directives(host_url: str, poll_payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    """Posts an HMAC-signed `C2PollRequest` to `/hive/v1/c2/poll`."""
+    return _post_hive_json(f"{host_url.rstrip('/')}/hive/v1/c2/poll", poll_payload, timeout=timeout)
+
+
+def send_c2_ack(host_url: str, ack_payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
+    """Posts an HMAC-signed `C2AckEnvelope` to `/hive/v1/c2/ack`."""
+    return _post_hive_json(f"{host_url.rstrip('/')}/hive/v1/c2/ack", ack_payload, timeout=timeout)
+
+
+def send_quorum_check(host_url: str, quorum_payload: Dict[str, Any], timeout: int = 5) -> Dict[str, Any]:
+    """Posts an HMAC-signed `QuorumCheckRequest` to `/hive/v1/c2/quorum_check`."""
+    return _post_hive_json(f"{host_url.rstrip('/')}/hive/v1/c2/quorum_check", quorum_payload, timeout=timeout)
+
+
+def _extract_host_ip_from_url(host_url: str) -> Optional[str]:
+    try:
+        parsed = urllib.parse.urlparse(host_url)
+        host = parsed.hostname
+        if not host:
+            return None
+        try:
+            return validate_host_ip(host)
+        except ValueError:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            for info in infos:
+                addr = info[4][0]
+                try:
+                    return validate_host_ip(addr)
+                except ValueError:
+                    continue
+    except Exception:
+        return None
+    return None
 
 
 def pair_with_hive_host(
@@ -451,33 +536,89 @@ def run_client_sync_cycle(
     Executes one full Tier-1 <-> Tier-2 sync cycle over HTTP:
     1. Prepares signed `client_telemetry_digest` (Ollama or deterministic fallback/only)
     2. Queues in SQLite `OutboxStore` (if provided) and flushes due digests with backoff
-    3. Proxies any high/critical escalated anomalies to Host `/hive/v1/cloud_escalate`
-    4. Polls `/hive/v1/tasks/poll`, executes any delegated tasks, and posts `/hive/v1/tasks/result`
+    3. If `client.c2_dispatcher` is configured, polls `/hive/v1/c2/poll` (or ticks dead-man's
+       switch on failure), verifies `C2HeartbeatAck`, executes signed directives, posts ACKs,
+       and flushes `outbox.pending_breach_alerts()` via `/hive/v1/c2/ack`
+    4. Proxies any high/critical escalated anomalies to Host `/hive/v1/cloud_escalate`
+    5. Polls `/hive/v1/tasks/poll`, executes any delegated tasks, and posts `/hive/v1/tasks/result`
     """
     base = host_url.rstrip("/")
+    eff_outbox = outbox if outbox is not None else getattr(client, "outbox_store", None)
+    host_ip = _extract_host_ip_from_url(base)
     digest = client.prepare_connection_handshake(raw_events=raw_events)
     handshake_resp: Dict[str, Any] = {"ok": False}
 
-    if outbox is not None:
-        outbox.enqueue(digest)
-        for item in outbox.pending(limit=10):
+    if eff_outbox is not None:
+        eff_outbox.enqueue(digest)
+        for item in eff_outbox.pending(limit=10):
             did = item["digest_id"]
             try:
                 resp = _post_hive_json(f"{base}/hive/v1/handshake", item["digest"], timeout=timeout)
                 if resp.get("ok"):
-                    outbox.mark_sent(did)
+                    eff_outbox.mark_sent(did)
                     handshake_resp = resp
                 else:
-                    outbox.mark_failed(did)
+                    eff_outbox.mark_failed(did)
             except Exception:
-                outbox.mark_failed(did)
+                eff_outbox.mark_failed(did)
+    elif client.c2_dispatcher is not None:
+        try:
+            handshake_resp = _post_hive_json(f"{base}/hive/v1/handshake", digest, timeout=timeout)
+        except Exception:
+            handshake_resp = {"ok": False}
     else:
         handshake_resp = _post_hive_json(f"{base}/hive/v1/handshake", digest, timeout=timeout)
+
+    if handshake_resp.get("ok") and client.state_machine is not None and host_ip is not None:
+        with client.state_machine._lock:
+            if client.state_machine._hive_host_ip != host_ip:
+                client.state_machine._hive_host_ip = host_ip
+                client.state_machine._persist_state(allow_symlink_skip=True)
 
     bcast = handshake_resp.get("host_rule_broadcast")
     bcast_applied = False
     if isinstance(bcast, dict):
         bcast_applied, _ = client.apply_host_rule_broadcast(bcast)
+
+    c2_poll_ok: Optional[bool] = None
+    c2_directives_processed = 0
+    forensic_alerts_flushed = 0
+    if client.c2_dispatcher is not None:
+        try:
+            poll_req = client.build_c2_poll_payload()
+            poll_resp = poll_c2_directives(base, poll_req, timeout=timeout)
+            c2_res = client.handle_c2_poll_response(
+                poll_resp,
+                expected_nonce=poll_req["nonce"],
+                host_ip=host_ip,
+            )
+            c2_poll_ok = bool(c2_res.get("ok"))
+            c2_directives_processed = len(c2_res.get("results", []))
+            for ack_env in c2_res.get("acks", []):
+                try:
+                    send_c2_ack(base, ack_env, timeout=timeout)
+                except Exception:
+                    pass
+        except Exception:
+            c2_poll_ok = False
+            if client.state_machine is not None:
+                client.state_machine.tick_heartbeat(poll_failed=True)
+
+        if eff_outbox is not None and hasattr(eff_outbox, "pending_breach_alerts"):
+            alerts = eff_outbox.pending_breach_alerts(limit=20)
+            if alerts:
+                try:
+                    flush_ack = client.build_c2_ack_payload(
+                        status="alert_flush",
+                        detail=f"Flushing {len(alerts)} forensic breach alert(s)",
+                        forensic_alerts=alerts,
+                    )
+                    ack_resp = send_c2_ack(base, flush_ack, timeout=timeout)
+                    if isinstance(ack_resp, dict) and ack_resp.get("ok") is True:
+                        ev_ids = [str(a["event_id"]) for a in alerts if a.get("event_id")]
+                        forensic_alerts_flushed = eff_outbox.mark_forensic_delivered(ev_ids)
+                except Exception:
+                    pass
 
     escalations_sent = 0
     if escalate_to_host:
@@ -528,8 +669,12 @@ def run_client_sync_cycle(
         "inference_mode": digest.get("inference_mode"),
         "hardware_tier": digest.get("hardware_tier"),
         "active_model": digest.get("active_model"),
-        "outbox_queued": outbox.stats()["queued"] if outbox is not None else 0,
+        "outbox_queued": eff_outbox.stats()["queued"] if eff_outbox is not None else 0,
         "broadcast_applied": bcast_applied,
         "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
+        "posture": client.current_posture(),
+        "c2_poll_ok": c2_poll_ok,
+        "c2_directives_processed": c2_directives_processed,
+        "forensic_alerts_flushed": forensic_alerts_flushed,
     }

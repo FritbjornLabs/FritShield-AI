@@ -1,15 +1,34 @@
 [Unit]
-Description=Fritnet Tier-1 Client Edge Sentinel & Handshake Agent
+Description=Fritnet Tier-1 Adaptive Client Edge Sentinel & C2 Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/sentinel-stack/fritnet_hive.py client --interval 30
+User=fritshield
+Group=fritshield
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --interval 30 --token-path /var/lib/fritshield/node.token --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
 Restart=always
 RestartSec=10
-NoNewPrivileges=true
+RuntimeDirectory=fritshield
+RuntimeDirectoryMode=0755
+StateDirectory=fritshield
+StateDirectoryMode=0700
+NoNewPrivileges=false
+RestrictSUIDSGID=no
+ProtectSystem=strict
+ProtectHome=read-only
 PrivateTmp=true
+ReadWritePaths=/var/lib/fritshield /run/fritshield
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fritnet-client-ai
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

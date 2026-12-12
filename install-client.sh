@@ -23,7 +23,9 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TIER_ARG=""
 MODEL_ARG=""
 HOST_ARG=""
-TOKEN_FILE="${TARGET_HOME}/.config/fritshield-net/node.token"
+TOKEN_FILE="/var/lib/fritshield/node.token"
+LEGACY_ETC_TOKEN_FILE="/etc/fritshield/node.token"
+LEGACY_TOKEN_FILE="${TARGET_HOME}/.config/fritshield-net/node.token"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -42,7 +44,41 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-mkdir -p /etc/fritnet /opt/sentinel-healer /var/lib/sentinel-healer
+mkdir -p /etc/fritnet /etc/fritshield /opt/sentinel-healer /var/lib/sentinel-healer /var/lib/fritshield /var/lib/fritshield/quarantine /run/fritshield
+
+# Provision unprivileged fritshield service user and group
+if ! getent group fritshield >/dev/null 2>&1; then
+    groupadd --system fritshield
+fi
+if ! id -u fritshield >/dev/null 2>&1; then
+    useradd --system --gid fritshield --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin fritshield
+fi
+
+chown root:fritshield /etc/fritshield
+chmod 750 /etc/fritshield
+chown -R fritshield:fritshield /var/lib/fritshield
+chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
+chown fritshield:fritshield /run/fritshield
+chmod 755 /run/fritshield
+
+# Ensure Python crypto + schema dependencies for system /usr/bin/python3
+if ! python3 -c "import cryptography, pydantic" >/dev/null 2>&1; then
+    echo "[install-client] Installing python3-cryptography & python3-pydantic..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-cryptography python3-pydantic || echo "[WARN] Could not install python3-cryptography/python3-pydantic automatically."
+fi
+
+# Install root-owned C2 privilege-separated helpers and scoped sudoers policy
+install -d -m 755 -o root -g root /usr/local/libexec
+install -m 755 -o root -g root "${SCRIPT_DIR}/scripts/fritshield-nft-lockdown" /usr/local/libexec/fritshield-nft-lockdown
+install -m 755 -o root -g root "${SCRIPT_DIR}/scripts/fritshield-key-promote" /usr/local/libexec/fritshield-key-promote
+install -m 440 -o root -g root "${SCRIPT_DIR}/config/sudoers.d/fritshield-c2" /etc/sudoers.d/fritshield-c2
+if command -v visudo >/dev/null 2>&1; then
+    if ! visudo -cf /etc/sudoers.d/fritshield-c2 >/dev/null 2>&1; then
+        echo "[ERROR] Invalid sudoers syntax in /etc/sudoers.d/fritshield-c2" >&2
+        rm -f /etc/sudoers.d/fritshield-c2
+        exit 1
+    fi
+fi
 
 # Copy runtime modules to /opt/sentinel-healer
 cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
@@ -60,8 +96,8 @@ PROF_ARGS=(--write-config --apply-systemd)
 [ -n "$TIER_ARG" ] && PROF_ARGS+=(--tier "$TIER_ARG")
 [ -n "$MODEL_ARG" ] && PROF_ARGS+=(--model "$MODEL_ARG")
 python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
-if [ -f /etc/fritnet/client_tier.json ] && id "$TARGET_USER" >/dev/null 2>&1; then
-    chown "root:$(id -gn "$TARGET_USER")" /etc/fritnet/client_tier.json
+if [ -f /etc/fritnet/client_tier.json ]; then
+    chown root:fritshield /etc/fritnet/client_tier.json
     chmod 640 /etc/fritnet/client_tier.json
 fi
 
@@ -84,9 +120,21 @@ if [ "${TIER_NUM:-1}" -le 1 ] 2>/dev/null; then
     echo "[install-client] Tier ${TIER_NUM}: clamav-daemon kept idle (0 MB RAM); Host-pushed scans will use one-shot clamscan."
 fi
 
-# Enforce 0600 on token file if present
-if [ -f "$TOKEN_FILE" ]; then
+# Migrate legacy node token if needed and enforce 0600 fritshield:fritshield on token file
+if [ "$TOKEN_FILE" = "/var/lib/fritshield/node.token" ] && [ ! -e "$TOKEN_FILE" ]; then
+    if [ -f "$LEGACY_ETC_TOKEN_FILE" ] && [ ! -L "$LEGACY_ETC_TOKEN_FILE" ]; then
+        install -m 600 -o fritshield -g fritshield "$LEGACY_ETC_TOKEN_FILE" "$TOKEN_FILE"
+    elif [ -f "$LEGACY_TOKEN_FILE" ] && [ ! -L "$LEGACY_TOKEN_FILE" ]; then
+        install -m 600 -o fritshield -g fritshield "$LEGACY_TOKEN_FILE" "$TOKEN_FILE"
+    fi
+fi
+if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
+    chown fritshield:fritshield "$TOKEN_FILE"
     chmod 600 "$TOKEN_FILE"
+fi
+if [ -f /etc/fritshield/host_pubkey.ed25519 ] && [ ! -L /etc/fritshield/host_pubkey.ed25519 ]; then
+    chown root:fritshield /etc/fritshield/host_pubkey.ed25519
+    chmod 644 /etc/fritshield/host_pubkey.ed25519
 fi
 
 # Install/configure Ollama only when ai_mode == ollama
@@ -106,25 +154,43 @@ else
     echo "[install-client] Tier 0 (deterministic_only): skipping Ollama install/pull."
 fi
 
-# Install tier-matched fritnet-client-ai.service (system unit running as TARGET_USER)
+# Install hardened tier-matched fritnet-client-ai.service (system unit running as fritshield)
 HOST_FLAG=""
 [ -n "$HOST_ARG" ] && HOST_FLAG="--host ${HOST_ARG} "
 cat > /etc/systemd/system/fritnet-client-ai.service <<EOF
 [Unit]
-Description=Fritnet Tier-1 Adaptive Client Edge Sentinel
+Description=Fritnet Tier-1 Adaptive Client Edge Sentinel & C2 Agent
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=${TARGET_USER}
-ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client ${HOST_FLAG}--token-path ${TOKEN_FILE} --interval 30
+User=fritshield
+Group=fritshield
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client ${HOST_FLAG}--interval 30 --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
 Restart=always
 RestartSec=10
 Nice=${NICE_VAL}
 CPUQuota=${CPU_QUOTA}
-NoNewPrivileges=true
+RuntimeDirectory=fritshield
+RuntimeDirectoryMode=0755
+StateDirectory=fritshield
+StateDirectoryMode=0700
+NoNewPrivileges=false
+RestrictSUIDSGID=no
+ProtectSystem=strict
+ProtectHome=read-only
 PrivateTmp=true
+ReadWritePaths=/var/lib/fritshield /run/fritshield
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=fritnet-client-ai
 
 [Install]
 WantedBy=multi-user.target

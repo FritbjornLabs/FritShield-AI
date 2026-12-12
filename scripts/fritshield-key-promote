@@ -1,0 +1,348 @@
+#!/usr/bin/python3
+"""
+Root-owned Host Ed25519 public key promotion helper for FritShield / Fritnet.
+
+Installed at /usr/local/libexec/fritshield-key-promote (0755 root:root) and
+invoked via sudo by the unprivileged `fritshield` user:
+  fritshield ALL=(root) NOPASSWD: /usr/local/libexec/fritshield-key-promote *
+
+Security invariants:
+- When invoked via sudo (`SUDO_UID` or `SUDO_USER` is set), path overrides
+  (`--pubkey-path`, `--pending-path`, etc.) are strictly rejected so `fritshield`
+  can ONLY operate on `/etc/fritshield/host_pubkey.ed25519` and
+  `/var/lib/fritshield/pending_rotation.json`.
+- Independently re-verifies as root:
+  1. Current pinned `/etc/fritshield/host_pubkey.ed25519` (`O_NOFOLLOW`, not group/world writable).
+  2. Staged `/var/lib/fritshield/pending_rotation.json` (`O_NOFOLLOW`, not group/world writable, non-expired).
+  3. Signed `propose` `C2DirectiveEnvelope` against current pinned host pubkey.
+  4. `new_key_pop_signature` Proof-of-Possession against `new_host_pubkey_pem`.
+  5. Signed `commit` `C2DirectiveEnvelope` against current pinned host pubkey.
+- Atomically replaces `/etc/fritshield/host_pubkey.ed25519` (`0644 root:fritshield`).
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import uuid
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_SCRIPT_DIR)
+if os.path.isfile(os.path.join(_REPO_ROOT, "sentinel_modules", "c2_protocol.py")):
+    if _REPO_ROOT not in sys.path:
+        sys.path.insert(0, _REPO_ROOT)
+elif (
+    os.path.isfile("/opt/sentinel-healer/sentinel_modules/c2_protocol.py")
+    and "/opt/sentinel-healer" not in sys.path
+):
+    sys.path.insert(0, "/opt/sentinel-healer")
+
+from cryptography.exceptions import InvalidSignature
+
+from sentinel_modules.c2_protocol import (
+    CANONICAL_DOMAIN_C2,
+    C2DirectiveEnvelope,
+    DEFAULT_HOST_PUBKEY_PATH,
+    build_signing_input,
+    export_ed25519_pubkey_pem,
+    load_pinned_host_pubkey,
+    parse_ed25519_public_key,
+    parse_json_payload_bounded,
+    parse_utc_timestamp,
+    verify_key_rotation_pop,
+)
+
+DEFAULT_PENDING_ROTATION_PATH = "/var/lib/fritshield/pending_rotation.json"
+
+
+def _validate_rotation_id(rotation_id: str) -> str:
+    if not isinstance(rotation_id, str) or len(rotation_id) != 36:
+        raise ValueError(f"Invalid rotation_id format: {rotation_id!r}")
+    parsed = uuid.UUID(rotation_id)
+    if str(parsed) != rotation_id.lower():
+        raise ValueError(f"rotation_id must be canonical hyphenated UUID: {rotation_id!r}")
+    return rotation_id
+
+
+def _read_regular_json_nofollow(path: str, *, max_bytes: int = 65536) -> Dict[str, Any]:
+    if os.path.islink(path):
+        raise ValueError(f"Refusing symlink path: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    fh = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Path is not a regular file: {path}")
+        if st.st_mode & 0o022 != 0:
+            raise ValueError(
+                f"File permissions too permissive (group/world writable): {path} ({oct(stat.S_IMODE(st.st_mode))})"
+            )
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            raise ValueError(f"Invalid file size for {path}: {st.st_size}")
+        fh = os.fdopen(fd, "rb")
+        raw = fh.read(max_bytes + 1)
+    finally:
+        if fh is not None:
+            fh.close()
+        else:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(raw) > max_bytes:
+        raise ValueError(f"File exceeds maximum allowed size ({max_bytes} bytes): {path}")
+    return parse_json_payload_bounded(raw, max_bytes=max_bytes)
+
+
+def _verify_ed25519_directive(
+    directive_dict: Any,
+    current_pubkey: Any,
+    *,
+    expected_stage: str,
+    expected_rotation_id: str,
+) -> Tuple[C2DirectiveEnvelope, Dict[str, Any]]:
+    if not isinstance(directive_dict, dict):
+        raise ValueError(f"{expected_stage} directive must be a JSON object")
+    parsed_dict = parse_json_payload_bounded(directive_dict)
+    envelope = C2DirectiveEnvelope.model_validate(parsed_dict)
+
+    if envelope.action != "ROTATE_NODE_KEYS":
+        raise ValueError(f"{expected_stage} directive has invalid action: {envelope.action!r}")
+    params = envelope.params
+    if getattr(params, "key_type", None) != "host_ed25519":
+        raise ValueError(f"{expected_stage} directive key_type must be 'host_ed25519'")
+    if getattr(params, "stage", None) != expected_stage:
+        raise ValueError(f"{expected_stage} directive stage mismatch: {params.stage!r}")
+    if getattr(params, "rotation_id", None) != expected_rotation_id:
+        raise ValueError(f"{expected_stage} directive rotation_id mismatch")
+
+    try:
+        sig_bytes = base64.b64decode(envelope.signature.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid {expected_stage} directive signature encoding: {exc}") from exc
+    if len(sig_bytes) != 64:
+        raise ValueError(f"Invalid {expected_stage} directive signature length")
+
+    signing_input = build_signing_input(CANONICAL_DOMAIN_C2, parsed_dict)
+    try:
+        current_pubkey.verify(sig_bytes, signing_input)
+    except InvalidSignature as exc:
+        raise ValueError(f"{expected_stage} directive signature verification failed") from exc
+
+    return envelope, parsed_dict
+
+
+def _atomic_replace_pubkey(pubkey_path: str, pem_bytes: bytes, *, chown_fritshield: bool = True) -> None:
+    if os.path.islink(pubkey_path):
+        raise ValueError(f"Refusing symlink pubkey target: {pubkey_path}")
+    abs_path = os.path.abspath(pubkey_path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+
+    target_gid: Optional[int] = None
+    if chown_fritshield and os.geteuid() == 0:
+        try:
+            import grp
+
+            target_gid = grp.getgrnam("fritshield").gr_gid
+        except (ImportError, KeyError):
+            target_gid = None
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".host_pubkey_promote_", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        if target_gid is not None:
+            try:
+                os.fchown(fd, 0, target_gid)
+            except OSError:
+                pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(pem_bytes)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, abs_path)
+        try:
+            os.chmod(abs_path, 0o644)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def promote_host_key(
+    rotation_id: str,
+    *,
+    pubkey_path: str = DEFAULT_HOST_PUBKEY_PATH,
+    pending_path: str = DEFAULT_PENDING_ROTATION_PATH,
+    now_epoch: Optional[float] = None,
+    chown_fritshield: bool = True,
+) -> Dict[str, Any]:
+    """
+    Independently verifies staged `host_ed25519` rotation state and atomically
+    promotes the new pinned host public key.
+    """
+    rot_id = _validate_rotation_id(rotation_id)
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    current_pubkey = load_pinned_host_pubkey(pubkey_path)
+    pending = _read_regular_json_nofollow(pending_path)
+
+    if pending.get("rotation_id") != rot_id:
+        raise ValueError("pending_rotation.json rotation_id mismatch")
+    if pending.get("key_type") != "host_ed25519":
+        raise ValueError("pending_rotation.json key_type is not 'host_ed25519'")
+
+    expires_at = pending.get("expires_at_epoch")
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        raise ValueError("pending_rotation.json missing numeric expires_at_epoch")
+    if now > float(expires_at):
+        raise ValueError("Pending host_ed25519 rotation proposal has expired")
+
+    propose_env, _ = _verify_ed25519_directive(
+        pending.get("propose_directive"),
+        current_pubkey,
+        expected_stage="propose",
+        expected_rotation_id=rot_id,
+    )
+    commit_env, _ = _verify_ed25519_directive(
+        pending.get("commit_directive"),
+        current_pubkey,
+        expected_stage="commit",
+        expected_rotation_id=rot_id,
+    )
+
+    if (
+        propose_env.target_node_id != "BROADCAST"
+        and commit_env.target_node_id != "BROADCAST"
+        and propose_env.target_node_id != commit_env.target_node_id
+    ):
+        raise ValueError("propose and commit directives target different nodes")
+
+    propose_epoch = parse_utc_timestamp(propose_env.issued_at_utc).timestamp()
+    commit_epoch = parse_utc_timestamp(commit_env.issued_at_utc).timestamp()
+    if propose_epoch > now + 30.0:
+        raise ValueError("propose directive issued_at_utc exceeds clock skew tolerance")
+    if now > propose_epoch + float(max(60, propose_env.params.grace_seconds)):
+        raise ValueError("Signed host_ed25519 propose directive grace window has expired")
+    if commit_epoch > now + 30.0:
+        raise ValueError("commit directive issued_at_utc exceeds clock skew tolerance")
+    if now > commit_epoch + float(max(60, commit_env.ttl_seconds)):
+        raise ValueError("Signed host_ed25519 commit directive TTL has expired")
+    if commit_epoch < propose_epoch - 5.0:
+        raise ValueError("commit directive timestamp predates propose directive")
+
+    new_pem = propose_env.params.new_host_pubkey_pem
+    if not new_pem or new_pem != pending.get("new_host_pubkey_pem"):
+        raise ValueError("new_host_pubkey_pem mismatch between pending state and propose directive")
+
+    new_pubkey = parse_ed25519_public_key(new_pem)
+    pop_sig = propose_env.params.new_key_pop_signature
+    challenge_nonce = propose_env.params.challenge_nonce
+    if not pop_sig or not challenge_nonce:
+        raise ValueError("propose directive missing Proof-of-Possession fields")
+    if not verify_key_rotation_pop(
+        new_pubkey,
+        pop_sig,
+        challenge_nonce=challenge_nonce,
+        rotation_id=rot_id,
+    ):
+        raise ValueError("new_key_pop_signature verification failed against new_host_pubkey_pem")
+
+    canonical_pem = export_ed25519_pubkey_pem(new_pubkey).encode("ascii")
+    _atomic_replace_pubkey(pubkey_path, canonical_pem, chown_fritshield=chown_fritshield)
+
+    try:
+        if os.path.lexists(pending_path) and not os.path.islink(pending_path):
+            os.unlink(pending_path)
+    except OSError:
+        pass
+
+    return {
+        "ok": True,
+        "rotation_id": rot_id,
+        "pubkey_path": os.path.abspath(pubkey_path),
+    }
+
+
+def _parse_cli_args(argv: Sequence[str]) -> Tuple[str, str, str, bool]:
+    under_sudo = bool(os.environ.get("SUDO_UID") or os.environ.get("SUDO_USER"))
+    args = list(argv)
+
+    if under_sudo:
+        if len(args) != 1 or args[0].startswith("-"):
+            raise ValueError(
+                "When invoked via sudo, only <rotation_id> is permitted (path overrides are forbidden)"
+            )
+        return args[0], DEFAULT_HOST_PUBKEY_PATH, DEFAULT_PENDING_ROTATION_PATH, True
+
+    rotation_id: Optional[str] = None
+    pubkey_path = DEFAULT_HOST_PUBKEY_PATH
+    pending_path = DEFAULT_PENDING_ROTATION_PATH
+    chown_fritshield = True
+
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--pubkey-path":
+            if idx + 1 >= len(args):
+                raise ValueError("--pubkey-path requires a value")
+            pubkey_path = args[idx + 1]
+            idx += 2
+        elif tok == "--pending-path":
+            if idx + 1 >= len(args):
+                raise ValueError("--pending-path requires a value")
+            pending_path = args[idx + 1]
+            idx += 2
+        elif tok == "--no-chown":
+            chown_fritshield = False
+            idx += 1
+        elif tok.startswith("-"):
+            raise ValueError(f"Unknown option: {tok}")
+        else:
+            if rotation_id is not None:
+                raise ValueError("Unexpected extra positional argument")
+            rotation_id = tok
+            idx += 1
+
+    if not rotation_id:
+        raise ValueError("Missing required <rotation_id> argument")
+    return rotation_id, pubkey_path, pending_path, chown_fritshield
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    try:
+        rotation_id, pubkey_path, pending_path, chown_fritshield = _parse_cli_args(
+            sys.argv[1:] if argv is None else argv
+        )
+        res = promote_host_key(
+            rotation_id,
+            pubkey_path=pubkey_path,
+            pending_path=pending_path,
+            chown_fritshield=chown_fritshield,
+        )
+        print(json.dumps(res))
+        return 0
+    except Exception as exc:
+        print(f"fritshield-key-promote error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

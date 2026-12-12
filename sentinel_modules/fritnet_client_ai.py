@@ -27,8 +27,15 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from .c2_protocol import (
+    build_c2_ack_envelope,
+    build_c2_poll_request,
+    build_quorum_check_request,
+    parse_json_payload_bounded,
+)
 from .hive_protocol import (
     build_client_telemetry_digest,
     build_cloud_escalation_request,
@@ -97,15 +104,28 @@ class FritnetClientAI:
         network_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         service_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         ollama_requester: Optional[Callable[[str, Dict[str, Any], int], Dict[str, Any]]] = None,
+        quarantine_dir: Optional[str] = None,
+        c2_dispatcher: Optional[Any] = None,
+        state_machine: Optional[Any] = None,
+        host_pubkey_path: Optional[str] = None,
+        nonce_db_path: Optional[str] = None,
+        posture_state_path: Optional[str] = None,
+        containment_lock_path: Optional[str] = None,
+        outbox_store: Optional[Any] = None,
     ) -> None:
         self.hostname = socket.gethostname()
         self.node_id = sanitize_node_id(node_id or self.hostname)
+        self.token_path = os.path.abspath(os.path.expanduser(token_path)) if token_path else None
         if token:
             self.token = token
-        elif token_path:
-            self.token = ensure_node_token(token_path)
+        elif self.token_path:
+            self.token = ensure_node_token(self.token_path)
         else:
             self.token = ""
+
+        # Dual-token grace support during `ROTATE_NODE_KEYS(key_type="node_hmac")`
+        self.pending_token: Optional[str] = None
+        self.pending_token_expires_at: float = 0.0
 
         resolved = resolve_ollama_chat_url(ollama_url)
         if not is_loopback_ollama_url(resolved):
@@ -122,11 +142,178 @@ class FritnetClientAI:
         self._service_reader = service_reader
         self._ollama_requester = ollama_requester
 
+        self.quarantine_dir = os.path.expanduser(quarantine_dir) if quarantine_dir else None
+        self.host_pubkey_path = host_pubkey_path
+        self.nonce_db_path = nonce_db_path
+        self.posture_state_path = posture_state_path
+        self.containment_lock_path = containment_lock_path
+        self.c2_dispatcher = c2_dispatcher
+        self.state_machine = state_machine or (getattr(c2_dispatcher, "state_machine", None) if c2_dispatcher else None)
+        self.outbox_store = outbox_store or (
+            getattr(c2_dispatcher, "outbox", None) if c2_dispatcher else None
+        ) or (getattr(self.state_machine, "outbox", None) if self.state_machine else None)
+
+        self.audit_lock: bool = False
+        self.audit_lock_reason: str = ""
+        self._saved_ai_profile: Optional[Dict[str, Any]] = None
+
         # Active host-broadcasted rules
         self.rule_version: int = 0
         self.suspicious_hashes: Set[str] = set()
         self.blocked_indicators: Set[str] = set()
         self.heuristic_patterns: Set[str] = set()
+
+        if self.state_machine is not None:
+            prev_cb = getattr(self.state_machine, "ai_lock_callback", None)
+            if prev_cb is None:
+                self.state_machine.ai_lock_callback = self.set_audit_lock
+            elif prev_cb != self.set_audit_lock:
+                def _chained_ai_lock(locked: bool, reason: str) -> None:
+                    self.set_audit_lock(locked, reason)
+                    prev_cb(locked, reason)
+                self.state_machine.ai_lock_callback = _chained_ai_lock
+            if getattr(self.state_machine, "is_contained", False):
+                self.set_audit_lock(True, str(getattr(self.state_machine, "reason", "CONTAINMENT active")))
+
+        if self.c2_dispatcher is not None:
+            if getattr(self.c2_dispatcher, "token_update_callback", None) is None:
+                self.c2_dispatcher.token_update_callback = self._on_dispatcher_token_update
+            if getattr(self.c2_dispatcher, "context_purge_callback", None) is None:
+                self.c2_dispatcher.context_purge_callback = self.purge_transient_context
+
+    def _on_dispatcher_token_update(
+        self,
+        active_token: str,
+        pending_token: Optional[str],
+        grace_expires_at: float,
+    ) -> None:
+        if active_token:
+            self.token = active_token
+        if pending_token and grace_expires_at > 0.0:
+            self.pending_token = pending_token
+            self.pending_token_expires_at = float(grace_expires_at)
+        elif pending_token is None:
+            self.pending_token = None
+            self.pending_token_expires_at = 0.0
+
+    def stage_pending_token(
+        self,
+        pending_token: str,
+        *,
+        grace_seconds: float = 300.0,
+        expires_at: Optional[float] = None,
+    ) -> None:
+        """Stages a pending node HMAC token during the dual-token rotation grace window."""
+        if not isinstance(pending_token, str) or len(pending_token) < 16:
+            raise ValueError("pending_token must be at least 16 characters")
+        self.pending_token = pending_token
+        self.pending_token_expires_at = (
+            float(expires_at) if expires_at is not None else time.time() + max(0.0, float(grace_seconds))
+        )
+
+    def rotate_token(
+        self,
+        new_token: str,
+        old_token: Optional[str] = None,
+        grace_expires_at: Optional[float] = None,
+        *,
+        keep_previous_grace_sec: float = 300.0,
+    ) -> None:
+        """Promotes `new_token` as active while optionally retaining previous token in grace."""
+        if not isinstance(new_token, str) or len(new_token) < 16:
+            raise ValueError("new_token must be at least 16 characters")
+        prev = old_token if old_token is not None else (self.token if self.token and self.token != new_token else None)
+        self.token = new_token
+        if prev:
+            exp = (
+                float(grace_expires_at)
+                if grace_expires_at is not None
+                else (time.time() + max(0.0, float(keep_previous_grace_sec)))
+            )
+            if exp > 0.0:
+                self.pending_token = prev
+                self.pending_token_expires_at = exp
+                return
+        self.pending_token = None
+        self.pending_token_expires_at = 0.0
+
+    def get_candidate_tokens(self, now: Optional[float] = None) -> List[str]:
+        """Returns active and non-expired pending tokens for dual-token verification."""
+        ts = time.time() if now is None else float(now)
+        tokens: List[str] = []
+        if self.token:
+            tokens.append(self.token)
+        if self.pending_token:
+            if ts <= self.pending_token_expires_at:
+                if self.pending_token not in tokens:
+                    tokens.append(self.pending_token)
+            else:
+                self.pending_token = None
+                self.pending_token_expires_at = 0.0
+        return tokens
+
+    def _verify_any_token(self, payload: Dict[str, Any]) -> bool:
+        cands = self.get_candidate_tokens()
+        if not cands:
+            return True
+        return any(verify_hive_payload(payload, tok) for tok in cands)
+
+    def _is_containment_active(self) -> bool:
+        if self.audit_lock:
+            return True
+        if self.state_machine is not None and getattr(self.state_machine, "is_contained", False):
+            return True
+        return False
+
+    def set_audit_lock(self, locked: bool, reason: str = "") -> None:
+        """
+        Enforces or clears AI/agent containment degradation (`deterministic_only` + `audit_lock`).
+        Preserves prior tier profile so exiting CONTAINMENT restores normal inference settings.
+        """
+        if locked:
+            if not self.audit_lock:
+                self._saved_ai_profile = {
+                    "ai_mode": self.ai_mode,
+                    "ollama_model": self.ollama_model,
+                    "num_ctx": self.num_ctx,
+                    "hardware_tier": self.hardware_tier,
+                }
+            self.audit_lock = True
+            self.audit_lock_reason = str(reason or "CONTAINMENT active")
+            self.ai_mode = "deterministic_only"
+        else:
+            self.audit_lock = False
+            self.audit_lock_reason = ""
+            if self._saved_ai_profile is not None:
+                self.ai_mode = str(self._saved_ai_profile.get("ai_mode", self.ai_mode))
+                self.ollama_model = str(self._saved_ai_profile.get("ollama_model", self.ollama_model))
+                self.num_ctx = int(self._saved_ai_profile.get("num_ctx", self.num_ctx))
+                self.hardware_tier = int(self._saved_ai_profile.get("hardware_tier", self.hardware_tier))
+                self._saved_ai_profile = None
+
+    def purge_transient_context(self, targets: List[str]) -> Dict[str, Any]:
+        """Clears transient session/triage caches without touching forensic logs or outbox."""
+        import shutil
+        import tempfile
+
+        results: Dict[str, Any] = {}
+        tmp_base = tempfile.gettempdir()
+        target_dirs = {
+            "ollama_sessions": [os.path.join(tmp_base, "fritshield-ollama-sessions")],
+            "agent_hands_cache": [os.path.expanduser("~/.cache/fritshield-agent-hands"), os.path.join(tmp_base, "fritshield-agent-hands")],
+            "tmp_triage_cache": [os.path.join(tmp_base, "fritshield-triage-cache")],
+        }
+        for tgt in targets:
+            cleared = 0
+            for d in target_dirs.get(tgt, []):
+                if os.path.isdir(d) and not os.path.islink(d):
+                    try:
+                        shutil.rmtree(d, ignore_errors=True)
+                        cleared += 1
+                    except Exception:
+                        pass
+            results[tgt] = f"cleared ({cleared} dir)" if cleared else "cleared"
+        return results
 
     def collect_resource_metrics(self) -> Dict[str, Any]:
         """Reads local CPU/RAM utilization to enforce edge throttle guards."""
@@ -585,19 +772,39 @@ class FritnetClientAI:
                     self.ollama_model = "gemma4-fast"
                     self.num_ctx = 2048
 
-    def _query_ollama_json(self, system_prompt: str, user_prompt: str) -> Optional[Dict[str, Any]]:
+    def _query_ollama_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        allow_read_only_audit: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         """Queries loopback Ollama with `format: json` and tier-matched `num_ctx`."""
-        if self.ai_mode == "deterministic_only" or not self.ollama_model:
+        in_containment = self._is_containment_active()
+        if in_containment and not allow_read_only_audit:
             return None
+        if (not in_containment and self.ai_mode == "deterministic_only") or not self.ollama_model:
+            return None
+
+        eff_system_prompt = system_prompt
+        temperature = 0.1
+        if in_containment:
+            temperature = 0.0
+            eff_system_prompt = (
+                "READ-ONLY AUDIT MODE ACTIVE: You are locked in deterministic audit-only triage mode. "
+                "Do NOT propose or execute any mutating commands, file edits, or autonomous actions. "
+                + system_prompt
+            )
+
         payload = {
             "model": self.ollama_model,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": eff_system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "stream": False,
             "format": "json",
-            "options": {"temperature": 0.1, "num_ctx": self.num_ctx},
+            "options": {"temperature": temperature, "num_ctx": self.num_ctx},
         }
         timed_out = False
         try:
@@ -641,10 +848,11 @@ class FritnetClientAI:
         services = self.collect_service_health()
         escalated, noise_filtered = self.triage_local_events(raw_events or [])
 
-        inference_mode = "deterministic_only" if self.ai_mode == "deterministic_only" else "deterministic_fallback"
+        in_containment = self._is_containment_active()
+        inference_mode = "deterministic_only" if (self.ai_mode == "deterministic_only" or in_containment) else "deterministic_fallback"
         score, _ = self._deterministic_posture_eval(network, services, escalated)
 
-        if self.ai_mode == "ollama" and not resources.get("throttled", False):
+        if not in_containment and self.ai_mode == "ollama" and not resources.get("throttled", False):
             prompt_data = wrap_untrusted_logs(
                 json.dumps({
                     "dns": network.get("dns_integrity", {}),
@@ -692,7 +900,7 @@ class FritnetClientAI:
         ok, msg = validate_host_rule_broadcast(broadcast)
         if not ok:
             return False, msg
-        if self.token and not verify_hive_payload(broadcast, self.token):
+        if self.get_candidate_tokens() and not self._verify_any_token(broadcast):
             return False, "Invalid host_rule_broadcast signature"
         targets = broadcast.get("target_nodes", ["*"])
         if "*" not in targets and self.node_id not in targets:
@@ -715,7 +923,7 @@ class FritnetClientAI:
         ok, msg = validate_hive_task_delegation(task)
         if not ok:
             raise ValueError(msg)
-        if self.token and task.get("signature") and not verify_hive_payload(task, self.token):
+        if self.get_candidate_tokens() and task.get("signature") and not self._verify_any_token(task):
             return build_hive_task_delegation(
                 task_id=task["task_id"],
                 task_type=task["task_type"],
@@ -726,21 +934,38 @@ class FritnetClientAI:
                 token=self.token or None,
             )
 
+        ttype = task["task_type"]
+        payload = task.get("payload", {})
+        if self._is_containment_active():
+            if ttype in ("suite_update", "reapply_tier") or (
+                ttype == "clam_scan" and bool(payload.get("auto_quarantine", True))
+            ):
+                return build_hive_task_delegation(
+                    task_id=task["task_id"],
+                    task_type=ttype,
+                    payload=payload,
+                    assigned_to=self.node_id,
+                    status="rejected",
+                    result={
+                        "error": "containment_audit_lock",
+                        "reason": f"Mutating task '{ttype}' rejected while CONTAINMENT audit_lock is active",
+                    },
+                    token=self.token or None,
+                )
+
         resources = self.collect_resource_metrics()
-        is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and task.get("task_type") in ("suite_update", "reapply_tier")
+        is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and ttype in ("suite_update", "reapply_tier")
         if resources.get("throttled", False) and not is_high_priority_cmd:
             return build_hive_task_delegation(
                 task_id=task["task_id"],
-                task_type=task["task_type"],
-                payload=task["payload"],
+                task_type=ttype,
+                payload=payload,
                 assigned_to=self.node_id,
                 status="rejected",
                 result={"reason": "workstation_throttled", "resources": resources},
                 token=self.token or None,
             )
 
-        ttype = task["task_type"]
-        payload = task.get("payload", {})
         result: Dict[str, Any] = {}
         status = "completed"
 
@@ -765,6 +990,7 @@ class FritnetClientAI:
             result = self.run_clam_scan(
                 scan_paths,
                 auto_quarantine=bool(payload.get("auto_quarantine", True)),
+                quarantine_dir=self.quarantine_dir,
             )
             if result.get("status") == "infected":
                 status = "completed"
@@ -780,6 +1006,9 @@ class FritnetClientAI:
                 if not os.path.isdir(os.path.join(rdir, ".git")):
                     continue
                 rname = os.path.basename(rdir)
+                if not os.access(rdir, os.W_OK):
+                    skipped.append(rname)
+                    continue
                 try:
                     st_res = subprocess.run(["git", "-C", rdir, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
                     if st_res.returncode != 0 or st_res.stdout.strip():
@@ -863,3 +1092,189 @@ class FritnetClientAI:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def current_posture(self) -> str:
+        """Returns the current workstation posture (`NORMAL`, `ELEVATED`, or `CONTAINMENT`)."""
+        if self.state_machine is not None:
+            return str(self.state_machine.posture.value)
+        return "CONTAINMENT" if self.audit_lock else "NORMAL"
+
+    def handle_c2_directive(
+        self,
+        envelope: Any,
+        *,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Verifies and executes a signed Host `C2DirectiveEnvelope` via `C2CommandDispatcher`."""
+        if self.c2_dispatcher is None:
+            raise RuntimeError("C2CommandDispatcher is not configured on FritnetClientAI")
+        return self.c2_dispatcher.dispatch_directive(envelope, now_epoch=now_epoch)
+
+    def build_c2_poll_payload(
+        self,
+        *,
+        nonce: Optional[str] = None,
+        issued_at_utc: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds an HMAC-signed `C2PollRequest` for `POST /hive/v1/c2/poll`."""
+        return build_c2_poll_request(
+            node_id=self.node_id,
+            posture=self.current_posture(),
+            token=self.token,
+            nonce=nonce,
+            issued_at_utc=issued_at_utc,
+        )
+
+    def build_c2_ack_payload(
+        self,
+        *,
+        status: str,
+        command_id: Optional[str] = None,
+        action: Optional[str] = None,
+        detail: str = "",
+        attestation: Optional[Dict[str, Any]] = None,
+        rotation_response: Optional[Dict[str, Any]] = None,
+        forensic_alerts: Optional[List[Dict[str, Any]]] = None,
+        ack_id: Optional[str] = None,
+        issued_at_utc: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds an HMAC-signed `C2AckEnvelope` for `POST /hive/v1/c2/ack`."""
+        return build_c2_ack_envelope(
+            node_id=self.node_id,
+            status=status,
+            posture=self.current_posture(),
+            token=self.token,
+            command_id=command_id,
+            action=action,
+            detail=detail,
+            attestation=attestation,
+            rotation_response=rotation_response,
+            forensic_alerts=forensic_alerts,
+            ack_id=ack_id,
+            issued_at_utc=issued_at_utc,
+        )
+
+    def handle_c2_poll_response(
+        self,
+        response: Dict[str, Any],
+        *,
+        expected_nonce: Optional[str] = None,
+        host_ip: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verifies the Ed25519-signed `C2HeartbeatAck`, updates dead-man's switch state,
+        dispatches any returned signed `C2DirectiveEnvelope` items, and builds signed ACKs.
+        """
+        if self.c2_dispatcher is None:
+            raise RuntimeError("C2CommandDispatcher is not configured on FritnetClientAI")
+
+        if not isinstance(response, dict):
+            if self.state_machine is not None:
+                self.state_machine.tick_heartbeat(poll_failed=True, now=now_epoch)
+            return {"ok": False, "error_code": "INVALID_SCHEMA", "reason": "Non-dict poll response", "results": [], "acks": []}
+
+        hb_ver = self.c2_dispatcher.verifier.verify_heartbeat_ack(
+            response.get("heartbeat_ack"),
+            expected_nonce=expected_nonce,
+            now_epoch=now_epoch,
+        )
+        if not hb_ver.ok or hb_ver.envelope is None:
+            if self.state_machine is not None:
+                if hb_ver.is_auth_failure:
+                    self.state_machine.record_invalid_signature(now=now_epoch, detail=hb_ver.reason)
+                else:
+                    self.state_machine.tick_heartbeat(poll_failed=True, now=now_epoch)
+            return {
+                "ok": False,
+                "error_code": hb_ver.error_code,
+                "reason": hb_ver.reason,
+                "results": [],
+                "acks": [],
+            }
+
+        if self.state_machine is not None:
+            self.state_machine.record_authenticated_heartbeat(host_ip=host_ip, now=now_epoch)
+
+        results: List[Dict[str, Any]] = []
+        acks: List[Dict[str, Any]] = []
+        for directive in response.get("directives", []) or []:
+            res = self.handle_c2_directive(directive, now_epoch=now_epoch)
+            results.append(res)
+            cmd_id = res.get("command_id")
+            if cmd_id is None and isinstance(directive, dict):
+                raw_cid = directive.get("command_id")
+                if isinstance(raw_cid, str) and len(raw_cid) == 36:
+                    try:
+                        parsed_cid = uuid.UUID(raw_cid)
+                        if str(parsed_cid) == raw_cid.lower():
+                            cmd_id = raw_cid
+                    except (ValueError, TypeError, AttributeError):
+                        cmd_id = None
+            elif isinstance(cmd_id, str):
+                try:
+                    parsed_cid = uuid.UUID(cmd_id)
+                    if len(cmd_id) != 36 or str(parsed_cid) != cmd_id.lower():
+                        cmd_id = None
+                except (ValueError, TypeError, AttributeError):
+                    cmd_id = None
+            else:
+                cmd_id = None
+
+            action = res.get("action")
+            if action is None and isinstance(directive, dict):
+                raw_act = directive.get("action")
+                if raw_act in ("ENFORCE_POSTURE", "QUARANTINE_NODE", "ATTEST_INTEGRITY", "ROTATE_NODE_KEYS", "PURGE_LOCAL_CONTEXT"):
+                    action = raw_act
+            ack_status = str(res.get("status", "failed"))
+            if ack_status not in ("applied", "rejected", "failed", "alert_flush"):
+                ack_status = "applied" if res.get("ok") else "failed"
+            raw_detail = str(res.get("detail", ""))
+            safe_detail = "".join(
+                " " if (ord(c) < 32 or ord(c) == 127 or not c.isprintable()) else c
+                for c in raw_detail
+            )[:512]
+            ack_env = self.build_c2_ack_payload(
+                status=ack_status,
+                command_id=cmd_id,
+                action=action,
+                detail=safe_detail,
+                attestation=res.get("attestation"),
+                rotation_response=res.get("rotation_response"),
+            )
+            acks.append(ack_env)
+
+        return {
+            "ok": True,
+            "heartbeat_ack": hb_ver.envelope.model_dump(),
+            "results": results,
+            "acks": acks,
+        }
+
+    def perform_quorum_check(
+        self,
+        host_url: str,
+        *,
+        trigger: str,
+        evidence_summary: Optional[Dict[str, Any]] = None,
+        challenge_nonce: Optional[str] = None,
+        request_id: Optional[str] = None,
+        timeout: int = 5,
+    ) -> Dict[str, Any]:
+        """Sends an HMAC-signed `QuorumCheckRequest` to `POST /hive/v1/c2/quorum_check`."""
+        req_payload = build_quorum_check_request(
+            node_id=self.node_id,
+            trigger=trigger,
+            challenge_nonce=challenge_nonce,
+            evidence_summary=evidence_summary,
+            token=self.token,
+            request_id=request_id,
+        )
+        req = urllib.request.Request(
+            f"{host_url.rstrip('/')}/hive/v1/c2/quorum_check",
+            data=json.dumps(req_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_json_payload_bounded(resp.read())
