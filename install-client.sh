@@ -150,9 +150,11 @@ if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
 fi
 
 systemctl daemon-reload
-systemctl enable --now fritnet-client-ai.service
+systemctl enable fritnet-client-ai.service
+systemctl restart fritnet-client-ai.service
 if [ -f /etc/systemd/system/fritshield-updater.service ]; then
-    systemctl enable --now fritshield-updater.service
+    systemctl enable fritshield-updater.service
+    systemctl restart fritshield-updater.service
 fi
 
 echo "[OK] Fritnet 64-bit workstation client installed (mode=${AI_MODE}, model=${MODEL_NAME:-none}, CPUQuota=${CPU_QUOTA})."
