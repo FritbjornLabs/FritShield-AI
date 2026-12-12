@@ -113,6 +113,13 @@ WantedBy=multi-user.target
 EOF
 chmod 644 /etc/systemd/system/fritnet-client-ai.service
 
+# Disable any legacy user-level fritnet-client-ai.service to prevent duplicate client daemons
+USER_UNIT_FILE="${TARGET_HOME}/.config/systemd/user/fritnet-client-ai.service"
+if [ -f "$USER_UNIT_FILE" ] || [ -L "${TARGET_HOME}/.config/systemd/user/default.target.wants/fritnet-client-ai.service" ]; then
+    su - "$TARGET_USER" -c "systemctl --user disable --now fritnet-client-ai.service >/dev/null 2>&1 || true" || true
+    rm -f "$USER_UNIT_FILE" "${TARGET_HOME}/.config/systemd/user/default.target.wants/fritnet-client-ai.service"
+fi
+
 # Install fritshield-updater.service if present
 if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
     install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service

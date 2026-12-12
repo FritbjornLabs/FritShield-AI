@@ -334,6 +334,8 @@ class FritnetClientAI:
             return {"status": "unavailable", "reason": "clamav_not_installed", "infected": []}
 
         cmd = [scanner, "--no-summary", "--infected", *clean_paths[:10]]
+        if scanner == "clamdscan":
+            cmd = [scanner, "--fdpass", "--no-summary", "--infected", *clean_paths[:10]]
         if runner is not None:
             rc, stdout, stderr = runner(cmd)
         else:
