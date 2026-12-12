@@ -301,6 +301,8 @@ class FritnetHostHive:
 
         now = time.time()
         events = list(digest.get("filtered_events", []))
+        prev_sec = (self.nodes.get(nid) or {}).get("security_telemetry") or {}
+        sec_tel = dict(digest.get("security_telemetry") or {})
         self.nodes[nid] = {
             "node_id": nid,
             "hostname": digest.get("hostname", nid),
@@ -310,6 +312,7 @@ class FritnetHostHive:
             "hardware_tier": digest.get("hardware_tier"),
             "active_model": digest.get("active_model"),
             "software_version": digest.get("software_version"),
+            "security_telemetry": sec_tel,
             "outbox_queued": int(digest.get("outbox_queued", 0)),
             "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
             "escalated_count": len(events),
@@ -317,6 +320,25 @@ class FritnetHostHive:
             "dns_integrity": dict(digest.get("dns_integrity", {})),
             "service_health": dict(digest.get("service_health", {})),
         }
+
+        prev_fp = prev_sec.get("integrity_fingerprint")
+        new_fp = sec_tel.get("integrity_fingerprint")
+        if prev_fp and new_fp and prev_fp != new_fp:
+            self._add_correlation_alert(
+                "node_integrity_fingerprint_drift",
+                "high",
+                f"Core file integrity fingerprint changed on {nid} ({prev_fp} -> {new_fp})",
+                [nid],
+                {"prev_fingerprint": prev_fp, "new_fingerprint": new_fp},
+            )
+        if int(sec_tel.get("auth_failures_5m") or 0) >= 5:
+            self._add_correlation_alert(
+                "node_auth_failure_spike",
+                "high",
+                f"Authentication failure spike on {nid}: {sec_tel.get('auth_failures_5m')} failures in 5m",
+                [nid],
+                {"auth_failures_5m": sec_tel.get("auth_failures_5m")},
+            )
 
         new_hashes: List[str] = []
         new_ips: List[str] = []

@@ -420,8 +420,14 @@ class TestFritnetTwoTierHive(unittest.TestCase):
         # Normal digests: only ws-idle should get an idle-scheduled clam_scan
         idle_digest = idle_client.prepare_connection_handshake([])
         self.assertTrue(bool(idle_digest.get("software_version")))
+        sec_tel = idle_digest.get("security_telemetry") or {}
+        self.assertIn("posture_state", sec_tel)
+        self.assertIn("listening_ports", sec_tel)
+        self.assertIn("quarantine_count", sec_tel)
+        self.assertIn("usb_count", sec_tel)
         ok1, _, _ = hive.ingest_client_digest(idle_digest)
         self.assertEqual(hive.nodes["ws-idle"]["software_version"], idle_digest["software_version"])
+        self.assertEqual(hive.nodes["ws-idle"]["security_telemetry"]["posture_state"], "NORMAL")
         ok2, _, _ = hive.ingest_client_digest(busy_client.prepare_connection_handshake([]))
         self.assertTrue(ok1 and ok2)
         scheduled = hive.schedule_idle_clam_scans(now=time.time() + 10.0, interval_sec=3600.0)

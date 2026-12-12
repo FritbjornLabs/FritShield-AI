@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -156,6 +157,8 @@ class FritnetClientAI:
         self.audit_lock: bool = False
         self.audit_lock_reason: str = ""
         self._saved_ai_profile: Optional[Dict[str, Any]] = None
+        self._known_usb_ids: Optional[Set[str]] = None
+        self._last_clam_status: str = "idle"
 
         # Active host-broadcasted rules
         self.rule_version: int = 0
@@ -425,7 +428,14 @@ class FritnetClientAI:
             return dict(self._service_reader())
 
         services: Dict[str, str] = {}
-        for unit in ("ufw.service", "auditd.service", "ollama.service", "tailscaled.service"):
+        for unit in (
+            "ufw.service",
+            "auditd.service",
+            "ollama.service",
+            "tailscaled.service",
+            "clamav-freshclam.service",
+            "fritshield-updater.service",
+        ):
             try:
                 res = subprocess.run(
                     ["systemctl", "is-active", unit],
@@ -437,6 +447,179 @@ class FritnetClientAI:
             except Exception:
                 services[unit] = "unknown"
         return services
+
+    @staticmethod
+    def _parse_proc_listening_ports() -> Dict[str, Any]:
+        """Parses /proc/net/tcp and /proc/net/tcp6 for active LISTEN sockets (stdlib only)."""
+        ports: List[Dict[str, Any]] = []
+        seen: Set[Tuple[int, bool]] = set()
+        exposed_count = 0
+        loopback_count = 0
+        for proc_file, is_v6 in (("/proc/net/tcp", False), ("/proc/net/tcp6", True)):
+            try:
+                with open(proc_file, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()[1:]
+            except OSError:
+                continue
+            for ln in lines:
+                parts = ln.split()
+                if len(parts) < 4 or parts[3] != "0A":
+                    continue
+                local_addr = parts[1]
+                if ":" not in local_addr:
+                    continue
+                hex_ip, hex_port = local_addr.rsplit(":", 1)
+                try:
+                    port = int(hex_port, 16)
+                except ValueError:
+                    continue
+                if is_v6:
+                    is_loopback = hex_ip == "00000000000000000000000001000000"
+                else:
+                    is_loopback = hex_ip.endswith("7F")
+                exposed = not is_loopback
+                key = (port, exposed)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if exposed:
+                    exposed_count += 1
+                else:
+                    loopback_count += 1
+                ports.append({"port": port, "exposed": exposed})
+        ports.sort(key=lambda x: (not x["exposed"], x["port"]))
+        return {
+            "listening_ports": ports[:24],
+            "exposed_count": exposed_count,
+            "loopback_count": loopback_count,
+        }
+
+    def collect_security_telemetry(self) -> Dict[str, Any]:
+        """Collects low-overhead security posture telemetry for the Host Hive."""
+        posture_state = "NORMAL"
+        if self.state_machine is not None:
+            try:
+                posture_state = str(getattr(self.state_machine.state, "value", self.state_machine.state))
+            except Exception:
+                pass
+
+        pubkey_fp: Optional[str] = None
+        try:
+            if self.host_pubkey_path and os.path.isfile(self.host_pubkey_path) and not os.path.islink(self.host_pubkey_path):
+                with open(self.host_pubkey_path, "rb") as pf:
+                    pubkey_fp = hashlib.sha256(pf.read()).hexdigest()[:16]
+        except OSError:
+            pass
+
+        ports_info = self._parse_proc_listening_ports()
+
+        # Auth / active PTY sessions + recent sudo/auth failures
+        active_sessions = 0
+        try:
+            if os.path.isdir("/dev/pts"):
+                active_sessions = max(0, len([n for n in os.listdir("/dev/pts") if n.isdigit()]))
+        except OSError:
+            pass
+        auth_failures = 0
+        sudo_count = 0
+        try:
+            out = subprocess.check_output(
+                ["journalctl", "-p", "notice..emerg", "-n", "40", "--since", "-5m", "--no-pager", "-o", "cat"],
+                text=True,
+                timeout=2,
+                stderr=subprocess.DEVNULL,
+            )
+            for ln in out.splitlines():
+                low = ln.lower()
+                if any(k in low for k in ("failed password", "authentication failure", "invalid user")):
+                    auth_failures += 1
+                elif "sudo:" in low and "command=" in low:
+                    sudo_count += 1
+        except Exception:
+            pass
+
+        # Continuous integrity fingerprint of core runtime files
+        integrity_hasher = hashlib.sha256()
+        files_hashed = 0
+        for core_path in (
+            "/opt/sentinel-healer/fritnet_hive.py",
+            "/etc/systemd/system/fritnet-client-ai.service",
+            "/etc/sudoers.d/fritshield-c2",
+        ):
+            try:
+                if os.path.isfile(core_path) and not os.path.islink(core_path):
+                    with open(core_path, "rb") as cf:
+                        integrity_hasher.update(core_path.encode("utf-8"))
+                        integrity_hasher.update(cf.read())
+                    files_hashed += 1
+            except OSError:
+                pass
+        integrity_fp = integrity_hasher.hexdigest()[:16] if files_hashed > 0 else None
+
+        # Quarantine & ClamAV posture
+        quarantine_count = 0
+        for qd in (
+            self.quarantine_dir or "/var/lib/fritshield/quarantine",
+            os.path.expanduser("~/.local/state/fritnet-client/quarantine"),
+        ):
+            try:
+                if os.path.isdir(qd):
+                    quarantine_count += len([fn for fn in os.listdir(qd) if fn.endswith(".json")])
+            except OSError:
+                pass
+
+        # USB device inventory + new device delta
+        current_usb: Dict[str, str] = {}
+        usb_root = "/sys/bus/usb/devices"
+        try:
+            if os.path.isdir(usb_root):
+                for dev in os.listdir(usb_root):
+                    dpath = os.path.join(usb_root, dev)
+                    vfile = os.path.join(dpath, "idVendor")
+                    pfile = os.path.join(dpath, "idProduct")
+                    if not (os.path.isfile(vfile) and os.path.isfile(pfile)):
+                        continue
+                    with open(vfile, "r", encoding="utf-8", errors="ignore") as vf:
+                        vid = vf.read().strip()
+                    with open(pfile, "r", encoding="utf-8", errors="ignore") as pf:
+                        pid = pf.read().strip()
+                    if vid == "1d6b":
+                        continue  # skip Linux root hubs
+                    prod = ""
+                    prod_file = os.path.join(dpath, "product")
+                    if os.path.isfile(prod_file):
+                        with open(prod_file, "r", encoding="utf-8", errors="ignore") as prf:
+                            prod = prf.read().strip()[:48]
+                    key = f"{vid}:{pid}"
+                    current_usb[key] = f"{key} ({prod})" if prod else key
+        except OSError:
+            pass
+
+        new_usb_devices: List[str] = []
+        if self._known_usb_ids is not None:
+            for k, desc in current_usb.items():
+                if k not in self._known_usb_ids:
+                    new_usb_devices.append(desc)
+        self._known_usb_ids = set(current_usb.keys())
+
+        return {
+            "posture_state": posture_state,
+            "containment_active": self._is_containment_active(),
+            "host_pubkey_fingerprint": pubkey_fp,
+            "listening_ports": ports_info["listening_ports"],
+            "exposed_ports_count": ports_info["exposed_count"],
+            "loopback_ports_count": ports_info["loopback_count"],
+            "active_sessions": active_sessions,
+            "auth_failures_5m": auth_failures,
+            "sudo_events_5m": sudo_count,
+            "integrity_fingerprint": integrity_fp,
+            "integrity_files_hashed": files_hashed,
+            "quarantine_count": quarantine_count,
+            "clamscan_installed": shutil.which("clamscan") is not None,
+            "last_clam_status": self._last_clam_status,
+            "usb_count": len(current_usb),
+            "new_usb_devices": new_usb_devices[:8],
+        }
 
     def collect_live_events(self, temp_dirs: Tuple[str, ...] = SUSPICIOUS_TEMP_PREFIXES) -> List[Dict[str, Any]]:
         """
@@ -854,7 +1037,15 @@ class FritnetClientAI:
         resources = self.collect_resource_metrics()
         network = self.collect_network_posture()
         services = self.collect_service_health()
+        sec_telemetry = self.collect_security_telemetry()
         escalated, noise_filtered = self.triage_local_events(raw_events or [])
+        for usb_desc in sec_telemetry.get("new_usb_devices") or []:
+            escalated.append({
+                "type": "usb_device_added",
+                "path": "/sys/bus/usb/devices",
+                "reason": f"New USB device attached: {usb_desc}",
+                "severity": "medium",
+            })
 
         in_containment = self._is_containment_active()
         inference_mode = "deterministic_only" if (self.ai_mode == "deterministic_only" or in_containment) else "deterministic_fallback"
@@ -901,6 +1092,7 @@ class FritnetClientAI:
             hardware_tier=self.hardware_tier,
             active_model=self.ollama_model or None,
             software_version=self.detect_software_version(),
+            security_telemetry=sec_telemetry,
             token=self.token or None,
         )
 
@@ -910,7 +1102,8 @@ class FritnetClientAI:
         for ver_path in ("/opt/sentinel-healer/VERSION", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")):
             try:
                 if os.path.isfile(ver_path) and not os.path.islink(ver_path):
-                    val = open(ver_path, "r", encoding="utf-8").read().strip()
+                    with open(ver_path, "r", encoding="utf-8") as vf:
+                        val = vf.read().strip()
                     if val:
                         return val[:64]
             except Exception:
@@ -918,7 +1111,8 @@ class FritnetClientAI:
         try:
             st_path = "/run/sentinel-healer/updater_status.json"
             if os.path.isfile(st_path) and not os.path.islink(st_path):
-                data = json.load(open(st_path, "r", encoding="utf-8"))
+                with open(st_path, "r", encoding="utf-8") as sf:
+                    data = json.load(sf)
                 for r in data.get("repos") or []:
                     if r.get("name") == "sentinel-stack" and r.get("commit"):
                         return str(r["commit"])[:64]
@@ -1036,6 +1230,7 @@ class FritnetClientAI:
                 auto_quarantine=bool(payload.get("auto_quarantine", True)),
                 quarantine_dir=self.quarantine_dir,
             )
+            self._last_clam_status = str(result.get("status") or "idle")
             if result.get("status") == "infected":
                 status = "completed"
         elif ttype == "suite_update":
