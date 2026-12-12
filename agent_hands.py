@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,107 @@ AUTO_APPROVE_BASH = os.getenv("AGENT_AUTO_APPROVE_BASH", "0").strip().lower() in
 AUDIT_LOG_PATH = os.path.expanduser(
     os.getenv("AGENT_AUDIT_LOG", "~/.local/state/sentinel-hands/audit.jsonl")
 )
+_DEFAULT_CONTAINMENT_LOCK_PATH = "/run/fritshield/containment.lock"
+CONTAINMENT_LOCK_PATH = os.environ.get("FRITSHIELD_CONTAINMENT_LOCK", _DEFAULT_CONTAINMENT_LOCK_PATH)
+
+
+def resolve_containment_lock_path(lock_path: Optional[str] = None) -> str:
+    """Resolves the containment lock path from explicit argument, runtime env var, or module default."""
+    if lock_path is not None:
+        return str(lock_path)
+    env_val = os.environ.get("FRITSHIELD_CONTAINMENT_LOCK")
+    if env_val:
+        return env_val
+    return CONTAINMENT_LOCK_PATH
+
+
+def is_containment_locked(lock_path: Optional[str] = None) -> bool:
+    """
+    Symlink-safe, fail-closed check for `/run/fritshield/containment.lock`.
+
+    Returns:
+      - `False` ONLY when the lock file does not exist or explicitly has `locked: false`
+        and posture != `CONTAINMENT`.
+      - `True` if symlinked (`islink` or `O_NOFOLLOW`), non-regular, unreadable,
+        corrupt JSON, `locked is True`, or `posture == "CONTAINMENT"`.
+    """
+    target = resolve_containment_lock_path(lock_path)
+    if not target:
+        return True
+    if os.path.islink(target):
+        return True
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return True
+        if st.st_size <= 0 or st.st_size > 65536:
+            return True
+        raw = os.read(fd, 65537)
+        if not raw or len(raw) > 65536:
+            return True
+    except OSError:
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        data = parse_strict_json_object(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return True
+
+    if not isinstance(data, dict) or not data:
+        return True
+    if data.get("locked") is True:
+        return True
+    if str(data.get("posture", "")).strip().upper() == "CONTAINMENT":
+        return True
+    if "locked" in data and not isinstance(data["locked"], bool):
+        return True
+    return False
+
+
+def _abort_if_containment_locked(
+    phase: str,
+    *,
+    step: int = 0,
+    provider: str = DEFAULT_PROVIDER,
+    model: str = OLLAMA_MODEL_ID,
+    action_name: str = "",
+) -> bool:
+    """Logs and returns True if containment lock is active, suspending autonomous execution."""
+    if not is_containment_locked():
+        return False
+    args_payload: dict[str, Any] = {
+        "phase": phase,
+        "lock_path": resolve_containment_lock_path(),
+    }
+    if action_name:
+        args_payload["tool"] = action_name
+    msg = f"Containment lock active ({phase}); suspending autonomous execution."
+    _log_audit(
+        "containment_lock_active",
+        args_payload,
+        msg,
+        provider=provider,
+        model=model,
+        step=step,
+        policy_decision="containment_suspended",
+        state_change="mission_suspended",
+    )
+    print(f"[containment] {msg}", flush=True)
+    return True
 
 SYSTEM_INSTRUCTION = (
     "You are an autonomous Ubuntu desktop agent operating on a single display ROI. "
@@ -483,6 +585,15 @@ def _execute_telegram_post(
     label: str = "manual",
 ) -> str:
     """Focus Telegram Desktop, click the message box, and post exact verbatim text."""
+    if _abort_if_containment_locked(
+        "execute_telegram_post",
+        step=telegram_session.posts_sent,
+        provider="scheduler",
+        model="telegram-admin-tool",
+        action_name="telegram_post_message",
+    ):
+        return "BLOCKED: Containment lock active — Telegram posting suspended."
+
     focus_note = ""
     if focus_window:
         focused, detail = focus_telegram_window(telegram_session.window_title)
@@ -1464,6 +1575,14 @@ def run_mission(
     if mode not in VALID_PROVIDERS:
         raise ValueError(f"Invalid provider '{provider}'. Choose one of: {', '.join(VALID_PROVIDERS)}")
 
+    if _abort_if_containment_locked(
+        "run_mission_entry",
+        step=0,
+        provider=mode,
+        model=ollama_model if mode == "ollama" else gemini_model,
+    ):
+        return
+
     if max_runtime_seconds is None:
         effective_max_runtime = 0 if telegram_session.active else DEFAULT_MAX_RUNTIME_SECONDS
     else:
@@ -1506,6 +1625,14 @@ def run_mission(
     failsafe_exc = getattr(pyautogui, "FailSafeException", None)
 
     while max_steps <= 0 or step < max_steps:
+        if _abort_if_containment_locked(
+            "run_mission_loop_top",
+            step=step,
+            provider=mode,
+            model=model_desc,
+        ):
+            return
+
         if effective_max_runtime > 0 and (time.monotonic() - mission_start) >= effective_max_runtime:
             msg = f"Reached max runtime limit ({effective_max_runtime}s); stopping mission cleanly."
             print(f"\n[runtime-cap] {msg}", flush=True)
@@ -1736,6 +1863,14 @@ def run_mission(
                 result = f"DRY_RUN: Would execute {call.name}({clean_args})"
                 consecutive_errors = 0
             else:
+                if _abort_if_containment_locked(
+                    "pre_tool_execution",
+                    step=step,
+                    provider=decision.provider,
+                    model=decision.model,
+                    action_name=call.name,
+                ):
+                    return
                 try:
                     result = handler(**clean_args)
                     if result.startswith(("BLOCKED:", "ERROR (", "Tool error (")):

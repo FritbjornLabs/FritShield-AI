@@ -25,6 +25,7 @@ apt-get install -y -qq \
     python3 \
     python3-venv \
     python3-pydantic \
+    python3-cryptography \
     auditd \
     ufw \
     clamav \
@@ -418,8 +419,12 @@ fi
 
 # Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
 install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
-mkdir -p /etc/sentinel-healer/hive_tokens
+mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield
 chmod 700 /etc/sentinel-healer/hive_tokens
+chmod 750 /etc/fritshield
+if getent group fritshield >/dev/null 2>&1; then
+    chown root:fritshield /etc/fritshield
+fi
 if [ -d "${TARGET_HOME}/.config/fritshield-net/hive_tokens" ]; then
     for tok_file in "${TARGET_HOME}/.config/fritshield-net/hive_tokens"/*.token; do
         [ -f "$tok_file" ] || continue
