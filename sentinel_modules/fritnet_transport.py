@@ -304,10 +304,12 @@ class FritnetHiveServer:
                         signed_bcast = hive.sign_broadcast_for_node(latest, nid)
                     hive.export_hud_snapshot()
                     node_info = hive.nodes.get(nid, {})
+                    sec_tel = node_info.get("security_telemetry") or {}
                     print(
                         f"[fritnet-host-hive] [HANDSHAKE] node={nid} ver={node_info.get('software_version') or 'unknown'} "
-                        f"score={node_info.get('attestation_score')} "
-                        f"mode={node_info.get('inference_mode')} escalated={node_info.get('escalated_count', 0)} "
+                        f"posture={sec_tel.get('posture_state', 'NORMAL')} score={node_info.get('attestation_score')} "
+                        f"mode={node_info.get('inference_mode')} ports_exp={sec_tel.get('exposed_ports_count', 0)} "
+                        f"auth_fail={sec_tel.get('auth_failures_5m', 0)} escalated={node_info.get('escalated_count', 0)} "
                         f"filtered={node_info.get('noise_filtered_count', 0)}",
                         flush=True,
                     )
