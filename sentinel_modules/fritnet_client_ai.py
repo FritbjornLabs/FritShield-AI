@@ -737,8 +737,16 @@ class FritnetClientAI:
         if profile:
             self.hardware_tier = int(profile.get("tier", 2))
             self.ai_mode = str(profile.get("ai_mode", "ollama"))
-            self.num_ctx = max(512, int(profile.get("num_ctx") or 1024))
-            default_model = str(profile.get("model") or "gemma4-fast")
+            self.num_ctx = max(512, int(profile.get("num_ctx") or 1024)) if self.hardware_tier > 0 else 0
+            raw_model = profile.get("model")
+            if self.ai_mode == "deterministic_only" or self.hardware_tier == 0:
+                default_model = ""
+            elif raw_model:
+                default_model = str(raw_model)
+            elif self.hardware_tier == 1:
+                default_model = "qwen2.5:0.5b"
+            else:
+                default_model = "gemma4-fast"
             default_timeout = int(profile.get("ollama_timeout_sec") or 20)
         else:
             self.hardware_tier = 2

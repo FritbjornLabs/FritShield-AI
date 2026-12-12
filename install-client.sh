@@ -98,7 +98,7 @@ PROF_ARGS=(--write-config --apply-systemd)
 python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
 if [ -f /etc/fritnet/client_tier.json ]; then
     chown root:fritshield /etc/fritnet/client_tier.json
-    chmod 640 /etc/fritnet/client_tier.json
+    chmod 644 /etc/fritnet/client_tier.json
 fi
 
 AI_MODE="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
