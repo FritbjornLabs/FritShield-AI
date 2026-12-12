@@ -362,6 +362,83 @@ class TestFritnetTwoTierHive(unittest.TestCase):
         finally:
             srv.stop()
 
+    def test_clam_fallback_quarantine_redflag_and_idle_orchestration(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            suspect = os.path.join(td, "dropper.bin")
+            with open(suspect, "wb") as f:
+                f.write(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
+            qdir = os.path.join(td, "quarantine")
+            calls = []
+
+            def fake_runner(cmd):
+                calls.append(cmd[0])
+                if cmd[0] == "clamdscan":
+                    return (2, "", "ERROR: Could not connect to clamd")
+                return (1, f"{suspect}: Eicar-Signature FOUND\n", "")
+
+            scan_res = FritnetClientAI.run_clam_scan(
+                [suspect],
+                runner=fake_runner,
+                auto_quarantine=True,
+                quarantine_dir=qdir,
+            )
+            self.assertEqual(calls, ["clamdscan", "clamscan"])
+            self.assertEqual(scan_res["status"], "infected")
+            self.assertEqual(scan_res["scanner"], "clamscan")
+            self.assertEqual(len(scan_res["quarantined"]), 1)
+            self.assertFalse(os.path.exists(suspect))
+            qpath = scan_res["quarantined"][0]["quarantine_path"]
+            self.assertTrue(os.path.exists(qpath))
+            self.assertTrue(os.path.exists(f"{qpath}.json"))
+            self.assertEqual(os.stat(qpath).st_mode & 0o777, 0)
+            os.chmod(qpath, 0o600)
+
+        hive = FritnetHostHive()
+        hive.auto_clam_on_redflag = True
+        tok_idle = hive.register_node("ws-idle", token="tok-idle-0123456789abcdef")
+        tok_busy = hive.register_node("ws-busy", token="tok-busy-0123456789abcdef")
+
+        idle_client = FritnetClientAI(
+            node_id="ws-idle",
+            token=tok_idle,
+            resource_reader=lambda: {"cpu_percent": 10.0, "ram_percent": 30.0, "mem_available_mb": 1200.0, "gpu_available": False},
+            network_reader=lambda: {"interfaces": [], "dns_integrity": {"has_resolver": True, "suspicious_dns": False}, "active_sockets_summary": {}},
+            service_reader=lambda: {"ufw.service": "active"},
+            ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+        )
+        busy_client = FritnetClientAI(
+            node_id="ws-busy",
+            token=tok_busy,
+            resource_reader=lambda: {"cpu_percent": 88.0, "ram_percent": 82.0, "mem_available_mb": 250.0, "gpu_available": False},
+            network_reader=lambda: {"interfaces": [], "dns_integrity": {"has_resolver": True, "suspicious_dns": False}, "active_sockets_summary": {}},
+            service_reader=lambda: {"ufw.service": "active"},
+            ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+        )
+
+        # Normal digests: only ws-idle should get an idle-scheduled clam_scan
+        ok1, _, _ = hive.ingest_client_digest(idle_client.prepare_connection_handshake([]))
+        ok2, _, _ = hive.ingest_client_digest(busy_client.prepare_connection_handshake([]))
+        self.assertTrue(ok1 and ok2)
+        scheduled = hive.schedule_idle_clam_scans(now=time.time() + 10.0, interval_sec=3600.0)
+        self.assertEqual([t["assigned_to"] for t in scheduled], ["ws-idle"])
+        self.assertEqual(scheduled[0]["payload"]["trigger"], "idle_scheduled")
+
+        # Red-flag digest from ws-busy: Host immediately pushes priority-1 targeted clam_scan
+        redflag_digest = busy_client.prepare_connection_handshake([
+            {"type": "unsigned_script", "path": "/tmp/evil_dropper.sh", "severity": "critical"}
+        ])
+        ok3, _, _ = hive.ingest_client_digest(redflag_digest)
+        self.assertTrue(ok3)
+        redflag_tasks = [
+            t for t in hive.tasks.values()
+            if t.get("assigned_to") == "ws-busy" and t.get("payload", {}).get("trigger") == "red_flag"
+        ]
+        self.assertEqual(len(redflag_tasks), 1)
+        self.assertEqual(redflag_tasks[0]["priority"], 1)
+        self.assertEqual(redflag_tasks[0]["payload"]["paths"], ["/tmp"])
+
 
 if __name__ == "__main__":
     unittest.main()
