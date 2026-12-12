@@ -44,6 +44,14 @@ cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
 python3 -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
+for sub_pkg in client updater; do
+    if [ -d "${SCRIPT_DIR}/${sub_pkg}" ]; then
+        rm -rf "/opt/sentinel-healer/${sub_pkg}"
+        cp -R "${SCRIPT_DIR}/${sub_pkg}" "/opt/sentinel-healer/${sub_pkg}"
+        chown -R root:root "/opt/sentinel-healer/${sub_pkg}"
+        chmod -R go-w,a+rX "/opt/sentinel-healer/${sub_pkg}"
+    fi
+done
 
 # Install canonical Gemma Linux Knowledgebank & Ollama Modelfiles (readable by both root sentinel-healer and non-root Gemma/OpenCode/agent-hands sessions)
 if [ -d "${SCRIPT_DIR}/knowledgebank" ]; then
@@ -232,6 +240,14 @@ python3 -m venv /opt/sentinel-healer/venv
 /opt/sentinel-healer/venv/bin/python -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
+for sub_pkg in client updater; do
+    if [ -d "${SCRIPT_DIR}/${sub_pkg}" ]; then
+        rm -rf "/opt/sentinel-healer/${sub_pkg}"
+        cp -R "${SCRIPT_DIR}/${sub_pkg}" "/opt/sentinel-healer/${sub_pkg}"
+        chown -R root:root "/opt/sentinel-healer/${sub_pkg}"
+        chmod -R go-w,a+rX "/opt/sentinel-healer/${sub_pkg}"
+    fi
+done
 
 # Keep website-sentinel-agent venv aligned with the active OS Python version when present
 WS_VENV="${SCRIPT_DIR}/website-sentinel-agent/venv"
@@ -415,6 +431,7 @@ if [ -d "${TARGET_HOME}/.config/fritshield-net/hive_tokens" ]; then
 fi
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritnet-host-hive.service" /etc/systemd/system/fritnet-host-hive.service
+install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
 systemctl daemon-reload
 
 # Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly installed units & watched globs are vaulted cleanly
@@ -424,5 +441,7 @@ systemctl enable sentinel-healer.service
 systemctl restart sentinel-healer.service
 systemctl enable fritnet-host-hive.service
 systemctl restart fritnet-host-hive.service
+systemctl enable fritshield-updater.service
+systemctl restart fritshield-updater.service
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."
 echo "Configure off-box alerts (Telegram/Webhook/ntfy/Syslog) or GEMINI_API_KEY in /etc/sentinel-healer/.env, then test with: sudo sentinel-healer test-alert"

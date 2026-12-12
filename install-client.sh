@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# install-client.sh — Zero-touch 64-bit Fritnet Workstation Client installer.
+set -euo pipefail
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64|amd64|aarch64|arm64) ;;
+    *)
+        echo "[ERROR] Unsupported architecture '${ARCH}'. Fritnet requires 64-bit x86_64/amd64 or aarch64/arm64." >&2
+        exit 1
+        ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root: pkexec $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/install-client.sh [options]" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET_USER="${SUDO_USER:-$(id -nu "${PKEXEC_UID:-0}" 2>/dev/null || echo "${USER:-root}")}"
+TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+
+TIER_ARG=""
+MODEL_ARG=""
+HOST_ARG=""
+TOKEN_FILE="${TARGET_HOME}/.config/fritshield-net/node.token"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --tier) TIER_ARG="${2:-}"; shift 2 ;;
+        --model) MODEL_ARG="${2:-}"; shift 2 ;;
+        --host) HOST_ARG="${2:-}"; shift 2 ;;
+        --token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
+        -h|--help)
+            echo "Usage: $0 [--tier 0|1|2|3] [--model MODEL] [--host HOST_URL] [--token-file PATH]"
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] Unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+mkdir -p /etc/fritnet /opt/sentinel-healer /var/lib/sentinel-healer
+
+# Copy runtime modules to /opt/sentinel-healer
+cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
+chmod 755 /opt/sentinel-healer/fritnet_hive.py
+for dir_name in sentinel_modules client updater; do
+    if [ -d "${SCRIPT_DIR}/${dir_name}" ]; then
+        rm -rf "/opt/sentinel-healer/${dir_name}"
+        cp -R "${SCRIPT_DIR}/${dir_name}" "/opt/sentinel-healer/${dir_name}"
+        chmod -R go-w,a+rX "/opt/sentinel-healer/${dir_name}"
+    fi
+done
+
+# Run 64-bit Hardware Profiler
+PROF_ARGS=(--write-config --apply-systemd)
+[ -n "$TIER_ARG" ] && PROF_ARGS+=(--tier "$TIER_ARG")
+[ -n "$MODEL_ARG" ] && PROF_ARGS+=(--model "$MODEL_ARG")
+python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
+
+AI_MODE="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
+MODEL_NAME="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("model") or "")')"
+CPU_QUOTA="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("cpu_quota", "50%"))')"
+NICE_VAL="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("nice", 10))')"
+
+# Enforce 0600 on token file if present
+if [ -f "$TOKEN_FILE" ]; then
+    chmod 600 "$TOKEN_FILE"
+fi
+
+# Install/configure Ollama only when ai_mode == ollama
+if [ "$AI_MODE" = "ollama" ]; then
+    if ! command -v ollama >/dev/null 2>&1; then
+        echo "[install-client] Installing 64-bit Ollama..."
+        curl -fsSL https://ollama.com/install.sh | sh
+    fi
+    systemctl daemon-reload
+    systemctl enable ollama.service >/dev/null 2>&1 || true
+    systemctl restart ollama.service || true
+    if [ -n "$MODEL_NAME" ]; then
+        echo "[install-client] Pulling tier-matched model: ${MODEL_NAME}"
+        ollama pull "$MODEL_NAME" || echo "[WARN] Failed to pull ${MODEL_NAME}; client will auto-fallback to deterministic_only if needed."
+    fi
+else
+    echo "[install-client] Tier 0 (deterministic_only): skipping Ollama install/pull."
+fi
+
+# Install tier-matched fritnet-client-ai.service (system unit running as TARGET_USER)
+HOST_FLAG=""
+[ -n "$HOST_ARG" ] && HOST_FLAG="--host ${HOST_ARG} "
+cat > /etc/systemd/system/fritnet-client-ai.service <<EOF
+[Unit]
+Description=Fritnet Tier-1 Adaptive Client Edge Sentinel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${TARGET_USER}
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client ${HOST_FLAG}--token-path ${TOKEN_FILE} --interval 30
+Restart=always
+RestartSec=10
+Nice=${NICE_VAL}
+CPUQuota=${CPU_QUOTA}
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+chmod 644 /etc/systemd/system/fritnet-client-ai.service
+
+# Install fritshield-updater.service if present
+if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
+    install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
+fi
+
+systemctl daemon-reload
+systemctl enable --now fritnet-client-ai.service
+if [ -f /etc/systemd/system/fritshield-updater.service ]; then
+    systemctl enable --now fritshield-updater.service
+fi
+
+echo "[OK] Fritnet 64-bit workstation client installed (mode=${AI_MODE}, model=${MODEL_NAME:-none}, CPUQuota=${CPU_QUOTA})."

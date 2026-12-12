@@ -445,17 +445,34 @@ def run_client_sync_cycle(
     raw_events: Optional[List[Dict[str, Any]]] = None,
     timeout: int = 10,
     escalate_to_host: bool = True,
+    outbox: Any = None,
 ) -> Dict[str, Any]:
     """
     Executes one full Tier-1 <-> Tier-2 sync cycle over HTTP:
-    1. Prepares signed `client_telemetry_digest` (Ollama or deterministic fallback)
-    2. Sends handshake to Host `/hive/v1/handshake` and applies any returned `host_rule_broadcast`
+    1. Prepares signed `client_telemetry_digest` (Ollama or deterministic fallback/only)
+    2. Queues in SQLite `OutboxStore` (if provided) and flushes due digests with backoff
     3. Proxies any high/critical escalated anomalies to Host `/hive/v1/cloud_escalate`
     4. Polls `/hive/v1/tasks/poll`, executes any delegated tasks, and posts `/hive/v1/tasks/result`
     """
     base = host_url.rstrip("/")
     digest = client.prepare_connection_handshake(raw_events=raw_events)
-    handshake_resp = _post_hive_json(f"{base}/hive/v1/handshake", digest, timeout=timeout)
+    handshake_resp: Dict[str, Any] = {"ok": False}
+
+    if outbox is not None:
+        outbox.enqueue(digest)
+        for item in outbox.pending(limit=10):
+            did = item["digest_id"]
+            try:
+                resp = _post_hive_json(f"{base}/hive/v1/handshake", item["digest"], timeout=timeout)
+                if resp.get("ok"):
+                    outbox.mark_sent(did)
+                    handshake_resp = resp
+                else:
+                    outbox.mark_failed(did)
+            except Exception:
+                outbox.mark_failed(did)
+    else:
+        handshake_resp = _post_hive_json(f"{base}/hive/v1/handshake", digest, timeout=timeout)
 
     bcast = handshake_resp.get("host_rule_broadcast")
     bcast_applied = False
@@ -477,21 +494,27 @@ def run_client_sync_cycle(
                 except Exception:
                     pass
 
-    poll_req = sign_hive_payload(
-        {"node_id": client.node_id, "epoch": round(time.time(), 3)},
-        client.token,
-    )
-    poll_resp = _post_hive_json(f"{base}/hive/v1/tasks/poll", poll_req, timeout=timeout)
     tasks_done = 0
-    for task in poll_resp.get("tasks", []):
-        result_env = client.execute_delegated_task(task)
-        _post_hive_json(f"{base}/hive/v1/tasks/result", result_env, timeout=timeout)
-        tasks_done += 1
+    try:
+        poll_req = sign_hive_payload(
+            {"node_id": client.node_id, "epoch": round(time.time(), 3)},
+            client.token,
+        )
+        poll_resp = _post_hive_json(f"{base}/hive/v1/tasks/poll", poll_req, timeout=timeout)
+        for task in poll_resp.get("tasks", []):
+            result_env = client.execute_delegated_task(task)
+            _post_hive_json(f"{base}/hive/v1/tasks/result", result_env, timeout=timeout)
+            tasks_done += 1
+    except Exception:
+        pass
 
     return {
         "ok": bool(handshake_resp.get("ok")),
         "attestation_score": digest.get("attestation_score"),
         "inference_mode": digest.get("inference_mode"),
+        "hardware_tier": digest.get("hardware_tier"),
+        "active_model": digest.get("active_model"),
+        "outbox_queued": outbox.stats()["queued"] if outbox is not None else 0,
         "broadcast_applied": bcast_applied,
         "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
