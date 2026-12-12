@@ -148,6 +148,7 @@ def build_client_telemetry_digest(
     resource_metrics: Dict[str, Any],
     hardware_tier: Optional[int] = None,
     active_model: Optional[str] = None,
+    software_version: Optional[str] = None,
     outbox_queued: int = 0,
     token: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -174,6 +175,7 @@ def build_client_telemetry_digest(
         "resource_metrics": dict(resource_metrics),
         "hardware_tier": int(hardware_tier) if hardware_tier is not None else None,
         "active_model": str(active_model) if active_model else None,
+        "software_version": str(software_version)[:64] if software_version else None,
         "outbox_queued": max(0, int(outbox_queued)),
     }
     digest = redact_secrets_in_obj(digest)

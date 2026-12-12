@@ -83,6 +83,8 @@ fi
 # Copy runtime modules to /opt/sentinel-healer
 cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
 chmod 755 /opt/sentinel-healer/fritnet_hive.py
+git -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
+chmod 644 /opt/sentinel-healer/VERSION
 for dir_name in sentinel_modules client updater; do
     if [ -d "${SCRIPT_DIR}/${dir_name}" ]; then
         rm -rf "/opt/sentinel-healer/${dir_name}"

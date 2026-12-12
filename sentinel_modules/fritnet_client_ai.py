@@ -900,8 +900,44 @@ class FritnetClientAI:
             resource_metrics=resources,
             hardware_tier=self.hardware_tier,
             active_model=self.ollama_model or None,
+            software_version=self.detect_software_version(),
             token=self.token or None,
         )
+
+    @staticmethod
+    def detect_software_version() -> str:
+        """Detects running FritShield/sentinel-stack short commit SHA without requiring root."""
+        for ver_path in ("/opt/sentinel-healer/VERSION", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")):
+            try:
+                if os.path.isfile(ver_path) and not os.path.islink(ver_path):
+                    val = open(ver_path, "r", encoding="utf-8").read().strip()
+                    if val:
+                        return val[:64]
+            except Exception:
+                pass
+        try:
+            st_path = "/run/sentinel-healer/updater_status.json"
+            if os.path.isfile(st_path) and not os.path.islink(st_path):
+                data = json.load(open(st_path, "r", encoding="utf-8"))
+                for r in data.get("repos") or []:
+                    if r.get("name") == "sentinel-stack" and r.get("commit"):
+                        return str(r["commit"])[:64]
+        except Exception:
+            pass
+        try:
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if os.path.isdir(os.path.join(repo_root, ".git")):
+                res = subprocess.run(
+                    ["git", "-C", repo_root, "rev-parse", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    return res.stdout.strip()[:64]
+        except Exception:
+            pass
+        return "unknown"
 
     def apply_host_rule_broadcast(self, broadcast: Dict[str, Any]) -> Tuple[bool, str]:
         """Verifies and applies a signed `host_rule_broadcast` from the Fritnet Host."""

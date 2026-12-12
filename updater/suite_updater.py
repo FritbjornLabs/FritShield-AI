@@ -244,6 +244,11 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
         if os.path.isfile(hive_src):
             shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
             os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
+        ver_res = _run_git(repo_path, ["rev-parse", "--short", "HEAD"], timeout=5)
+        if ver_res.returncode == 0 and ver_res.stdout.strip():
+            with open("/opt/sentinel-healer/VERSION", "w", encoding="utf-8") as vf:
+                vf.write(ver_res.stdout.strip() + "\n")
+            os.chmod("/opt/sentinel-healer/VERSION", 0o644)
         for sub_pkg in ("sentinel_modules", "client", "updater"):
             src_dir = os.path.join(repo_path, sub_pkg)
             dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
