@@ -419,6 +419,8 @@ fi
 
 # Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
 install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
+git -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
+chmod 644 /opt/sentinel-healer/VERSION
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield
 chmod 700 /etc/sentinel-healer/hive_tokens
 chmod 750 /etc/fritshield

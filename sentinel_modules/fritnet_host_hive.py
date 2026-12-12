@@ -309,6 +309,7 @@ class FritnetHostHive:
             "inference_mode": digest.get("inference_mode", "deterministic_fallback"),
             "hardware_tier": digest.get("hardware_tier"),
             "active_model": digest.get("active_model"),
+            "software_version": digest.get("software_version"),
             "outbox_queued": int(digest.get("outbox_queued", 0)),
             "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
             "escalated_count": len(events),
