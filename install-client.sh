@@ -17,7 +17,13 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TARGET_USER="${SUDO_USER:-$(id -nu "${PKEXEC_UID:-0}" 2>/dev/null || echo "${USER:-root}")}"
+if [ -n "${SUDO_USER:-}" ]; then
+    TARGET_USER="$SUDO_USER"
+elif [ -n "${PKEXEC_UID:-}" ]; then
+    TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || stat -c '%U' "${SCRIPT_DIR}" 2>/dev/null || echo "${USER:-root}")"
+else
+    TARGET_USER="$(stat -c '%U' "${SCRIPT_DIR}" 2>/dev/null || echo "${USER:-root}")"
+fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 
 TIER_ARG=""
@@ -83,7 +89,7 @@ fi
 # Copy runtime modules to /opt/sentinel-healer
 cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
 chmod 755 /opt/sentinel-healer/fritnet_hive.py
-git -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
+git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
 for dir_name in sentinel_modules client updater knowledgebank; do
     if [ -d "${SCRIPT_DIR}/${dir_name}" ]; then
@@ -224,10 +230,18 @@ specs = [
 for name, path, units in specs:
     if os.path.isdir(os.path.join(path, ".git")):
         repos.append({"name": name, "local_path": path, "remote_name": "origin", "branch": "main", "service_units": units})
-with open("/etc/fritnet/update_repos.json", "w", encoding="utf-8") as f:
+manifest_path = "/etc/fritnet/update_repos.json"
+if not repos and os.path.isfile(manifest_path):
+    try:
+        existing = json.load(open(manifest_path, "r", encoding="utf-8"))
+        if isinstance(existing, list) and existing:
+            repos = existing
+    except Exception:
+        pass
+with open(manifest_path, "w", encoding="utf-8") as f:
     json.dump(repos, f, indent=2)
     f.write("\n")
-os.chmod("/etc/fritnet/update_repos.json", 0o644)
+os.chmod(manifest_path, 0o644)
 if not os.path.exists("/etc/fritnet/updater.conf"):
     with open("/etc/fritnet/updater.conf", "w", encoding="utf-8") as f:
         json.dump({"auto_update": True, "poll_interval_sec": 900}, f, indent=2)
