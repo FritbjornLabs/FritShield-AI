@@ -395,6 +395,18 @@ class TestFritnetTwoTierHive(unittest.TestCase):
             self.assertEqual(os.stat(qpath).st_mode & 0o777, 0)
             os.chmod(qpath, 0o600)
 
+            # Permission-denied partial access (rc=2, infected=[]) should be treated as clean,
+            # and clamdscan should not fall back to slow clamscan when clamd actually ran.
+            partial_calls = []
+
+            def partial_runner(cmd):
+                partial_calls.append(cmd[0])
+                return (2, "", "ERROR: Can't open file or directory: Permission denied")
+
+            partial_res = FritnetClientAI.run_clam_scan([td], runner=partial_runner, auto_quarantine=False)
+            self.assertEqual(partial_calls, ["clamdscan"])
+            self.assertEqual(partial_res["status"], "clean")
+
         hive = FritnetHostHive()
         hive.auto_clam_on_redflag = True
         tok_idle = hive.register_node("ws-idle", token="tok-idle-0123456789abcdef")
