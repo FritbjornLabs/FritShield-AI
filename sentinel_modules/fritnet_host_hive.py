@@ -16,6 +16,7 @@ Higher-context native AI orchestrator integrated with `sentinel-stack`:
 
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import os
@@ -975,7 +976,7 @@ class FritnetHostHive:
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, mode=0o700, exist_ok=True)
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS host_commands (
@@ -1001,7 +1002,7 @@ class FritnetHostHive:
             return 0
         count = 0
         try:
-            with sqlite3.connect(db_path, timeout=10.0) as conn:
+            with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 has_tbl = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='host_commands'"
@@ -1611,7 +1612,7 @@ class FritnetHostHive:
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, mode=0o700, exist_ok=True)
-        with sqlite3.connect(db_path, timeout=10.0) as conn:
+        with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS c2_directives (
@@ -1643,7 +1644,7 @@ class FritnetHostHive:
             return 0
         count = 0
         try:
-            with sqlite3.connect(db_path, timeout=10.0) as conn:
+            with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
                 conn.row_factory = sqlite3.Row
                 has_tbl = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='c2_directives'"

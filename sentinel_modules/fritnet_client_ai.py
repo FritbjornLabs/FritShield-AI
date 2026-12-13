@@ -827,10 +827,17 @@ class FritnetClientAI:
         scanner = "clamdscan" if has_clamdscan else "clamscan"
         try:
             rc, stdout, stderr = _invoke(scanner)
-            # If clamd is stopped/idle (rc == 2), fall back seamlessly to one-shot clamscan
-            if scanner == "clamdscan" and rc == 2 and has_clamscan:
+            err_low = (stderr or "").lower()
+            # Only fall back to one-shot clamscan if clamd itself is unreachable/stopped
+            if (
+                scanner == "clamdscan"
+                and rc == 2
+                and has_clamscan
+                and ("could not connect" in err_low or "daemon" in err_low or "not running" in err_low or not err_low.strip())
+            ):
                 scanner = "clamscan"
                 rc, stdout, stderr = _invoke(scanner)
+                err_low = (stderr or "").lower()
         except Exception as exc:
             return {"status": "error", "error": str(exc), "infected": []}
 
@@ -849,7 +856,12 @@ class FritnetClientAI:
                     else:
                         requires_approval.append(qres)
 
-        status = "clean" if rc == 0 else ("infected" if rc == 1 else "error")
+        nonfatal_access = (
+            rc == 2
+            and not infected
+            and any(k in err_low for k in ("permission denied", "can't open", "no such file", "lstat()", "access denied"))
+        )
+        status = "clean" if (rc == 0 or nonfatal_access) else ("infected" if rc == 1 else "error")
         return {
             "status": status,
             "scanner": scanner,
@@ -1129,16 +1141,24 @@ class FritnetClientAI:
 
         for svc, state in (services or {}).items():
             if svc in ("ufw.service", "auditd.service", "ollama.service", "tailscaled.service", "clamav-freshclam.service", "fritshield-updater.service"):
-                if str(state) not in ("active", "running", "unknown"):
+                st_str = str(state)
+                if st_str not in ("active", "running", "unknown"):
+                    if svc == "ollama.service" and (self.hardware_tier == 0 or self.ai_mode == "deterministic_only"):
+                        continue
                     _add_ref("service_health")
                     _add_ref("SH-01")
-                    sev = "high" if svc in ("ufw.service", "auditd.service") else "medium"
+                    if svc == "ufw.service" or st_str == "failed":
+                        sev = "high"
+                    elif svc == "auditd.service":
+                        sev = "low"
+                    else:
+                        sev = "medium"
                     _bump(sev)
                     findings.append({
                         "category": "service",
                         "indicator": str(svc),
                         "severity": sev,
-                        "detail": f"Defensive service {svc} state is {state}",
+                        "detail": f"Defensive service {svc} state is {st_str}",
                         "recommended_action": "review",
                     })
 
