@@ -1396,6 +1396,15 @@ class FritnetClientAI:
 
                 raw_risk = str(ai_result.get("risk_level", "")).strip().lower()
                 merged_risk = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else det_report["risk_level"]
+                # Guard Tier-1 small models (e.g. qwen2.5:0.5b) from over-calling high/critical
+                # when deterministic telemetry has zero escalated events and low deterministic risk.
+                if (
+                    self.hardware_tier <= 1
+                    and det_report["risk_level"] == "low"
+                    and not escalated
+                    and merged_risk in ("high", "critical")
+                ):
+                    merged_risk = "low"
                 raw_summary = ai_result.get("summary")
                 merged_summary = raw_summary.strip()[:512] if isinstance(raw_summary, str) and raw_summary.strip() else det_report["summary"]
 
