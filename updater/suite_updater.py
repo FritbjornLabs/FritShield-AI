@@ -173,7 +173,8 @@ def update_single_repo(
 
     if behind <= 0:
         if (
-            name == "sentinel-stack"
+            auto_update
+            and name == "sentinel-stack"
             and os.geteuid() == 0
             and old_sha
             and os.path.isfile("/opt/sentinel-healer/VERSION")
@@ -184,9 +185,14 @@ def update_single_repo(
             except Exception:
                 installed_sha = ""
             if installed_sha != old_sha:
+                drift_changed: List[str] = []
+                if installed_sha and installed_sha != "unknown":
+                    diff_res = _run_git(path, ["diff", "--name-only", f"{installed_sha}..{old_sha}"], timeout=10)
+                    if diff_res.returncode == 0:
+                        drift_changed = [f.strip() for f in diff_res.stdout.splitlines() if f.strip()]
                 if reconciler is not None:
                     repo_ctx = dict(repo)
-                    repo_ctx["_changed_files"] = []
+                    repo_ctx["_changed_files"] = drift_changed
                     reconciler(repo_ctx)
                 if service_restarter is not None and units:
                     if service_restarter is _default_service_restarter:

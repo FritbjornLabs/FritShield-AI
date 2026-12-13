@@ -109,7 +109,7 @@ class FritnetHostHive:
         quorum_window_sec: float = 120.0,
         host_posture: str = "NORMAL",
         ai_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
-        host_ai_timeout_sec: float = 5.0,
+        host_ai_timeout_sec: float = 20.0,
     ) -> None:
         self.hostname = socket.gethostname()
         self.ledger = ledger
@@ -124,7 +124,8 @@ class FritnetHostHive:
             raise ValueError(f"Invalid host_posture: {host_posture!r}")
         self.host_posture: str = host_posture
         self.ai_evaluator = ai_evaluator
-        self.host_ai_timeout_sec: float = max(1.0, min(6.0, float(host_ai_timeout_sec)))
+        self.host_ai_timeout_sec: float = max(1.0, min(60.0, float(host_ai_timeout_sec)))
+        self._host_ollama_backoff_until: float = 0.0
         self._state_lock = threading.RLock()
 
         self._node_tokens: Dict[str, str] = {}
@@ -580,6 +581,8 @@ class FritnetHostHive:
             "format": "json",
             "options": {"temperature": 0.1},
         }
+        if time.time() < self._host_ollama_backoff_until:
+            return None
         try:
             req = urllib.request.Request(
                 "http://127.0.0.1:11434/api/chat",
@@ -595,6 +598,7 @@ class FritnetHostHive:
             if isinstance(content, str):
                 return parse_strict_json_object(content)
         except Exception:
+            self._host_ollama_backoff_until = time.time() + 120.0
             return None
         return None
 
@@ -665,7 +669,14 @@ class FritnetHostHive:
                 except Exception:
                     ai_out = None
             else:
-                ai_out = self._query_host_ollama_advisory(eval_context)
+                needs_host_llm = (
+                    risk_level in ("medium", "high", "critical")
+                    or bool(peer_questions)
+                    or bool(eval_context.get("filtered_events"))
+                    or bool(corr_peers)
+                )
+                if needs_host_llm:
+                    ai_out = self._query_host_ollama_advisory(eval_context)
 
             if isinstance(ai_out, dict):
                 provider = str(ai_out.get("provider") or "host_ollama_gemma4_smart")

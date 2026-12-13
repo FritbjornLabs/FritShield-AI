@@ -220,6 +220,36 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertTrue(ledger.verify()[0])
         self.assertTrue(os.path.isfile(status_path))
 
+        # 4. Empty update_repos.json falls back to discover_default_repos()
+        from unittest.mock import patch
+        from updater.suite_updater import load_repos_manifest
+        empty_manifest = self.root / "empty_repos.json"
+        empty_manifest.write_text("[]\n", encoding="utf-8")
+        with patch("updater.suite_updater.discover_default_repos", return_value=[{"name": "sentinel-stack", "local_path": str(local_repo)}]):
+            loaded = load_repos_manifest(str(empty_manifest))
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["name"], "sentinel-stack")
+
+        # 5. VERSION drift reconciliation when behind == 0
+        ver_file = self.root / "VERSION"
+        ver_file.write_text("0000000\n", encoding="utf-8")
+        reconciled_drift = []
+        real_open = open
+        real_isfile = os.path.isfile
+        with patch("updater.suite_updater.os.geteuid", return_value=0), \
+             patch("updater.suite_updater.os.path.isfile", side_effect=lambda p: True if p == "/opt/sentinel-healer/VERSION" else real_isfile(p)), \
+             patch("builtins.open", side_effect=lambda p, *a, **kw: real_open(ver_file if p == "/opt/sentinel-healer/VERSION" else p, *a, **kw)):
+            res4 = run_update_cycle(
+                manifest_path=manifest_path,
+                conf_path=conf_path,
+                status_path=status_path,
+                ledger=ledger,
+                reconciler=lambda r: reconciled_drift.append(r["name"]),
+                service_restarter=lambda _u: None,
+            )
+        self.assertEqual(res4["repos"][0]["status"], "updated")
+        self.assertEqual(reconciled_drift, ["sentinel-stack"])
+
     def test_host_pushed_allowlisted_commands_dispatch_and_execute(self) -> None:
         tok_dir = str(self.root / "tokens")
         snap_path = str(self.root / "hive_snapshot.json")
