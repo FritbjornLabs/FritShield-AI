@@ -35,6 +35,7 @@ from .fritnet_client_ai import FritnetClientAI
 from .fritnet_host_hive import FritnetHostHive
 from .hive_protocol import (
     HIVE_SCHEMA_VERSION,
+    _has_non_finite_float,
     build_hive_task_delegation,
     sanitize_node_id,
     sign_hive_payload,
@@ -305,6 +306,9 @@ class FritnetHiveServer:
                     return
 
                 if self.path == "/hive/v1/handshake":
+                    if _has_non_finite_float(body):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "non_finite_float"})
+                        return
                     ok, msg, broadcast = hive.ingest_client_digest(body)
                     if not ok:
                         status = HTTPStatus.UNAUTHORIZED if "signature" in msg.lower() or "unregistered" in msg.lower() else HTTPStatus.BAD_REQUEST
@@ -312,11 +316,15 @@ class FritnetHiveServer:
                         return
                     nid = sanitize_node_id(body["node_id"])
                     signed_bcast = None
+                    with hive._state_lock:
+                        latest = hive.rule_broadcasts[-1] if hive.rule_broadcasts else None
+                    if latest is not None and (
+                        broadcast is None
+                        or int(latest.get("rule_version", 0)) > int(broadcast.get("rule_version", 0))
+                    ):
+                        broadcast = latest
                     if broadcast:
                         signed_bcast = hive.sign_broadcast_for_node(broadcast, nid)
-                    elif hive.rule_broadcasts:
-                        latest = hive.rule_broadcasts[-1]
-                        signed_bcast = hive.sign_broadcast_for_node(latest, nid)
                     hive.export_hud_snapshot()
                     with hive._state_lock:
                         node_info = dict(hive.nodes.get(nid, {}))

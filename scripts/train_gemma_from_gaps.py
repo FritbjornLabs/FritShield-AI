@@ -161,6 +161,15 @@ def main() -> int:
                 f"  [{idx:02d}] ({g['count']}x) [{g['source']}] {g['anomaly_code'] or 'N/A'} -> "
                 f"skills/{g['target_skill']}.json | {g['topic']}"
             )
+            fleet_bits = []
+            if g.get("source_nodes"):
+                fleet_bits.append(f"nodes={','.join(str(n) for n in g['source_nodes'][:6])}")
+            if g.get("hardware_tiers"):
+                fleet_bits.append(f"tiers={','.join(str(t) for t in g['hardware_tiers'][:4])}")
+            if g.get("models"):
+                fleet_bits.append(f"models={','.join(str(m) for m in g['models'][:4])}")
+            if fleet_bits:
+                print(f"       Fleet:   {' | '.join(fleet_bits)}")
             if g.get("what_was_unknown"):
                 print(f"       Unknown: {g['what_was_unknown'][:180]}")
 
