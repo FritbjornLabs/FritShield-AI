@@ -104,9 +104,13 @@ def load_repos_manifest(manifest_path: str = DEFAULT_REPOS_MANIFEST) -> List[Dic
             with open(manifest_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, list):
-                return [r for r in data if isinstance(r, dict) and r.get("local_path")]
-            if isinstance(data, dict) and isinstance(data.get("repos"), list):
-                return [r for r in data["repos"] if isinstance(r, dict) and r.get("local_path")]
+                parsed = [r for r in data if isinstance(r, dict) and r.get("local_path")]
+                if parsed:
+                    return parsed
+            elif isinstance(data, dict) and isinstance(data.get("repos"), list):
+                parsed = [r for r in data["repos"] if isinstance(r, dict) and r.get("local_path")]
+                if parsed:
+                    return parsed
         except Exception:
             pass
     return discover_default_repos()
@@ -168,6 +172,28 @@ def update_single_repo(
             behind = 0
 
     if behind <= 0:
+        if (
+            name == "sentinel-stack"
+            and os.geteuid() == 0
+            and old_sha
+            and os.path.isfile("/opt/sentinel-healer/VERSION")
+        ):
+            try:
+                with open("/opt/sentinel-healer/VERSION", "r", encoding="utf-8") as vf:
+                    installed_sha = vf.read().strip()
+            except Exception:
+                installed_sha = ""
+            if installed_sha != old_sha:
+                if reconciler is not None:
+                    repo_ctx = dict(repo)
+                    repo_ctx["_changed_files"] = []
+                    reconciler(repo_ctx)
+                if service_restarter is not None and units:
+                    if service_restarter is _default_service_restarter:
+                        _default_service_restarter(units, repo_path=path)
+                    else:
+                        service_restarter(units)
+                return {"name": name, "path": path, "status": "updated", "old_commit": installed_sha, "commit": old_sha, "behind": 0}
         return {"name": name, "path": path, "status": "up_to_date", "commit": old_sha, "behind": 0}
 
     if not auto_update:
@@ -271,14 +297,18 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             cf == t or cf.startswith(t) for cf in changed_files for t in installer_triggers
         )
         if needs_installer:
+            inst_env = dict(os.environ)
+            owner = _repo_owner_name(repo_path)
+            if owner and owner != "root":
+                inst_env["SUDO_USER"] = owner
             if os.path.isfile("/etc/fritnet/client_tier.json") and not os.path.exists("/usr/local/bin/sentinel-healer"):
                 client_inst = os.path.join(repo_path, "install-client.sh")
                 if os.path.isfile(client_inst):
-                    subprocess.run(["bash", client_inst], cwd=repo_path, capture_output=True, timeout=180)
+                    subprocess.run(["bash", client_inst], cwd=repo_path, env=inst_env, capture_output=True, timeout=180)
             elif os.path.exists("/usr/local/bin/sentinel-healer"):
                 host_inst = os.path.join(repo_path, "install.sh")
                 if os.path.isfile(host_inst):
-                    subprocess.run(["bash", host_inst], cwd=repo_path, capture_output=True, timeout=180)
+                    subprocess.run(["bash", host_inst], cwd=repo_path, env=inst_env, capture_output=True, timeout=180)
 
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):

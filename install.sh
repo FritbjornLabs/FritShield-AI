@@ -9,9 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -n "${SUDO_USER:-}" ]; then
     TARGET_USER="$SUDO_USER"
 elif [ -n "${PKEXEC_UID:-}" ]; then
-    TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || echo "${USER:-root}")"
+    TARGET_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || stat -c '%U' "${SCRIPT_DIR}" 2>/dev/null || echo "${USER:-root}")"
 else
-    TARGET_USER="${USER:-root}"
+    TARGET_USER="$(stat -c '%U' "${SCRIPT_DIR}" 2>/dev/null || echo "${USER:-root}")"
 fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 
@@ -421,7 +421,7 @@ fi
 
 # Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
 install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
-git -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
+git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield
 chmod 700 /etc/sentinel-healer/hive_tokens
