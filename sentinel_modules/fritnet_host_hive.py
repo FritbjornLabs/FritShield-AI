@@ -19,7 +19,9 @@ from __future__ import annotations
 import contextlib
 import hmac
 import json
+import math
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -56,26 +58,47 @@ from .c2_protocol import (
 from .fritnet_client_ai import FritnetClientAI
 from .hive_protocol import (
     ALLOWED_ADVISORY_VERDICTS,
+    ALLOWED_GAP_SUGGESTED_CLASSIFICATIONS,
+    ALLOWED_GAP_TYPES,
     ALLOWED_RISK_LEVELS,
+    ALLOWED_SKILL_DELTA_CLASSIFICATIONS,
     ALLOWED_TASK_TYPES,
     HIVE_SCHEMA_VERSION,
+    MAX_GAP_REPORT_ITEMS,
+    MAX_HOST_SKILL_DELTAS,
+    MAX_PEER_QUESTIONS,
     build_hive_task_delegation,
     build_host_ai_advisory,
     build_host_rule_broadcast,
+    build_host_skill_delta_id,
     ensure_node_token,
     normalize_ai_report,
+    normalize_host_skill_delta_item,
     sanitize_node_id,
     validate_client_telemetry_digest,
     validate_cloud_escalation_request,
     validate_hive_task_delegation,
+    validate_host_skill_delta_item,
     verify_hive_payload,
 )
+from .knowledge_gap import record_knowledge_gap
 from .ledger import ForensicLedger
-from .security_utils import atomic_write_json, parse_strict_json_object, redact_secrets_in_obj, wrap_untrusted_logs
+from .security_utils import atomic_write_json, parse_strict_json_object, redact_secrets, redact_secrets_in_obj, wrap_untrusted_logs
 
 try:
-    from .triage_skill import build_workstation_skill_block
+    from .triage_skill import (
+        WORKSTATION_SKILL_IDS,
+        build_workstation_skill_block,
+        promote_learned_skill_to_workstation_kb,
+    )
 except ImportError:  # pragma: no cover - fallback before M1 lands
+    WORKSTATION_SKILL_IDS = (
+        "telemetry_triage",
+        "threat_indicators",
+        "service_health",
+        "containment_criteria",
+    )
+
     def build_workstation_skill_block(
         tier: int = 2,
         skill_ids: Optional[List[str]] = None,
@@ -90,8 +113,16 @@ except ImportError:  # pragma: no cover - fallback before M1 lands
             "- CC-01..CC-04: Containment criteria & allowlisted C2 actions."
         )
 
+    def promote_learned_skill_to_workstation_kb(kb_dir: Any, delta: Dict[str, Any]) -> Dict[str, Any]:
+        return {"promoted": False, "changed": False, "skill_file": "", "delta_id": str(delta.get("delta_id", ""))}
+
 DEFAULT_HIVE_SNAPSHOT_PATH = "/run/sentinel-healer/hive_snapshot.json"
 MAX_RING_ITEMS = 100
+MAX_GAP_DEDUP_ENTRIES = 2048
+_CONTRADICTORY_THREAT_RE = re.compile(
+    r"\b(critical|malicious|compromised|breach|infected|ransomware|backdoor|dropper|trojan|exploit)\b",
+    re.IGNORECASE,
+)
 
 
 class FritnetHostHive:
@@ -110,6 +141,11 @@ class FritnetHostHive:
         host_posture: str = "NORMAL",
         ai_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         host_ai_timeout_sec: float = 20.0,
+        knowledge_gaps_path: Optional[str] = None,
+        gap_dedup_cooldown_sec: float = 300.0,
+        knowledgebank_dir: Optional[str] = None,
+        auto_promote_skills: bool = False,
+        skill_promotion_min_nodes: int = 2,
     ) -> None:
         self.hostname = socket.gethostname()
         self.ledger = ledger
@@ -127,6 +163,17 @@ class FritnetHostHive:
         self.host_ai_timeout_sec: float = max(1.0, min(60.0, float(host_ai_timeout_sec)))
         self._host_ollama_backoff_until: float = 0.0
         self._state_lock = threading.RLock()
+
+        self.knowledge_gaps_path: Optional[str] = str(knowledge_gaps_path).strip() if knowledge_gaps_path else None
+        self.gap_dedup_cooldown_sec: float = max(0.0, float(gap_dedup_cooldown_sec))
+        self.knowledgebank_dir: Optional[str] = str(knowledgebank_dir).strip() if knowledgebank_dir else None
+        self.auto_promote_skills: bool = bool(auto_promote_skills)
+        self.skill_promotion_min_nodes: int = max(1, int(skill_promotion_min_nodes))
+        self._gap_last_recorded_epoch: Dict[Tuple[str, str, str, str], float] = {}
+        self.fleet_knowledge_gaps: List[Dict[str, Any]] = []
+        self.skill_deltas: Dict[str, Dict[str, Any]] = {}
+        self._learned_skill_candidates: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self._node_model_quality: Dict[str, Dict[str, Any]] = {}
 
         self._node_tokens: Dict[str, str] = {}
         self._node_pending_tokens: Dict[str, Dict[str, Any]] = {}
@@ -342,10 +389,17 @@ class FritnetHostHive:
         peer_context: Dict[str, Any] = {}
         broadcast: Optional[Dict[str, Any]] = None
 
+        def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                return default
+            return max(0, int(val))
+
         with self._state_lock:
+            pre_ingest_rule_version = self.rule_version
             prev_node = self.nodes.get(nid) or {}
             prev_sec = prev_node.get("security_telemetry") or {}
-            sec_tel = dict(digest.get("security_telemetry") or {})
+            raw_sec_tel = digest.get("security_telemetry")
+            sec_tel = dict(raw_sec_tel) if isinstance(raw_sec_tel, dict) else {}
             node_record: Dict[str, Any] = {
                 "node_id": nid,
                 "hostname": digest.get("hostname", nid),
@@ -356,8 +410,8 @@ class FritnetHostHive:
                 "active_model": digest.get("active_model"),
                 "software_version": digest.get("software_version"),
                 "security_telemetry": sec_tel,
-                "outbox_queued": int(digest.get("outbox_queued", 0)),
-                "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
+                "outbox_queued": _safe_nonneg_int(digest.get("outbox_queued", 0)),
+                "noise_filtered_count": _safe_nonneg_int(digest.get("noise_filtered_count", 0)),
                 "escalated_count": len(events),
                 "resource_metrics": dict(digest.get("resource_metrics", {})),
                 "dns_integrity": dict(digest.get("dns_integrity", {})),
@@ -366,6 +420,8 @@ class FritnetHostHive:
                 "last_ai_report_epoch": round(now, 3) if ai_report is not None else prev_node.get("last_ai_report_epoch"),
                 "host_ai_advisory": prev_node.get("host_ai_advisory"),
                 "last_clam_result": prev_node.get("last_clam_result"),
+                "ollama_vs_deterministic_agreement": prev_node.get("ollama_vs_deterministic_agreement"),
+                "model_quality": prev_node.get("model_quality"),
             }
             if "posture" in prev_node:
                 node_record["posture"] = prev_node["posture"]
@@ -383,7 +439,7 @@ class FritnetHostHive:
                     [nid],
                     {"prev_fingerprint": prev_fp, "new_fingerprint": new_fp},
                 )
-            if int(sec_tel.get("auth_failures_5m") or 0) >= 5:
+            if _safe_nonneg_int(sec_tel.get("auth_failures_5m", 0)) >= 5:
                 self._add_correlation_alert(
                     "node_auth_failure_spike",
                     "high",
@@ -515,11 +571,56 @@ class FritnetHostHive:
                 peer_context = self._snapshot_peer_context_locked(nid)
 
         if ai_report is not None:
+            pre_eval_version = int(broadcast.get("rule_version", pre_ingest_rule_version)) if isinstance(broadcast, dict) else pre_ingest_rule_version
             self.evaluate_peer_ai_report(
                 nid,
                 digest,
                 correlated_peers=correlated_peers,
                 peer_context=peer_context,
+            )
+            with self._state_lock:
+                if self.rule_broadcasts:
+                    latest_bcast = self.rule_broadcasts[-1]
+                    if int(latest_bcast.get("rule_version", 0)) > pre_eval_version:
+                        broadcast = latest_bcast
+        elif str(digest.get("inference_mode") or "") == "deterministic_fallback":
+            hw_raw = digest.get("hardware_tier")
+            hw_tier = int(hw_raw) if (isinstance(hw_raw, int) and not isinstance(hw_raw, bool)) else None
+            act_model = str(digest.get("active_model") or "")
+            with self._state_lock:
+                mq = self._node_model_quality.setdefault(nid, {
+                    "ollama_cycles": 0,
+                    "agreed_cycles": 0,
+                    "disagreed_cycles": 0,
+                    "fallback_cycles": 0,
+                    "tier1_overrides": 0,
+                    "contradictions": 0,
+                    "ollama_vs_deterministic_agreement": None,
+                    "last_agreed": None,
+                    "active_model": act_model,
+                    "hardware_tier": hw_tier,
+                })
+                mq["active_model"] = act_model
+                mq["hardware_tier"] = hw_tier
+                mq["fallback_cycles"] += 1
+                self.nodes[nid]["ollama_vs_deterministic_agreement"] = mq["ollama_vs_deterministic_agreement"]
+                self.nodes[nid]["model_quality"] = dict(mq)
+            self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="peer_deterministic_fallback",
+                anomaly_code="PEER_DETERMINISTIC_FALLBACK",
+                topic=f"deterministic_fallback:{act_model or 'none'}",
+                what_was_unknown=f"Workstation {nid} fell back to deterministic rules (tier={hw_tier}, model={act_model or 'none'}, risk=unknown).",
+                active_model=act_model,
+                inference_mode="deterministic_fallback",
+                skill_refs=[],
+                hardware_tier=hw_tier,
+                recommended_skill_update="Inspect Ollama availability/timeouts/throttle thresholds on workstation hardware tier.",
+                extra={
+                    "digest_id": str(digest.get("digest_id") or ""),
+                    "inference_mode": "deterministic_fallback",
+                    "risk_level": "unknown",
+                },
             )
 
         return True, f"Ingested digest from {nid}", broadcast
@@ -547,29 +648,35 @@ class FritnetHostHive:
     def _query_host_ollama_advisory(self, eval_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Queries Host loopback `gemma4-smart` for peer AI report evaluation without holding locks."""
         skill_block = str(eval_context.get("skill_block") or "")
+        payload_ctx = {
+            "node_id": eval_context.get("node_id"),
+            "ai_report": eval_context.get("ai_report"),
+            "peer_questions": eval_context.get("peer_questions"),
+            "filtered_events": eval_context.get("filtered_events"),
+            "security_telemetry": eval_context.get("security_telemetry"),
+            "correlated_peers": eval_context.get("correlated_peers"),
+            "peer_context": eval_context.get("peer_context"),
+        }
+        if eval_context.get("gap_report"):
+            payload_ctx["gap_report"] = eval_context.get("gap_report")
         framed = wrap_untrusted_logs(
-            json.dumps({
-                "node_id": eval_context.get("node_id"),
-                "ai_report": eval_context.get("ai_report"),
-                "peer_questions": eval_context.get("peer_questions"),
-                "filtered_events": eval_context.get("filtered_events"),
-                "security_telemetry": eval_context.get("security_telemetry"),
-                "correlated_peers": eval_context.get("correlated_peers"),
-                "peer_context": eval_context.get("peer_context"),
-            }, sort_keys=True),
+            json.dumps(payload_ctx, sort_keys=True),
             max_chars=4000,
         )
         system_prompt = (
             f"{skill_block}\n\n"
             "You are Fritnet Host Hive Tier-2/3 AI Coordinator (`gemma4-smart`). "
             "Evaluate the workstation `ai_report`, answer any `peer_questions` using cross-peer context, "
+            "classify any `gap_report` items via optional `learned_skill_rules`, "
             "and recommend ONLY allowlisted tasks (`clam_scan`, `hash_lookup`, `endpoint_check`, `log_chunk_summary`) "
             "or C2 action (`ENFORCE_POSTURE` with `ELEVATED` or `CONTAINMENT`, or null). "
             'Respond ONLY with JSON: {"verdict": "benign|monitor|suspicious|malicious|action_recommended", '
             '"risk_level": "low|medium|high|critical", "summary": "<=512 chars", '
             '"answers": [{"question": "...", "answer": "...", "confidence": 0.9}], '
             '"skill_refs": ["TI-01"], "recommended_tasks": [], '
-            '"recommended_c2_action": null, "recommended_posture": null}.'
+            '"recommended_c2_action": null, "recommended_posture": null, '
+            '"learned_skill_rules": [{"skill_id": "telemetry_triage|threat_indicators|service_health|containment_criteria", '
+            '"pattern": "...", "classification": "benign_noise|monitor|suspicious", "guidance": "...", "confidence": 0.9}]}.'
         )
         body = {
             "model": "gemma4-smart",
@@ -602,6 +709,206 @@ class FritnetHostHive:
             return None
         return None
 
+    @staticmethod
+    def _short_topic_slug(text: str, max_len: int = 48) -> str:
+        cleaned = re.sub(r"[^a-z0-9_-]+", "_", str(text or "").strip().lower()).strip("_")
+        return cleaned[:max_len] or "item"
+
+    def _record_fleet_knowledge_gap(
+        self,
+        *,
+        nid: str,
+        source: str,
+        anomaly_code: str,
+        topic: str,
+        what_was_unknown: str,
+        active_model: str,
+        inference_mode: str,
+        skill_refs: List[str],
+        hardware_tier: Optional[int],
+        avoided_guess: Optional[str] = None,
+        attempted_action: Optional[str] = None,
+        recommended_skill_update: Optional[str] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        now = time.time()
+        clean_source = redact_secrets(str(source).strip())[:100] or "unknown"
+        clean_code = redact_secrets(str(anomaly_code).strip())[:128]
+        clean_topic = redact_secrets(str(topic).strip())[:200]
+        clean_unknown = redact_secrets(str(what_was_unknown).strip())[:500]
+        clean_model_val = redact_secrets(str(active_model or inference_mode or "unknown").strip())[:100] or "unknown"
+        clean_active_model = redact_secrets(str(active_model or "").strip())[:100]
+        clean_refs = [redact_secrets(str(r or "").strip())[:64] for r in (skill_refs or [])[:32] if str(r or "").strip()]
+        hw_tier_val = hardware_tier if (isinstance(hardware_tier, int) and not isinstance(hardware_tier, bool)) else None
+
+        dedup_key = (nid, clean_source, clean_code, clean_topic)
+        with self._state_lock:
+            last_ts = self._gap_last_recorded_epoch.get(dedup_key)
+            if self.gap_dedup_cooldown_sec > 0.0 and last_ts is not None and (now - last_ts) < self.gap_dedup_cooldown_sec:
+                return False
+            self._gap_last_recorded_epoch[dedup_key] = now
+            if len(self._gap_last_recorded_epoch) > MAX_GAP_DEDUP_ENTRIES:
+                excess = len(self._gap_last_recorded_epoch) - MAX_GAP_DEDUP_ENTRIES
+                oldest_keys = sorted(
+                    self._gap_last_recorded_epoch.keys(),
+                    key=lambda k: self._gap_last_recorded_epoch[k],
+                )[:excess]
+                for ok_k in oldest_keys:
+                    self._gap_last_recorded_epoch.pop(ok_k, None)
+
+            hud_gap = redact_secrets_in_obj({
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "source": clean_source,
+                "model": clean_model_val,
+                "topic": clean_topic,
+                "what_was_unknown": clean_unknown,
+                "anomaly_code": clean_code,
+                "component": f"fritnet-node:{nid}"[:200],
+                "source_node": nid[:64],
+                "active_model": clean_active_model,
+                "skill_refs": clean_refs,
+                "hardware_tier": hw_tier_val,
+            })
+            self.fleet_knowledge_gaps.append(hud_gap)
+            if len(self.fleet_knowledge_gaps) > MAX_RING_ITEMS:
+                self.fleet_knowledge_gaps = self.fleet_knowledge_gaps[-MAX_RING_ITEMS:]
+
+        record_knowledge_gap(
+            topic=clean_topic,
+            what_was_unknown=clean_unknown,
+            source=clean_source,
+            model=clean_model_val,
+            anomaly_code=clean_code,
+            component=f"fritnet-node:{nid}",
+            avoided_guess=avoided_guess,
+            attempted_action=attempted_action,
+            recommended_skill_update=recommended_skill_update,
+            extra=extra,
+            gaps_file=self.knowledge_gaps_path,
+            source_node=nid,
+            active_model=clean_active_model,
+            skill_refs=clean_refs,
+            hardware_tier=hw_tier_val,
+        )
+        return True
+
+    def register_learned_skill_observation(
+        self,
+        node_id: str,
+        skill_id: str,
+        pattern: str,
+        classification: str,
+        guidance: str,
+        confidence: float,
+        rule_id: str = "FL-01",
+        publish_broadcast: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Validates and records a fleet-learned skill observation, updates Host dynamic
+        `skill_deltas` cache when confidence/evidence thresholds are met, optionally
+        promotes to `knowledgebank/workstation_skills/<skill_id>/SKILL.md`, and publishes
+        an updated `host_rule_broadcast`.
+        """
+        try:
+            nid = sanitize_node_id(node_id)
+        except ValueError:
+            return None
+
+        norm = normalize_host_skill_delta_item({
+            "skill_id": skill_id,
+            "pattern": pattern,
+            "classification": classification,
+            "guidance": guidance,
+            "confidence": confidence,
+            "rule_id": rule_id,
+        })
+        if norm is None:
+            return None
+
+        cand_key = (norm["skill_id"], norm["classification"], norm["pattern"].lower())
+        should_promote = False
+        admit_active = False
+        delta: Dict[str, Any] = {}
+
+        with self._state_lock:
+            cand = self._learned_skill_candidates.setdefault(cand_key, {
+                "delta_id": norm["delta_id"],
+                "skill_id": norm["skill_id"],
+                "rule_id": norm["rule_id"],
+                "pattern": norm["pattern"],
+                "classification": norm["classification"],
+                "guidance": norm["guidance"],
+                "confidence": float(norm["confidence"]),
+                "evidence_nodes_set": set(),
+                "observations": 0,
+                "promoted": False,
+            })
+            cand["evidence_nodes_set"].add(nid)
+            cand["observations"] += 1
+            cand["confidence"] = max(float(cand["confidence"]), float(norm["confidence"]))
+            if len(norm["guidance"]) > len(cand["guidance"]):
+                cand["guidance"] = norm["guidance"]
+
+            evidence_count = len(cand["evidence_nodes_set"])
+            delta = {
+                "delta_id": cand["delta_id"],
+                "skill_id": cand["skill_id"],
+                "rule_id": cand["rule_id"],
+                "pattern": cand["pattern"],
+                "classification": cand["classification"],
+                "guidance": cand["guidance"],
+                "confidence": round(float(cand["confidence"]), 3),
+                "evidence_nodes": evidence_count,
+                "promoted": bool(cand["promoted"]),
+            }
+            admit_active = float(delta["confidence"]) >= 0.80 or evidence_count >= 2
+            should_promote = (
+                self.auto_promote_skills is True
+                and bool(self.knowledgebank_dir)
+                and not cand["promoted"]
+                and evidence_count >= self.skill_promotion_min_nodes
+                and int(cand["observations"]) >= 2
+                and float(cand["confidence"]) >= 0.85
+                and cand["classification"] in ALLOWED_SKILL_DELTA_CLASSIFICATIONS
+            )
+
+        if should_promote and self.knowledgebank_dir:
+            try:
+                prom_res = promote_learned_skill_to_workstation_kb(self.knowledgebank_dir, delta)
+                if prom_res.get("promoted"):
+                    with self._state_lock:
+                        cand_ref = self._learned_skill_candidates.get(cand_key)
+                        if cand_ref is not None:
+                            cand_ref["promoted"] = True
+                        delta["promoted"] = True
+                    self._record_ledger(
+                        "hive_skill_promoted",
+                        "info",
+                        "WORKSTATION_SKILL_PROMOTED",
+                        f"Promoted fleet-learned rule {delta['delta_id']} to {delta['skill_id']}/SKILL.md",
+                        {"delta": delta, "skill_file": prom_res.get("skill_file")},
+                    )
+            except Exception:
+                pass
+
+        if admit_active:
+            with self._state_lock:
+                if delta["delta_id"] not in self.skill_deltas and len(self.skill_deltas) >= MAX_HOST_SKILL_DELTAS:
+                    oldest_id = next(iter(self.skill_deltas))
+                    self.skill_deltas.pop(oldest_id, None)
+                self.skill_deltas[delta["delta_id"]] = dict(delta)
+                deltas_snapshot = [dict(d) for d in list(self.skill_deltas.values())[:MAX_HOST_SKILL_DELTAS]]
+            if publish_broadcast:
+                self.publish_rule_broadcast(
+                    suspicious_hashes=[],
+                    blocked_indicators=[],
+                    heuristic_patterns=[],
+                    reason=f"learned_skill_delta:{delta['delta_id']}",
+                    host_skill_delta=deltas_snapshot,
+                )
+
+        return dict(delta)
+
     def evaluate_peer_ai_report(
         self,
         nid: str,
@@ -613,7 +920,7 @@ class FritnetHostHive:
         """
         Evaluates a peer's `ai_report` + `peer_questions` via `ai_evaluator` / `gemma4-smart`
         (or fast deterministic fallback), enforces allowlists, triggers `clam_scan` / C2 directives,
-        signs `host_ai_advisory`, and stores it in Host state & ForensicLedger.
+        logs R1/R2 knowledge gaps, tracks per-node model quality, and stores `host_ai_advisory`.
         """
         nid = sanitize_node_id(nid)
         raw_ai = digest.get("ai_report")
@@ -621,9 +928,289 @@ class FritnetHostHive:
         risk_level = ai_report["risk_level"]
         findings = list(ai_report.get("findings") or [])
         peer_questions = list(ai_report.get("peer_questions") or [])
-        filtered_events = list(digest.get("filtered_events") or [])
+        raw_events = digest.get("filtered_events")
+        filtered_events = list(raw_events) if isinstance(raw_events, list) else []
         corr_peers = list(correlated_peers or [])
         digest_id = str(digest.get("digest_id") or str(uuid.uuid4()))
+
+        hw_raw = digest.get("hardware_tier")
+        hardware_tier = int(hw_raw) if (isinstance(hw_raw, int) and not isinstance(hw_raw, bool)) else None
+        att_raw = digest.get("attestation_score", 100.0)
+        attestation_score = (
+            float(att_raw)
+            if (isinstance(att_raw, (int, float)) and not isinstance(att_raw, bool) and math.isfinite(float(att_raw)))
+            else 100.0
+        )
+        dns_integrity = digest.get("dns_integrity") if isinstance(digest.get("dns_integrity"), dict) else {}
+        inference_mode = str(digest.get("inference_mode") or ai_report.get("inference_mode") or "deterministic_fallback")
+        active_model = str(digest.get("active_model") or ai_report.get("model") or "")
+        orig_skill_refs = list(ai_report.get("skill_refs") or [])
+
+        # Defensive parsing of untrusted extensible ai_report fields
+        raw_override = ai_report.get("tier1_guard_override")
+        client_override = raw_override if isinstance(raw_override, bool) else False
+
+        raw_model_risk = ai_report.get("raw_model_risk_level")
+        raw_model_risk_level = (
+            raw_model_risk.strip().lower()
+            if isinstance(raw_model_risk, str) and raw_model_risk.strip().lower() in ALLOWED_RISK_LEVELS
+            else None
+        )
+
+        raw_contras = ai_report.get("model_contradictions")
+        client_contradictions: List[str] = (
+            [c.strip()[:64] for c in raw_contras if isinstance(c, str) and c.strip()]
+            if isinstance(raw_contras, list)
+            else []
+        )
+
+        raw_det_base = ai_report.get("deterministic_baseline")
+        det_baseline: Optional[Dict[str, Any]] = None
+        if isinstance(raw_det_base, dict):
+            base_risk = raw_det_base.get("risk_level")
+            base_score = raw_det_base.get("score")
+            if (
+                isinstance(base_risk, str)
+                and base_risk in ALLOWED_RISK_LEVELS
+                and not isinstance(base_score, bool)
+                and isinstance(base_score, (int, float))
+                and math.isfinite(float(base_score))
+            ):
+                det_baseline = {"risk_level": base_risk, "score": float(base_score)}
+
+        raw_gap_report = ai_report.get("gap_report")
+        valid_gap_report: List[Dict[str, Any]] = []
+        if isinstance(raw_gap_report, list):
+            for g in raw_gap_report[:MAX_GAP_REPORT_ITEMS]:
+                if not isinstance(g, dict):
+                    continue
+                gtype = g.get("gap_type")
+                uoe = g.get("unit_or_event")
+                det = g.get("detail")
+                conf = g.get("confidence")
+                if not isinstance(gtype, str) or gtype not in ALLOWED_GAP_TYPES:
+                    continue
+                if not isinstance(uoe, str) or len(uoe) > 160:
+                    continue
+                if not isinstance(det, str) or len(det) > 256:
+                    continue
+                if (
+                    isinstance(conf, bool)
+                    or not isinstance(conf, (int, float))
+                    or not math.isfinite(float(conf))
+                    or not (0.0 <= float(conf) <= 1.0)
+                ):
+                    continue
+                hint = g.get("skill_hint")
+                if hint is not None and (not isinstance(hint, str) or len(hint) > 64):
+                    continue
+                sc = g.get("suggested_classification")
+                if sc is not None and (not isinstance(sc, str) or sc not in ALLOWED_GAP_SUGGESTED_CLASSIFICATIONS):
+                    continue
+                valid_gap_report.append({
+                    "gap_type": gtype,
+                    "unit_or_event": uoe,
+                    "detail": det,
+                    "confidence": float(conf),
+                    "skill_hint": hint,
+                    "suggested_classification": sc,
+                })
+
+        # Unconditional R1 / R2a / R2c evaluation (outside `if is_actionable:`)
+        base_extra = {
+            "digest_id": digest_id,
+            "inference_mode": inference_mode,
+            "risk_level": risk_level,
+        }
+
+        # 1. peer_questions trigger
+        for q in peer_questions[:MAX_PEER_QUESTIONS]:
+            if isinstance(q, str) and q.strip():
+                self._record_fleet_knowledge_gap(
+                    nid=nid,
+                    source="peer_question",
+                    anomaly_code="PEER_QUESTION",
+                    topic=f"peer_question:{self._short_topic_slug(q)}",
+                    what_was_unknown=q.strip()[:500],
+                    active_model=active_model,
+                    inference_mode=inference_mode,
+                    skill_refs=orig_skill_refs,
+                    hardware_tier=hardware_tier,
+                    recommended_skill_update="Document cross-node guidance or indicator classification for this workstation question.",
+                    extra=base_extra,
+                )
+
+        # 2. deterministic_fallback trigger
+        if inference_mode == "deterministic_fallback":
+            self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="peer_deterministic_fallback",
+                anomaly_code="PEER_DETERMINISTIC_FALLBACK",
+                topic=f"deterministic_fallback:{active_model or 'none'}",
+                what_was_unknown=(
+                    f"Workstation {nid} fell back to deterministic rules "
+                    f"(tier={hardware_tier}, model={active_model or 'none'}, risk={risk_level})."
+                ),
+                active_model=active_model,
+                inference_mode=inference_mode,
+                skill_refs=orig_skill_refs,
+                hardware_tier=hardware_tier,
+                recommended_skill_update="Inspect Ollama availability/timeouts/throttle thresholds on workstation hardware tier.",
+                extra=base_extra,
+            )
+
+        # 3. Tier-1 Guard Override trigger
+        host_detected_override = bool(
+            hardware_tier is not None
+            and hardware_tier <= 1
+            and (risk_level in ("high", "critical") or raw_model_risk_level in ("high", "critical"))
+            and not filtered_events
+            and attestation_score >= 85.0
+            and dns_integrity.get("has_resolver", True)
+            and not dns_integrity.get("suspicious_dns", False)
+        )
+        tier1_override_fired = bool(client_override or host_detected_override)
+        if tier1_override_fired:
+            raw_risk_disp = raw_model_risk_level or risk_level
+            self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="peer_tier1_guard_override",
+                anomaly_code="PEER_TIER1_GUARD_OVERRIDE",
+                topic=f"tier1_guard_override:{active_model or 'tier1'}",
+                what_was_unknown=(
+                    f"Tier-1 guard override on {nid}: raw_risk={raw_risk_disp}, guarded_risk={risk_level}, "
+                    f"score={attestation_score}, summary={str(ai_report.get('summary') or '')[:180]}"
+                ),
+                active_model=active_model,
+                inference_mode=inference_mode,
+                skill_refs=orig_skill_refs,
+                hardware_tier=hardware_tier,
+                avoided_guess=f"raw_risk={raw_risk_disp}",
+                recommended_skill_update="Refine Tier-1 compact digest rules to prevent false-positive high/critical risk escalation on healthy cycles.",
+                extra={**base_extra, "raw_model_risk_level": raw_risk_disp},
+            )
+
+        # 4. Model Contradiction trigger
+        detected_contradictions: List[str] = list(client_contradictions)
+        if any(
+            isinstance(f, dict) and (not str(f.get("indicator", "") or "").strip() or not str(f.get("detail", "") or "").strip())
+            for f in findings
+        ):
+            if "empty_finding_fields" not in detected_contradictions:
+                detected_contradictions.append("empty_finding_fields")
+
+        raw_summary_str = str(ai_report.get("summary") or "").strip()
+        if risk_level == "low" and not filtered_events and attestation_score >= 85.0:
+            if any(
+                isinstance(f, dict)
+                and (
+                    f.get("severity") in ("high", "critical")
+                    or f.get("recommended_action") in ("quarantine", "enforce_posture")
+                )
+                for f in findings
+            ):
+                if "low_risk_high_severity_finding" not in detected_contradictions:
+                    detected_contradictions.append("low_risk_high_severity_finding")
+            if inference_mode == "ollama" and raw_summary_str.lower() in ("", "...", "n/a", "none"):
+                if "empty_summary" not in detected_contradictions:
+                    detected_contradictions.append("empty_summary")
+            if not findings and _CONTRADICTORY_THREAT_RE.search(raw_summary_str):
+                if "contradictory_threat_summary" not in detected_contradictions:
+                    detected_contradictions.append("contradictory_threat_summary")
+
+        if (
+            (risk_level == "low" and attestation_score < 60.0)
+            or (risk_level in ("high", "critical") and attestation_score >= 95.0 and not filtered_events and not findings)
+            or (risk_level == "low" and any(isinstance(f, dict) and f.get("severity") in ("high", "critical") for f in findings))
+        ):
+            if "score_risk_mismatch" not in detected_contradictions:
+                detected_contradictions.append("score_risk_mismatch")
+
+        contradiction_fired = bool(detected_contradictions)
+        if contradiction_fired:
+            contradiction_kind = self._short_topic_slug(detected_contradictions[0], max_len=40)
+            self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="peer_model_contradiction",
+                anomaly_code="PEER_MODEL_CONTRADICTION",
+                topic=f"model_contradiction:{active_model or 'unknown'}:{contradiction_kind}",
+                what_was_unknown=(
+                    f"Contradiction(s) [{', '.join(detected_contradictions)}] from {nid} "
+                    f"(risk={risk_level}, score={attestation_score}): summary={raw_summary_str[:180]}"
+                ),
+                active_model=active_model,
+                inference_mode=inference_mode,
+                skill_refs=orig_skill_refs,
+                hardware_tier=hardware_tier,
+                recommended_skill_update="Add strict negative few-shot / Tier-1 output constraints preventing contradictory summaries or empty indicator/detail fields.",
+                extra={**base_extra, "contradictions": detected_contradictions},
+            )
+
+        # 5. Structured gap_report trigger
+        for g in valid_gap_report:
+            g_refs = list(orig_skill_refs)
+            if g.get("skill_hint") and g["skill_hint"] not in g_refs:
+                g_refs.append(str(g["skill_hint"]))
+            uoe = g["unit_or_event"]
+            gtype = g["gap_type"]
+            self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="peer_gap_report",
+                anomaly_code="PEER_GAP_REPORT",
+                topic=f"gap_report:{gtype}:{self._short_topic_slug(uoe or g['detail'] or gtype)}",
+                what_was_unknown=f"[{gtype}] {uoe}: {g['detail']}"[:500],
+                active_model=active_model,
+                inference_mode=inference_mode,
+                skill_refs=g_refs,
+                hardware_tier=hardware_tier,
+                recommended_skill_update=f"Classify {uoe or gtype} in workstation skill pack ({g.get('skill_hint') or 'telemetry_triage'}).",
+                extra={**base_extra, "gap_type": gtype, "confidence": g["confidence"], "suggested_classification": g.get("suggested_classification")},
+            )
+
+        # R2c: Per-node model-quality telemetry (unconditional)
+        with self._state_lock:
+            mq = self._node_model_quality.setdefault(nid, {
+                "ollama_cycles": 0,
+                "agreed_cycles": 0,
+                "disagreed_cycles": 0,
+                "fallback_cycles": 0,
+                "tier1_overrides": 0,
+                "contradictions": 0,
+                "ollama_vs_deterministic_agreement": None,
+                "last_agreed": None,
+                "active_model": active_model,
+                "hardware_tier": hardware_tier,
+            })
+            mq["active_model"] = active_model
+            mq["hardware_tier"] = hardware_tier
+            if tier1_override_fired:
+                mq["tier1_overrides"] += 1
+            if contradiction_fired:
+                mq["contradictions"] += 1
+            if inference_mode == "ollama":
+                mq["ollama_cycles"] += 1
+                raw_or_report_risk = raw_model_risk_level or risk_level
+                if det_baseline is not None:
+                    cycle_agreed = (
+                        (not tier1_override_fired)
+                        and (not contradiction_fired)
+                        and (raw_or_report_risk == det_baseline["risk_level"])
+                        and (abs(attestation_score - float(det_baseline["score"])) <= 20.0)
+                    )
+                else:
+                    cycle_agreed = (not tier1_override_fired) and (not contradiction_fired)
+                if cycle_agreed:
+                    mq["agreed_cycles"] += 1
+                else:
+                    mq["disagreed_cycles"] += 1
+                mq["last_agreed"] = cycle_agreed
+                mq["ollama_vs_deterministic_agreement"] = round(mq["agreed_cycles"] / mq["ollama_cycles"], 3)
+            elif inference_mode == "deterministic_fallback":
+                mq["fallback_cycles"] += 1
+
+            node_entry = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
+            node_entry["ollama_vs_deterministic_agreement"] = mq["ollama_vs_deterministic_agreement"]
+            node_entry["model_quality"] = dict(mq)
 
         is_actionable = bool(
             peer_questions
@@ -631,6 +1218,7 @@ class FritnetHostHive:
             or findings
             or filtered_events
             or corr_peers
+            or valid_gap_report
             or self.ai_evaluator is not None
         )
 
@@ -654,6 +1242,7 @@ class FritnetHostHive:
                 "digest_id": digest_id,
                 "ai_report": ai_report,
                 "peer_questions": peer_questions,
+                "gap_report": valid_gap_report,
                 "filtered_events": filtered_events[:20],
                 "security_telemetry": dict(digest.get("security_telemetry") or {}),
                 "correlated_peers": corr_peers,
@@ -674,6 +1263,7 @@ class FritnetHostHive:
                     or bool(peer_questions)
                     or bool(eval_context.get("filtered_events"))
                     or bool(corr_peers)
+                    or bool(valid_gap_report)
                 )
                 if needs_host_llm:
                     ai_out = self._query_host_ollama_advisory(eval_context)
@@ -717,6 +1307,36 @@ class FritnetHostHive:
                 raw_pos = ai_out.get("recommended_posture")
                 if isinstance(raw_pos, str) and raw_pos.strip().upper() in ("NORMAL", "ELEVATED", "CONTAINMENT"):
                     recommended_posture = raw_pos.strip().upper()
+
+                raw_learned = ai_out.get("learned_skill_rules")
+                if isinstance(raw_learned, list):
+                    for lr in raw_learned[:8]:
+                        if not isinstance(lr, dict):
+                            continue
+                        lr_skill = lr.get("skill_id")
+                        lr_pat = lr.get("pattern")
+                        lr_cls = lr.get("classification")
+                        lr_guid = lr.get("guidance")
+                        lr_conf = lr.get("confidence", 0.0)
+                        if (
+                            isinstance(lr_skill, str)
+                            and isinstance(lr_pat, str)
+                            and isinstance(lr_cls, str)
+                            and isinstance(lr_guid, str)
+                            and not isinstance(lr_conf, bool)
+                            and isinstance(lr_conf, (int, float))
+                            and math.isfinite(float(lr_conf))
+                        ):
+                            self.register_learned_skill_observation(
+                                node_id=nid,
+                                skill_id=lr_skill,
+                                pattern=lr_pat,
+                                classification=lr_cls,
+                                guidance=lr_guid,
+                                confidence=float(lr_conf),
+                                rule_id=str(lr.get("rule_id") or "FL-01"),
+                                publish_broadcast=True,
+                            )
             else:
                 provider = "host_deterministic_fallback"
                 verdict = (
@@ -860,51 +1480,62 @@ class FritnetHostHive:
         heuristic_patterns: List[str],
         reason: str,
         target_nodes: Optional[List[str]] = None,
+        host_skill_delta: Optional[List[Dict[str, Any]]] = None,
         signing_node_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Publishes a new signed `host_rule_broadcast` and logs it to `ForensicLedger`."""
-        self.rule_version += 1
-        self.suspicious_hashes.update(str(h).lower().strip() for h in suspicious_hashes if h)
-        self.blocked_indicators.update(str(i).strip() for i in blocked_indicators if i)
-        self.heuristic_patterns.update(str(p).strip() for p in heuristic_patterns if p)
+        with self._state_lock:
+            self.rule_version += 1
+            self.suspicious_hashes.update(str(h).lower().strip() for h in suspicious_hashes if h)
+            self.blocked_indicators.update(str(i).strip() for i in blocked_indicators if i)
+            self.heuristic_patterns.update(str(p).strip() for p in heuristic_patterns if p)
 
-        # If a specific signing_node_id is given, sign with its token; otherwise sign with first available or unsigned
-        tok = self._get_node_token(signing_node_id) if signing_node_id else None
-        if not tok and self._node_tokens:
-            tok = next(iter(self._node_tokens.values()))
+            eff_deltas: Optional[List[Dict[str, Any]]] = None
+            if host_skill_delta is not None:
+                eff_deltas = [dict(d) if isinstance(d, dict) else d for d in host_skill_delta[:MAX_HOST_SKILL_DELTAS]]
+            elif self.skill_deltas:
+                eff_deltas = [dict(d) for d in list(self.skill_deltas.values())[:MAX_HOST_SKILL_DELTAS]]
 
-        broadcast = build_host_rule_broadcast(
-            rule_version=self.rule_version,
-            suspicious_hashes=sorted(self.suspicious_hashes),
-            blocked_indicators=sorted(self.blocked_indicators),
-            heuristic_patterns=sorted(self.heuristic_patterns),
-            reason=reason,
-            target_nodes=target_nodes,
-            token=tok,
-        )
-        self.rule_broadcasts.append(broadcast)
-        if len(self.rule_broadcasts) > MAX_RING_ITEMS:
-            self.rule_broadcasts = self.rule_broadcasts[-MAX_RING_ITEMS:]
+            # If a specific signing_node_id is given, sign with its token; otherwise sign with first available or unsigned
+            tok = self._get_node_token(signing_node_id) if signing_node_id else None
+            if not tok and self._node_tokens:
+                tok = next(iter(self._node_tokens.values()))
 
-        self._record_ledger(
-            "hive_rule_broadcast",
-            "info",
-            f"RULE_V{self.rule_version}",
-            f"Published host_rule_broadcast v{self.rule_version}: {reason}",
-            {
-                "rule_version": self.rule_version,
-                "hashes_count": len(self.suspicious_hashes),
-                "indicators_count": len(self.blocked_indicators),
-                "require_interactive_confirmation": self.require_interactive_confirmation,
-            },
-        )
-        return broadcast
+            broadcast = build_host_rule_broadcast(
+                rule_version=self.rule_version,
+                suspicious_hashes=sorted(self.suspicious_hashes),
+                blocked_indicators=sorted(self.blocked_indicators),
+                heuristic_patterns=sorted(self.heuristic_patterns),
+                reason=reason,
+                target_nodes=target_nodes,
+                host_skill_delta=eff_deltas,
+                token=tok,
+            )
+            self.rule_broadcasts.append(broadcast)
+            if len(self.rule_broadcasts) > MAX_RING_ITEMS:
+                self.rule_broadcasts = self.rule_broadcasts[-MAX_RING_ITEMS:]
+
+            self._record_ledger(
+                "hive_rule_broadcast",
+                "info",
+                f"RULE_V{self.rule_version}",
+                f"Published host_rule_broadcast v{self.rule_version}: {reason}",
+                {
+                    "rule_version": self.rule_version,
+                    "hashes_count": len(self.suspicious_hashes),
+                    "indicators_count": len(self.blocked_indicators),
+                    "skill_deltas_count": len(eff_deltas) if eff_deltas is not None else 0,
+                    "require_interactive_confirmation": self.require_interactive_confirmation,
+                },
+            )
+            return broadcast
 
     def sign_broadcast_for_node(self, broadcast: Dict[str, Any], node_id: str) -> Dict[str, Any]:
         """Signs an existing rule broadcast with a specific node's `0600` token."""
         tok = self._get_node_token(node_id)
         if not tok:
             raise ValueError(f"Unknown node_id: {node_id}")
+        raw_deltas = broadcast.get("host_skill_delta")
         return build_host_rule_broadcast(
             rule_version=int(broadcast["rule_version"]),
             suspicious_hashes=list(broadcast["suspicious_hashes"]),
@@ -912,6 +1543,7 @@ class FritnetHostHive:
             heuristic_patterns=list(broadcast["heuristic_patterns"]),
             reason=str(broadcast["reason"]),
             target_nodes=list(broadcast.get("target_nodes", ["*"])),
+            host_skill_delta=list(raw_deltas) if isinstance(raw_deltas, list) else None,
             token=tok,
         )
 
@@ -2022,7 +2654,30 @@ class FritnetHostHive:
                 item.setdefault("ai_report", None)
                 item.setdefault("host_ai_advisory", None)
                 item.setdefault("last_clam_result", None)
+                mq_ref = self._node_model_quality.get(str(info.get("node_id") or ""))
+                if item.get("model_quality") is None and mq_ref is not None:
+                    item["model_quality"] = dict(mq_ref)
+                else:
+                    item.setdefault("model_quality", None)
+                if item.get("ollama_vs_deterministic_agreement") is None and mq_ref is not None:
+                    item["ollama_vs_deterministic_agreement"] = mq_ref.get("ollama_vs_deterministic_agreement")
+                else:
+                    item.setdefault("ollama_vs_deterministic_agreement", None)
                 connected_nodes.append(item)
+
+            total_ollama = sum(int(m.get("ollama_cycles", 0)) for m in self._node_model_quality.values())
+            total_agreed = sum(int(m.get("agreed_cycles", 0)) for m in self._node_model_quality.values())
+            total_fallbacks = sum(int(m.get("fallback_cycles", 0)) for m in self._node_model_quality.values())
+            total_overrides = sum(int(m.get("tier1_overrides", 0)) for m in self._node_model_quality.values())
+            total_contradictions = sum(int(m.get("contradictions", 0)) for m in self._node_model_quality.values())
+            model_quality_summary = {
+                "fleet_agreement_rate": round(total_agreed / total_ollama, 3) if total_ollama > 0 else None,
+                "total_ollama_cycles": total_ollama,
+                "total_agreed_cycles": total_agreed,
+                "total_fallbacks": total_fallbacks,
+                "total_overrides": total_overrides,
+                "total_contradictions": total_contradictions,
+            }
 
             snapshot = {
                 "schema_version": HIVE_SCHEMA_VERSION,
@@ -2039,6 +2694,8 @@ class FritnetHostHive:
                 "correlation_alerts": self.correlation_alerts[-20:],
                 "ai_advisories": self.ai_advisories[-20:],
                 "peer_clam_results": self.peer_clam_results[-20:],
+                "fleet_knowledge_gaps": [dict(g) for g in self.fleet_knowledge_gaps[-20:]],
+                "model_quality_summary": model_quality_summary,
                 "recent_broadcasts": [
                     {
                         "broadcast_id": b.get("broadcast_id"),

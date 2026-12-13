@@ -206,6 +206,9 @@ def route_gap_to_skill(gap: Dict[str, Any], kb_dir: Optional[Path] = None) -> st
     """Determines the primary domain skill ID that should absorb a recorded knowledge gap."""
     code = str(gap.get("anomaly_code") or "")
     comp = str(gap.get("component") or "")
+    raw_refs = gap.get("skill_refs") or []
+    refs_norm = [str(r or "").strip() for r in raw_refs if str(r or "").strip()] if isinstance(raw_refs, list) else []
+    refs_upper = {r.upper() for r in refs_norm}
     text = " ".join(
         str(gap.get(k) or "")
         for k in ("topic", "what_was_unknown", "recommended_skill_update", "attempted_action")
@@ -219,18 +222,44 @@ def route_gap_to_skill(gap: Dict[str, Any], kb_dir: Optional[Path] = None) -> st
     )
     if selected:
         return selected[0]
+
+    text_upper = text.upper()
+    rule_ids_in_text = set(re.findall(r"\b(?:TT|TI|SH|CC)-\d{2}\b", text_upper))
+    all_rule_ids = refs_upper | rule_ids_in_text
     lower = text.lower()
-    if any(k in lower for k in ("usb", "usbguard", "lsusb", "fat32", "exfat", "mount", "storage")):
-        return "usb_and_storage"
-    if any(k in lower for k in ("ufw", "port", "udp", "tcp", "iptables", "interface", "sysctl", "enx")):
-        return "networking_and_ports"
-    if any(k in lower for k in ("systemd", "snap", "authorized_keys", "sshd", "disk", "journalctl")):
-        return "linux_os_and_systemd"
-    if any(k in lower for k in ("memfd", "shm", "tmp", "clamav", "brute", "modprobe", "edr")):
-        return "processes_edr_and_malware"
-    if any(k in lower for k in ("php", "webshell", "html", "sftp", "website")):
-        return "web_forensics"
-    return "core_guardrails"
+
+    # 1. Exact rule IDs first (before broad prefixes / packs)
+    candidate = ""
+    if "SH-02" in all_rule_ids or "TI-04" in all_rule_ids:
+        candidate = "networking_and_ports"
+    elif "TI-05" in all_rule_ids:
+        candidate = "usb_and_storage"
+    elif "SH-01" in all_rule_ids:
+        candidate = "linux_os_and_systemd"
+    # Domain keyword hints
+    elif any(k in lower for k in ("usb", "usbguard", "lsusb", "fat32", "exfat", "mount", "storage")):
+        candidate = "usb_and_storage"
+    elif any(k in lower for k in ("ufw", "port", "udp", "tcp", "iptables", "interface", "sysctl", "enx", "socket", "dns", "resolver")):
+        candidate = "networking_and_ports"
+    elif any(k in lower for k in ("systemd", "snap", "authorized_keys", "sshd", "disk", "journalctl", "auditd", "service")):
+        candidate = "linux_os_and_systemd"
+    elif any(k in lower for k in ("memfd", "shm", "tmp", "clamav", "brute", "modprobe", "edr", "hash", "sha256")):
+        candidate = "processes_edr_and_malware"
+    elif any(k in lower for k in ("php", "webshell", "html", "sftp", "website")):
+        candidate = "web_forensics"
+    # 2. Broad prefixes / workstation pack names
+    elif "THREAT_INDICATORS" in refs_upper or any(r.startswith("TI-") for r in all_rule_ids):
+        candidate = "processes_edr_and_malware"
+    elif "SERVICE_HEALTH" in refs_upper or any(r.startswith("SH-") for r in all_rule_ids):
+        candidate = "linux_os_and_systemd"
+    # 3. General triage / containment / Tier-1 contradictions / fallback
+    else:
+        candidate = "core_guardrails"
+
+    resolved_kb = kb_dir or resolve_knowledgebank_dir()
+    if resolved_kb is not None and not (Path(resolved_kb) / "skills" / f"{candidate}.json").is_file():
+        return "core_guardrails"
+    return candidate
 
 
 def scoop_knowledge_gaps(
@@ -302,6 +331,9 @@ def scoop_knowledge_gaps(
                     "last_seen": ts,
                     "models": [],
                     "components": [],
+                    "source_nodes": [],
+                    "hardware_tiers": [],
+                    "skill_refs": [],
                     "what_was_unknown": what_unknown,
                     "avoided_guess": avoided,
                     "attempted_action": attempted or None,
@@ -320,6 +352,19 @@ def scoop_knowledge_gaps(
                 rec["models"].append(model_name)
             if comp and comp not in rec["components"] and len(rec["components"]) < 8:
                 rec["components"].append(comp)
+            src_node = redact_secrets(str(entry.get("source_node") or "").strip())[:64]
+            if src_node and src_node not in rec["source_nodes"] and len(rec["source_nodes"]) < 16:
+                rec["source_nodes"].append(src_node)
+            hw_tier = entry.get("hardware_tier")
+            if isinstance(hw_tier, int) and not isinstance(hw_tier, bool):
+                if hw_tier not in rec["hardware_tiers"]:
+                    rec["hardware_tiers"].append(hw_tier)
+            entry_refs = entry.get("skill_refs")
+            if isinstance(entry_refs, list):
+                for raw_ref in entry_refs:
+                    clean_ref = redact_secrets(str(raw_ref or "").strip())[:64]
+                    if clean_ref and clean_ref not in rec["skill_refs"] and len(rec["skill_refs"]) < 16:
+                        rec["skill_refs"].append(clean_ref)
             ledger_str = str(ledger_label)
             if ledger_str not in rec["ledger_sources"]:
                 rec["ledger_sources"].append(ledger_str)
@@ -500,9 +545,19 @@ def build_agent_escalation_packet(
         gap_detail_lines.append(f"## Target Skill: `{skill_id}` (`skills/{skill_id}.json`)")
         for item in items:
             comps = [str(c) for c in (item.get("components") or [])[:4]]
+            nodes = [str(n) for n in (item.get("source_nodes") or [])[:8]]
+            tiers = [str(t) for t in (item.get("hardware_tiers") or [])[:4]]
+            models = [str(m) for m in (item.get("models") or [])[:4]]
+            meta_parts = [f"seen {item.get('count', 1)}x", f"components: `{', '.join(comps) or 'n/a'}`"]
+            if nodes:
+                meta_parts.append(f"source_nodes: `{', '.join(nodes)}`")
+            if tiers:
+                meta_parts.append(f"hardware_tiers: `{', '.join(tiers)}`")
+            if models:
+                meta_parts.append(f"models: `{', '.join(models)}`")
             gap_detail_lines.append(
                 f"- **[{item.get('source', 'unknown')}] `{item.get('anomaly_code') or 'N/A'}` — {str(item.get('topic') or '')[:200]}** "
-                f"(seen {item.get('count', 1)}x, components: `{', '.join(comps) or 'n/a'}`)"
+                f"({', '.join(meta_parts)})"
             )
             gap_detail_lines.append(f"  - Unknown/Failure: {str(item.get('what_was_unknown') or '')[:500]}")
             if item.get("attempted_action"):

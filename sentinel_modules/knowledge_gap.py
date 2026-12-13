@@ -21,8 +21,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from sentinel_modules.security_utils import redact_secrets, redact_secrets_in_obj
+
 CANONICAL_SYSTEM_GAPS_FILE = Path("/var/lib/sentinel-healer/knowledge_gaps.jsonl")
 DEFAULT_USER_GAPS_FILE = Path("~/.local/state/sentinel-healer/knowledge_gaps.jsonl")
+MAX_GAP_SKILL_REFS = 32
+
+
+def _sanitize_source_node(node_id: Optional[str]) -> Optional[str]:
+    if node_id is None:
+        return None
+    raw = redact_secrets(str(node_id).strip())
+    cleaned = "".join(ch for ch in raw if ch.isalnum() or ch in ("-", "_", ".")).strip(".")
+    return cleaned[:64] if cleaned else None
 
 
 def resolve_knowledge_gaps_path(explicit_path: Optional[str] = None) -> Path:
@@ -52,29 +63,57 @@ def record_knowledge_gap(
     recommended_skill_update: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
     gaps_file: Optional[str] = None,
+    source_node: Optional[str] = None,
+    active_model: Optional[str] = None,
+    skill_refs: Optional[List[str]] = None,
+    hardware_tier: Optional[int] = None,
 ) -> Optional[Path]:
     """Appends a structured knowledge-gap record to the JSONL ledger."""
     target = resolve_knowledge_gaps_path(gaps_file)
+    if target.is_symlink():
+        return None
     entry: Dict[str, Any] = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "source": str(source).strip() or "unknown",
-        "model": str(model).strip() or "unknown",
-        "topic": str(topic).strip()[:200],
-        "what_was_unknown": str(what_was_unknown).strip()[:500],
-        "anomaly_code": str(anomaly_code).strip(),
-        "component": str(component).strip(),
-        "avoided_guess": str(avoided_guess).strip()[:300] if avoided_guess else None,
-        "attempted_action": str(attempted_action).strip()[:300] if attempted_action else None,
+        "source": redact_secrets(str(source).strip())[:100] or "unknown",
+        "model": redact_secrets(str(model).strip())[:100] or "unknown",
+        "topic": redact_secrets(str(topic).strip())[:200],
+        "what_was_unknown": redact_secrets(str(what_was_unknown).strip())[:500],
+        "anomaly_code": redact_secrets(str(anomaly_code).strip())[:128],
+        "component": redact_secrets(str(component).strip())[:200],
+        "avoided_guess": redact_secrets(str(avoided_guess).strip())[:300] if avoided_guess else None,
+        "attempted_action": redact_secrets(str(attempted_action).strip())[:300] if attempted_action else None,
         "recommended_skill_update": (
-            str(recommended_skill_update).strip()[:400] if recommended_skill_update else None
+            redact_secrets(str(recommended_skill_update).strip())[:400]
+            if recommended_skill_update
+            else None
         ),
     }
+    clean_source_node = _sanitize_source_node(source_node)
+    if clean_source_node is not None:
+        entry["source_node"] = clean_source_node
+    if active_model is not None:
+        entry["active_model"] = redact_secrets(str(active_model).strip())[:100]
+    if skill_refs is not None:
+        refs_clean: List[str] = []
+        seen_refs: set[str] = set()
+        for ref in skill_refs:
+            r = redact_secrets(str(ref or "").strip())[:64]
+            if r and r not in seen_refs:
+                seen_refs.add(r)
+                refs_clean.append(r)
+                if len(refs_clean) >= MAX_GAP_SKILL_REFS:
+                    break
+        entry["skill_refs"] = refs_clean
+    if hardware_tier is not None and isinstance(hardware_tier, int) and not isinstance(hardware_tier, bool):
+        entry["hardware_tier"] = int(hardware_tier)
     if extra:
-        entry["extra"] = extra
+        entry["extra"] = redact_secrets_in_obj(extra)
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "a", encoding="utf-8") as fh:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(target), flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=True) + "\n")
         try:
             os.chmod(target, 0o600)

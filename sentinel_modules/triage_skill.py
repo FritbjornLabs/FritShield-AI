@@ -13,15 +13,22 @@ plus core guardrails so local Gemma models stay accurate inside tight context wi
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from sentinel_modules.security_utils import is_safe_path_within, redact_secrets
+from sentinel_modules.security_utils import (
+    FORBIDDEN_SHELL_TOKENS,
+    is_safe_path_within,
+    redact_secrets,
+    scan_and_sanitize_prompt_injection,
+)
 
 SKILL_VERSION = "2.0.0"
 CANONICAL_INSTALLED_KB_DIR = Path("/opt/sentinel-healer/knowledgebank")
@@ -37,7 +44,11 @@ WORKSTATION_SKILL_IDS = (
     "containment_criteria",
 )
 TIER1_SKILL_DIGEST_MAX_TOKENS = 250
+MAX_PROMOTED_RULES_PER_SKILL = 20
 _RULE_ID_RE = re.compile(r"\b(?:TT|TI|SH|CC)-\d{2}\b")
+_PROMOTED_RULE_LINE_RE = re.compile(r"^- \*\*FL-[A-Za-z0-9_-]+\*\*", re.MULTILINE)
+_UNTRUSTED_FENCE_RE = re.compile(r"</?\s*UNTRUSTED_", re.IGNORECASE)
+_ALLOWED_DELTA_CLASSIFICATIONS = frozenset({"benign_noise", "monitor", "suspicious"})
 
 _DEFAULT_WORKSTATION_SKILLS: Dict[str, Dict[str, Any]] = {
     "telemetry_triage": {
@@ -679,3 +690,193 @@ def build_workstation_skill_block(
     if max_tokens is not None:
         rendered = _fit_text_to_token_budget(rendered, max(1, int(max_tokens)))
     return rendered
+
+
+def _default_workstation_skill_markdown(skill_id: str) -> str:
+    item = _DEFAULT_WORKSTATION_SKILLS[skill_id]
+    digest = str(item["tier1_digest"]).replace('"', '\\"')
+    title = str(item["title"]).replace('"', '\\"')
+    version = str(item["version"]).replace('"', '\\"')
+    return (
+        "---\n"
+        f"id: {skill_id}\n"
+        f'version: "{version}"\n'
+        f'title: "{title}"\n'
+        f'tier1_digest: "{digest}"\n'
+        "---\n"
+        f"{item['full_rules'].rstrip()}\n"
+    )
+
+
+def promote_learned_skill_to_workstation_kb(kb_dir: Path | str, delta: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Safely and idempotently promotes a validated fleet-learned skill delta into
+    `<kb_dir>/workstation_skills/<skill_id>/SKILL.md` under `## Fleet-Learned Rules`,
+    preserving YAML frontmatter (`tier1_digest`, `<= 250` tokens) and enforcing
+    `MAX_PROMOTED_RULES_PER_SKILL = 20`.
+    """
+    if not kb_dir or not isinstance(kb_dir, (str, Path)):
+        raise ValueError("kb_dir is required")
+    if not isinstance(delta, dict):
+        raise ValueError("delta must be a dict")
+
+    skill_id = str(delta.get("skill_id") or "").strip()
+    if skill_id not in WORKSTATION_SKILL_IDS:
+        raise ValueError(f"Invalid workstation skill_id: {skill_id!r}")
+
+    classification = str(delta.get("classification") or "").strip()
+    if classification not in _ALLOWED_DELTA_CLASSIFICATIONS:
+        raise ValueError(f"Invalid delta classification: {classification!r}")
+
+    raw_pattern = delta.get("pattern")
+    if not isinstance(raw_pattern, str):
+        raise ValueError("delta.pattern must be a string")
+    if (
+        "\r" in raw_pattern
+        or "\n" in raw_pattern
+        or "\x00" in raw_pattern
+        or "---" in raw_pattern
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pattern)
+    ):
+        raise ValueError("delta.pattern contains disallowed control characters or frontmatter delimiters")
+    if any(tok in raw_pattern for tok in FORBIDDEN_SHELL_TOKENS):
+        raise ValueError("delta.pattern contains forbidden shell/markdown tokens")
+    clean_pattern = redact_secrets(raw_pattern.strip())
+    if len(clean_pattern) < 3 or len(clean_pattern) > 160:
+        raise ValueError("delta.pattern must be 3..160 characters")
+    if sum(1 for ch in clean_pattern if ch.isalnum()) < 2:
+        raise ValueError("delta.pattern must contain at least 2 alphanumeric characters")
+
+    raw_guidance = delta.get("guidance")
+    if not isinstance(raw_guidance, str):
+        raise ValueError("delta.guidance must be a string")
+    if (
+        "\r" in raw_guidance
+        or "\n" in raw_guidance
+        or "\x00" in raw_guidance
+        or "---" in raw_guidance
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_guidance)
+    ):
+        raise ValueError("delta.guidance contains disallowed control characters or frontmatter delimiters")
+    if _UNTRUSTED_FENCE_RE.search(raw_guidance):
+        raise ValueError("delta.guidance contains disallowed untrusted fence tag")
+    sanitized_guidance, inj_findings = scan_and_sanitize_prompt_injection(raw_guidance)
+    if inj_findings:
+        raise ValueError(f"delta.guidance failed prompt-injection check: {inj_findings}")
+    clean_guidance = redact_secrets(sanitized_guidance.strip())
+    if not clean_guidance or len(clean_guidance) > 240:
+        raise ValueError("delta.guidance must be 1..240 characters")
+
+    raw_delta_id = delta.get("delta_id")
+    if raw_delta_id is not None and str(raw_delta_id).strip():
+        delta_id = str(raw_delta_id).strip()
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", delta_id):
+            raise ValueError(f"Invalid delta_id: {delta_id!r}")
+    else:
+        delta_id = hashlib.sha256(
+            f"{skill_id}|{classification}|{clean_pattern.lower()}".encode("utf-8")
+        ).hexdigest()[:16]
+
+    alnum_id = re.sub(r"[^a-zA-Z0-9]", "", delta_id)[:8]
+    tag_hex = alnum_id if len(alnum_id) >= 4 else hashlib.sha256(delta_id.encode("utf-8")).hexdigest()[:8]
+
+    kb_path = Path(kb_dir).expanduser()
+    if kb_path.is_symlink() or not kb_path.is_dir():
+        raise ValueError(f"Invalid knowledgebank directory: {kb_dir}")
+    kb_root_str = str(kb_path.resolve())
+
+    ws_dir = kb_path / "workstation_skills"
+    skill_dir = ws_dir / skill_id
+    skill_path = skill_dir / "SKILL.md"
+    for check_p in (ws_dir, skill_dir, skill_path):
+        if check_p.is_symlink():
+            raise ValueError(f"Refusing symlink path in workstation_skills: {check_p}")
+
+    ok_path, _ = is_safe_path_within(str(skill_path), [kb_root_str], reject_symlink=True)
+    if not ok_path:
+        raise ValueError(f"Unsafe workstation skill path: {skill_path}")
+
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    for check_p in (ws_dir, skill_dir, skill_path):
+        if check_p.is_symlink():
+            raise ValueError(f"Refusing symlink path in workstation_skills: {check_p}")
+    ok_path_after, _ = is_safe_path_within(str(skill_path), [kb_root_str], reject_symlink=True)
+    if not ok_path_after:
+        raise ValueError(f"Unsafe workstation skill path after mkdir: {skill_path}")
+
+    if skill_path.exists():
+        if not skill_path.is_file() or skill_path.stat().st_size > MAX_SKILL_FILE_BYTES:
+            raise ValueError(f"Invalid or oversized workstation SKILL.md: {skill_path}")
+        raw_text = skill_path.read_text(encoding="utf-8")
+    else:
+        raw_text = _default_workstation_skill_markdown(skill_id)
+
+    tag_marker = f"**FL-{tag_hex}**"
+    pattern_marker = f"(`{classification}`):"
+    pattern_suffix = f"[pattern=`{clean_pattern}`]"
+    if tag_marker in raw_text or any(
+        pattern_marker in ln and pattern_suffix in ln for ln in raw_text.splitlines()
+    ):
+        return {
+            "promoted": True,
+            "changed": False,
+            "skill_file": str(skill_path),
+            "delta_id": delta_id,
+        }
+
+    existing_count = len(_PROMOTED_RULE_LINE_RE.findall(raw_text))
+    if existing_count >= MAX_PROMOTED_RULES_PER_SKILL:
+        return {
+            "promoted": False,
+            "changed": False,
+            "skill_file": str(skill_path),
+            "delta_id": delta_id,
+        }
+
+    rule_line = f"- **FL-{tag_hex}** (`{classification}`): {clean_guidance} [pattern=`{clean_pattern}`]"
+    header_match = re.search(r"^## Fleet-Learned Rules[ \t]*$", raw_text, flags=re.MULTILINE)
+    if header_match:
+        rest = raw_text[header_match.end():]
+        next_hdr = re.search(r"^##\s+", rest, flags=re.MULTILINE)
+        if next_hdr:
+            insert_at = header_match.end() + next_hdr.start()
+            before = raw_text[:insert_at].rstrip()
+            after = raw_text[insert_at:].lstrip("\n")
+            updated_text = f"{before}\n{rule_line}\n\n{after}"
+        else:
+            updated_text = f"{raw_text.rstrip()}\n{rule_line}\n"
+    else:
+        updated_text = f"{raw_text.rstrip()}\n\n## Fleet-Learned Rules\n\n{rule_line}\n"
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".skill_tmp_", dir=str(skill_dir))
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(updated_text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        if skill_path.is_symlink():
+            raise ValueError(f"Refusing symlink overwrite: {skill_path}")
+        os.replace(tmp_path, str(skill_path))
+        try:
+            os.chmod(str(skill_path), 0o644)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    clear_knowledgebank_cache()
+    return {
+        "promoted": True,
+        "changed": True,
+        "skill_file": str(skill_path),
+        "delta_id": delta_id,
+    }

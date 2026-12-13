@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -39,15 +40,19 @@ from .c2_protocol import (
 )
 from .hive_protocol import (
     ALLOWED_RISK_LEVELS,
+    MAX_GAP_REPORT_ITEMS,
+    MAX_HOST_SKILL_DELTAS,
     MAX_PEER_QUESTIONS,
     build_client_telemetry_digest,
     build_cloud_escalation_request,
     build_hive_task_delegation,
     ensure_node_token,
     normalize_ai_report,
+    normalize_host_skill_delta_item,
     sanitize_node_id,
     validate_hive_task_delegation,
     validate_host_rule_broadcast,
+    validate_host_skill_delta_item,
     verify_hive_payload,
     verify_host_ai_advisory,
 )
@@ -61,11 +66,14 @@ from .security_utils import (
 
 try:
     from .triage_skill import (
+        TIER1_SKILL_DIGEST_MAX_TOKENS,
         WORKSTATION_SKILL_IDS,
+        _fit_text_to_token_budget,
         build_workstation_skill_block,
         estimate_token_count,
     )
 except ImportError:  # pragma: no cover - fallback before M1 lands
+    TIER1_SKILL_DIGEST_MAX_TOKENS = 250
     WORKSTATION_SKILL_IDS = (
         "telemetry_triage",
         "threat_indicators",
@@ -78,6 +86,32 @@ except ImportError:  # pragma: no cover - fallback before M1 lands
             return 0
         s = str(text)
         return max(1, math.ceil(max(len(s) / 4.0, len(s.split()) * 1.35)))
+
+    def _fit_text_to_token_budget(text: str, max_tokens: int) -> str:
+        budget = max(1, int(max_tokens))
+        if estimate_token_count(text) <= budget:
+            return text
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        kept: List[str] = []
+        for ln in lines:
+            candidate = "\n".join([*kept, ln])
+            if estimate_token_count(candidate) <= budget:
+                kept.append(ln)
+            else:
+                break
+        if kept:
+            return "\n".join(kept)
+        words = lines[0].split() if lines else text.split()
+        kept_words: List[str] = []
+        for w in words:
+            candidate = " ".join([*kept_words, w])
+            if estimate_token_count(candidate) <= budget:
+                kept_words.append(w)
+            else:
+                break
+        if kept_words:
+            return " ".join(kept_words)
+        return text[: max(1, budget * 3)]
 
     def build_workstation_skill_block(
         tier: int = 2,
@@ -128,6 +162,18 @@ ROUTINE_NOISE_PATTERNS = (
 SUSPICIOUS_TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
 UNSIGNED_SCRIPT_EXTS = (".sh", ".py", ".pl", ".ps1", ".vbs", ".php")
 HIGH_ENTROPY_THRESHOLD = 7.2
+CORE_SECURITY_SERVICES = frozenset({
+    "ufw.service",
+    "auditd.service",
+    "ollama.service",
+    "tailscaled.service",
+    "clamav-freshclam.service",
+    "fritshield-updater.service",
+})
+_CONTRADICTORY_THREAT_RE = re.compile(
+    r"\b(critical|malicious|compromised|breach|infected|ransomware|backdoor|dropper|trojan|exploit)\b",
+    re.IGNORECASE,
+)
 
 
 def calculate_shannon_entropy(data: bytes) -> float:
@@ -225,6 +271,7 @@ class FritnetClientAI:
         self.suspicious_hashes: Set[str] = set()
         self.blocked_indicators: Set[str] = set()
         self.heuristic_patterns: Set[str] = set()
+        self.skill_deltas: Dict[str, Dict[str, Any]] = {}
         self.latest_host_advisory: Optional[Dict[str, Any]] = None
 
         if self.state_machine is not None:
@@ -872,6 +919,14 @@ class FritnetClientAI:
             "detail": (stderr or "").strip()[:240],
         }
 
+    @staticmethod
+    def _matches_skill_delta(delta: Dict[str, Any], unit: str, path: str, reason: str) -> bool:
+        """Literal case-insensitive substring match against unit, path, and reason (never regex)."""
+        pat = str(delta.get("pattern") or "").strip().lower()
+        if not pat:
+            return False
+        return any(pat in target.lower() for target in (unit, path, reason) if target)
+
     def triage_local_events(self, raw_events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
         """
         Filters routine OS/package noise locally and escalates only verified anomalies
@@ -892,13 +947,16 @@ class FritnetClientAI:
             entropy = ev.get("entropy")
             remote_ip = str(ev.get("remote_ip", "")).strip()
             signed = ev.get("signed")
+            unit = str(ev.get("unit", "")).strip()
+            raw_reason = str(ev.get("reason", "")).strip()
 
             if path and any(pat in path for pat in ROUTINE_NOISE_PATTERNS):
                 noise_filtered += 1
                 continue
 
             reasons: List[str] = []
-            severity = str(ev.get("severity", "low")).lower()
+            orig_sev = str(ev.get("severity", "low")).lower()
+            severity = orig_sev
 
             if sha256 and sha256 in self.suspicious_hashes:
                 reasons.append("matched_host_suspicious_hash")
@@ -912,29 +970,68 @@ class FritnetClientAI:
                 reasons.append("matched_host_heuristic")
                 severity = "high"
 
-            if isinstance(entropy, (int, float)) and not isinstance(entropy, bool) and float(entropy) >= HIGH_ENTROPY_THRESHOLD:
+            has_high_entropy = isinstance(entropy, (int, float)) and not isinstance(entropy, bool) and float(entropy) >= HIGH_ENTROPY_THRESHOLD
+            if has_high_entropy:
                 reasons.append(f"high_entropy_binary({entropy})")
                 if severity in ("low", "info"):
                     severity = "medium"
 
-            if path.startswith(SUSPICIOUS_TEMP_PREFIXES) and path.endswith(UNSIGNED_SCRIPT_EXTS) and signed is False:
+            is_temp_path = path.startswith(SUSPICIOUS_TEMP_PREFIXES)
+            is_temp_script = is_temp_path and path.endswith(UNSIGNED_SCRIPT_EXTS)
+            if is_temp_script and signed is False:
                 reasons.append("unsigned_temp_script")
                 severity = "high"
 
-            if ev_type == "outbound_socket" and ev.get("anomalous"):
+            is_anomalous_socket = ev_type == "outbound_socket" and bool(ev.get("anomalous"))
+            if is_anomalous_socket:
                 reasons.append("anomalous_outbound_connection")
                 if severity in ("low", "info"):
                     severity = "medium"
 
+            matched_benign_delta = False
+            for delta_id, delta in self.skill_deltas.items():
+                if not self._matches_skill_delta(delta, unit, path, raw_reason):
+                    continue
+                cls = str(delta.get("classification") or "")
+                if cls == "suspicious":
+                    reasons.append(f"matched_host_skill_delta:{delta_id}")
+                    if severity != "critical":
+                        severity = "high"
+                elif cls == "benign_noise":
+                    matched_benign_delta = True
+
+            is_memfd = "memfd:" in path.lower() or "memfd:" in raw_reason.lower() or "memfd" in ev_type
+            is_protected_threat = bool(
+                orig_sev in ("high", "critical")
+                or severity in ("high", "critical")
+                or ev.get("force_escalate")
+                or reasons
+                or is_temp_path
+                or has_high_entropy
+                or is_temp_script
+                or is_memfd
+                or is_anomalous_socket
+            )
+            is_eligible_for_benign_suppression = (
+                orig_sev in ("low", "info")
+                or (orig_sev == "medium" and (ev_type in ("journal", "systemd", "service", "unit", "audit", "edr_audit") or bool(unit)))
+            )
+            if matched_benign_delta and not is_protected_threat and is_eligible_for_benign_suppression:
+                noise_filtered += 1
+                continue
+
             if ev.get("force_escalate") or severity in ("medium", "high", "critical") or reasons:
-                escalated.append({
+                esc_item: Dict[str, Any] = {
                     "type": ev_type,
                     "path": redact_secrets(path),
                     "sha256": sha256,
                     "remote_ip": remote_ip,
                     "severity": severity,
-                    "reasons": reasons or [str(ev.get("reason", "anomaly_detected"))],
-                })
+                    "reasons": reasons or [raw_reason or "anomaly_detected"],
+                }
+                if unit:
+                    esc_item["unit"] = redact_secrets(unit)
+                escalated.append(esc_item)
             else:
                 noise_filtered += 1
 
@@ -1342,11 +1439,56 @@ class FritnetClientAI:
         in_containment = self._is_containment_active()
         inference_mode = "deterministic_only" if (self.ai_mode == "deterministic_only" or in_containment) else "deterministic_fallback"
         score, _ = self._deterministic_posture_eval(network, services, escalated)
+        det_score = score
         det_report = self._synthesize_deterministic_ai_report(network, services, sec_telemetry, escalated, score)
         ai_report: Optional[Dict[str, Any]] = None
+        tier1_guard_override = False
+        raw_model_risk_level: Optional[str] = None
+        model_contradictions: List[str] = []
+        ai_conf: Optional[float] = None
 
         if not in_containment and self.ai_mode == "ollama" and not resources.get("throttled", False):
             skill_block = build_workstation_skill_block(tier=self.hardware_tier)
+            if self.skill_deltas:
+                if self.hardware_tier <= 1:
+                    remaining_tokens = max(0, TIER1_SKILL_DIGEST_MAX_TOKENS - estimate_token_count(skill_block))
+                    if remaining_tokens >= 12:
+                        delta_lines = [
+                            f"[{d['rule_id']}/{d['classification']}] {d['pattern']}: {d['guidance']}"
+                            for d in list(self.skill_deltas.values())[:MAX_HOST_SKILL_DELTAS]
+                        ]
+                        deltas_text = _fit_text_to_token_budget("\n".join(delta_lines), remaining_tokens)
+                        while deltas_text:
+                            cand_block = f"{skill_block}\n{deltas_text}" if skill_block else deltas_text
+                            if estimate_token_count(cand_block) <= TIER1_SKILL_DIGEST_MAX_TOKENS:
+                                skill_block = cand_block
+                                break
+                            lines_tmp = deltas_text.splitlines()
+                            if len(lines_tmp) > 1:
+                                deltas_text = "\n".join(lines_tmp[:-1])
+                            else:
+                                words_tmp = deltas_text.split()
+                                if len(words_tmp) <= 1:
+                                    deltas_text = ""
+                                else:
+                                    deltas_text = " ".join(words_tmp[:-1])
+                else:
+                    header = "\n\n## Host-Learned Skill Deltas\n"
+                    delta_lines = [
+                        f"- {d['rule_id']} ({d['classification']}): {d['guidance']} [pattern={d['pattern']}]"
+                        for d in list(self.skill_deltas.values())[:MAX_HOST_SKILL_DELTAS]
+                    ]
+                    budget = max(0, 1200 - len(header))
+                    deltas_body = ""
+                    for ln in delta_lines:
+                        cand = f"{deltas_body}\n{ln}" if deltas_body else ln
+                        if len(cand) <= budget:
+                            deltas_body = cand
+                        else:
+                            break
+                    if deltas_body:
+                        skill_block = f"{skill_block}{header}{deltas_body}"
+
             event_cap = 8 if self.hardware_tier <= 1 else 20
             max_chars = 900 if self.hardware_tier <= 1 else 2400
             compact_sec = {
@@ -1395,7 +1537,8 @@ class FritnetClientAI:
                 inference_mode = "ollama"
 
                 raw_risk = str(ai_result.get("risk_level", "")).strip().lower()
-                merged_risk = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else det_report["risk_level"]
+                raw_model_risk_level = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else None
+                merged_risk = raw_model_risk_level if raw_model_risk_level is not None else det_report["risk_level"]
                 # Guard Tier-1 small models (e.g. qwen2.5:0.5b) from over-calling high/critical
                 # when deterministic telemetry has zero escalated events and low deterministic risk.
                 if (
@@ -1404,9 +1547,12 @@ class FritnetClientAI:
                     and not escalated
                     and merged_risk in ("high", "critical")
                 ):
+                    tier1_guard_override = True
                     merged_risk = "low"
+
                 raw_summary = ai_result.get("summary")
-                merged_summary = raw_summary.strip()[:512] if isinstance(raw_summary, str) and raw_summary.strip() else det_report["summary"]
+                raw_summary_str = raw_summary.strip() if isinstance(raw_summary, str) else ""
+                merged_summary = raw_summary_str[:512] if raw_summary_str else det_report["summary"]
 
                 raw_refs = ai_result.get("skill_refs")
                 merged_refs = raw_refs if isinstance(raw_refs, list) and len(raw_refs) > 0 else det_report["skill_refs"]
@@ -1423,7 +1569,42 @@ class FritnetClientAI:
                 else:
                     merged_questions = det_report["peer_questions"]
 
-                ai_report = normalize_ai_report({
+                # Detect Ollama contradictions for Host knowledge-gap ledger & model-quality tracking
+                if isinstance(raw_findings, list):
+                    if any(
+                        isinstance(f, dict) and (not str(f.get("indicator", "") or "").strip() or not str(f.get("detail", "") or "").strip())
+                        for f in raw_findings
+                    ):
+                        model_contradictions.append("empty_finding_fields")
+
+                if merged_risk == "low" and not escalated and det_score >= 85.0:
+                    if raw_summary_str.lower() in ("", "...", "n/a", "none"):
+                        model_contradictions.append("empty_summary")
+                    if isinstance(raw_findings, list) and any(
+                        isinstance(f, dict)
+                        and (
+                            str(f.get("severity", "")).lower() in ("high", "critical")
+                            or str(f.get("recommended_action", "")).lower() in ("quarantine", "enforce_posture")
+                        )
+                        for f in raw_findings
+                    ):
+                        model_contradictions.append("low_risk_high_severity_finding")
+                    if not (isinstance(raw_findings, list) and raw_findings) and _CONTRADICTORY_THREAT_RE.search(raw_summary_str):
+                        model_contradictions.append("contradictory_threat_summary")
+
+                if (merged_risk == "low" and score < 60.0) or (
+                    merged_risk in ("high", "critical")
+                    and score >= 95.0
+                    and not escalated
+                    and not (isinstance(raw_findings, list) and raw_findings)
+                ):
+                    model_contradictions.append("score_risk_mismatch")
+
+                raw_conf = ai_result.get("confidence")
+                if not isinstance(raw_conf, bool) and isinstance(raw_conf, (int, float)) and math.isfinite(float(raw_conf)):
+                    ai_conf = max(0.0, min(1.0, float(raw_conf)))
+
+                report_payload: Dict[str, Any] = {
                     "risk_level": merged_risk,
                     "summary": merged_summary,
                     "skill_refs": merged_refs,
@@ -1431,16 +1612,95 @@ class FritnetClientAI:
                     "peer_questions": merged_questions,
                     "inference_mode": inference_mode,
                     "model": self.ollama_model or None,
-                })
+                    "deterministic_baseline": {
+                        "risk_level": det_report["risk_level"],
+                        "score": round(det_score, 2),
+                    },
+                    "tier1_guard_override": tier1_guard_override,
+                }
+                if raw_model_risk_level is not None:
+                    report_payload["raw_model_risk_level"] = raw_model_risk_level
+                if model_contradictions:
+                    report_payload["model_contradictions"] = model_contradictions
+                ai_report = report_payload
             elif self.ai_mode == "deterministic_only":
                 inference_mode = "deterministic_only"
 
         if ai_report is None:
-            ai_report = normalize_ai_report({
+            ai_report = {
                 **det_report,
                 "inference_mode": inference_mode,
                 "model": self.ollama_model or None,
+            }
+
+        # Build structured gap_report (<= MAX_GAP_REPORT_ITEMS)
+        gap_report: List[Dict[str, Any]] = []
+        for svc, state in (services or {}).items():
+            if len(gap_report) >= MAX_GAP_REPORT_ITEMS:
+                break
+            if svc in CORE_SECURITY_SERVICES:
+                continue
+            st_str = str(state or "").strip().lower()
+            if st_str in ("failed", "degraded", "inactive", "activating", "reloading", "error"):
+                if not any(self._matches_skill_delta(d, str(svc), "", "") for d in self.skill_deltas.values()):
+                    gap_report.append({
+                        "gap_type": "unclassified_unit",
+                        "unit_or_event": str(svc)[:160],
+                        "detail": f"Degraded non-core systemd unit {svc} (state={st_str}) not covered by workstation skills"[:256],
+                        "confidence": 0.45,
+                        "skill_hint": "service_health",
+                        "suggested_classification": "monitor",
+                    })
+
+        for ev in escalated:
+            if len(gap_report) >= MAX_GAP_REPORT_ITEMS:
+                break
+            ev_type = str(ev.get("type", "")).lower()
+            if ev_type in ("audit", "edr_audit", "systemd", "journal", "service", "unit"):
+                ev_unit = str(ev.get("unit", "")).strip()
+                ev_path = str(ev.get("path", "")).strip()
+                ev_reasons = [str(r) for r in (ev.get("reasons") or []) if r]
+                ev_reason_str = ", ".join(ev_reasons)
+                covered_by_delta = any(r.startswith("matched_host_skill_delta:") for r in ev_reasons) or any(
+                    self._matches_skill_delta(d, ev_unit, ev_path, ev_reason_str) for d in self.skill_deltas.values()
+                )
+                if not covered_by_delta:
+                    uoe = (ev_unit or ev_path or ev_type)[:160]
+                    gap_report.append({
+                        "gap_type": "unclassified_audit_event",
+                        "unit_or_event": uoe,
+                        "detail": f"Unclassified {ev_type} event: {ev_reason_str or 'escalated'}"[:256],
+                        "confidence": 0.5,
+                        "skill_hint": "service_health" if ev_type in ("systemd", "service", "unit") else "telemetry_triage",
+                        "suggested_classification": "monitor",
+                    })
+
+        if inference_mode == "ollama" and ai_conf is not None and ai_conf < 0.6 and len(gap_report) < MAX_GAP_REPORT_ITEMS:
+            gap_report.append({
+                "gap_type": "low_confidence_ollama",
+                "unit_or_event": (self.ollama_model or "ollama")[:160],
+                "detail": f"Workstation model {self.ollama_model or 'ollama'} reported low confidence ({round(ai_conf, 3)})"[:256],
+                "confidence": round(ai_conf, 3),
+                "skill_hint": "telemetry_triage",
+                "suggested_classification": "monitor",
             })
+
+        if inference_mode == "ollama" and (tier1_guard_override or model_contradictions) and len(gap_report) < MAX_GAP_REPORT_ITEMS:
+            reasons_list = list(model_contradictions)
+            if tier1_guard_override and "tier1_guard_override" not in reasons_list:
+                reasons_list.insert(0, "tier1_guard_override")
+            gap_report.append({
+                "gap_type": "model_contradiction",
+                "unit_or_event": (self.ollama_model or "ollama")[:160],
+                "detail": f"Ollama output contradiction/override: {', '.join(reasons_list)}"[:256],
+                "confidence": 0.25,
+                "skill_hint": "telemetry_triage",
+                "suggested_classification": None,
+            })
+
+        if gap_report:
+            ai_report["gap_report"] = gap_report[:MAX_GAP_REPORT_ITEMS]
+        ai_report = normalize_ai_report(ai_report)
 
         return build_client_telemetry_digest(
             node_id=self.node_id,
@@ -1552,6 +1812,16 @@ class FritnetClientAI:
         self.suspicious_hashes.update(str(h).lower() for h in broadcast.get("suspicious_hashes", []))
         self.blocked_indicators.update(str(i) for i in broadcast.get("blocked_indicators", []))
         self.heuristic_patterns.update(str(p) for p in broadcast.get("heuristic_patterns", []))
+        if "host_skill_delta" in broadcast and isinstance(broadcast["host_skill_delta"], list):
+            updated_deltas: Dict[str, Dict[str, Any]] = {}
+            for item in broadcast["host_skill_delta"][:MAX_HOST_SKILL_DELTAS]:
+                ok_d, _ = validate_host_skill_delta_item(item)
+                if not ok_d:
+                    continue
+                norm_d = normalize_host_skill_delta_item(item)
+                if norm_d is not None:
+                    updated_deltas[norm_d["delta_id"]] = norm_d
+            self.skill_deltas = updated_deltas
         self.rule_version = incoming_ver
         return True, f"Applied rule_version {incoming_ver}"
 
