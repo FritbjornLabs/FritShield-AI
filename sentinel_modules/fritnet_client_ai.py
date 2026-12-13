@@ -38,14 +38,18 @@ from .c2_protocol import (
     parse_json_payload_bounded,
 )
 from .hive_protocol import (
+    ALLOWED_RISK_LEVELS,
+    MAX_PEER_QUESTIONS,
     build_client_telemetry_digest,
     build_cloud_escalation_request,
     build_hive_task_delegation,
     ensure_node_token,
+    normalize_ai_report,
     sanitize_node_id,
     validate_hive_task_delegation,
     validate_host_rule_broadcast,
     verify_hive_payload,
+    verify_host_ai_advisory,
 )
 from .security_utils import (
     is_loopback_ollama_url,
@@ -54,6 +58,62 @@ from .security_utils import (
     resolve_ollama_chat_url,
     wrap_untrusted_logs,
 )
+
+try:
+    from .triage_skill import (
+        WORKSTATION_SKILL_IDS,
+        build_workstation_skill_block,
+        estimate_token_count,
+    )
+except ImportError:  # pragma: no cover - fallback before M1 lands
+    WORKSTATION_SKILL_IDS = (
+        "telemetry_triage",
+        "threat_indicators",
+        "service_health",
+        "containment_criteria",
+    )
+
+    def estimate_token_count(text: str) -> int:
+        if not text or not str(text).strip():
+            return 0
+        s = str(text)
+        return max(1, math.ceil(max(len(s) / 4.0, len(s.split()) * 1.35)))
+
+    def build_workstation_skill_block(
+        tier: int = 2,
+        skill_ids: Optional[List[str]] = None,
+        kb_dir: Optional[Any] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        if tier <= 1:
+            return (
+                "[telemetry_triage] TT-01:Filter apt/dpkg/snapd/clamav/__pycache__ noise. "
+                "TT-02:Normalize file,net,svc,auth,usb events.\n"
+                "[threat_indicators] TI-01:Flag ELF entropy>=7.2 or /tmp,/var/tmp,/dev/shm scripts. "
+                "TI-02:Flag memfd: exec. TI-03:Track suspicious hashes. TI-04:Flag C2 sockets. "
+                "TI-05:Flag auth spikes & USB deltas.\n"
+                "[service_health] SH-01:Check ufw,auditd,ollama,tailscaled,freshclam,updater. "
+                "SH-02:DNS resolver. SH-03:Version drift & ClamAV DB.\n"
+                "[containment_criteria] CC-01:NORMAL/ELEVATED/CONTAINMENT. CC-02:audit_lock=read-only. "
+                "CC-03:5-cmd C2 allowlist. CC-04:Recommend clam_scan or ENFORCE_POSTURE."
+            )
+        return (
+            "# Workstation Triage & Containment Skills\n"
+            "- TT-01 Routine OS Noise Filtering: Filter apt/dpkg/snapd/clamav/__pycache__.\n"
+            "- TT-02 Event Normalization: Normalize file, net, service, auth, usb, malware, posture.\n"
+            "- TI-01 High-Entropy ELF & Temp Staging: Flag binary entropy >= 7.2 or unsigned scripts in /tmp,/var/tmp,/dev/shm.\n"
+            "- TI-02 Fileless memfd: Execution: Flag memfd: execution or ptrace/shell-cradle downloaders.\n"
+            "- TI-03 Suspicious Hashes: Track suspicious SHA-256 hashes and emit peer_questions.\n"
+            "- TI-04 Outbound C2 & Rogue Sockets: Flag anomalous outbound connections.\n"
+            "- TI-05 Auth Spikes & USB Deltas: Flag auth_failures_5m >= 5 and new USB attachments.\n"
+            "- SH-01 Critical Daemon Continuity: Monitor ufw, auditd, ollama, tailscaled, clamav-freshclam, fritshield-updater.\n"
+            "- SH-02 DNS Resolver Integrity: Verify local DNS resolver presence.\n"
+            "- SH-03 Software Version Drift & ClamAV Readiness: Report software_version & last_clam_status.\n"
+            "- CC-01 Posture State Criteria: NORMAL, ELEVATED, CONTAINMENT.\n"
+            "- CC-02 Read-Only Audit Lock: When audit_lock=true, emit deterministic ai_report.\n"
+            "- CC-03 Strict 5-Command C2 Allowlist: Only allowlisted Ed25519 C2 actions.\n"
+            "- CC-04 clam_scan vs ENFORCE_POSTURE Escalation: Recommend clam_scan or ENFORCE_POSTURE when warranted."
+        )
 
 ROUTINE_NOISE_PATTERNS = (
     "/var/lib/apt/",
@@ -165,6 +225,7 @@ class FritnetClientAI:
         self.suspicious_hashes: Set[str] = set()
         self.blocked_indicators: Set[str] = set()
         self.heuristic_patterns: Set[str] = set()
+        self.latest_host_advisory: Optional[Dict[str, Any]] = None
 
         if self.state_machine is not None:
             prev_cb = getattr(self.state_machine, "ai_lock_callback", None)
@@ -1028,16 +1089,227 @@ class FritnetClientAI:
             return parse_strict_json_object(content)
         return None
 
+    def _synthesize_deterministic_ai_report(
+        self,
+        network: Dict[str, Any],
+        services: Dict[str, Any],
+        sec_telemetry: Dict[str, Any],
+        escalated: List[Dict[str, Any]],
+        score: float,
+    ) -> Dict[str, Any]:
+        """Synthesizes a deterministic `ai_report` aligned with workstation SKILL.md rule IDs."""
+        findings: List[Dict[str, Any]] = []
+        skill_refs: List[str] = ["telemetry_triage", "TT-01", "TT-03"]
+        peer_questions: List[str] = []
+        highest_sev = "low"
+        sev_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+
+        def _bump(sev: str) -> None:
+            nonlocal highest_sev
+            if sev_rank.get(sev, 0) > sev_rank.get(highest_sev, 0):
+                highest_sev = sev
+
+        def _add_ref(ref: str) -> None:
+            if ref not in skill_refs:
+                skill_refs.append(ref)
+
+        dns = network.get("dns_integrity", {}) or {}
+        if not dns.get("has_resolver", True) or dns.get("suspicious_dns", False):
+            _add_ref("service_health")
+            _add_ref("SH-02")
+            sev = "high" if dns.get("suspicious_dns", False) else "medium"
+            _bump(sev)
+            findings.append({
+                "category": "network",
+                "indicator": "dns_resolver",
+                "severity": sev,
+                "detail": "DNS resolver missing or suspicious DNS configuration detected",
+                "recommended_action": "review",
+            })
+
+        for svc, state in (services or {}).items():
+            if svc in ("ufw.service", "auditd.service", "ollama.service", "tailscaled.service", "clamav-freshclam.service", "fritshield-updater.service"):
+                if str(state) not in ("active", "running", "unknown"):
+                    _add_ref("service_health")
+                    _add_ref("SH-01")
+                    sev = "high" if svc in ("ufw.service", "auditd.service") else "medium"
+                    _bump(sev)
+                    findings.append({
+                        "category": "service",
+                        "indicator": str(svc),
+                        "severity": sev,
+                        "detail": f"Defensive service {svc} state is {state}",
+                        "recommended_action": "review",
+                    })
+
+        posture_state = str(sec_telemetry.get("posture_state", "NORMAL"))
+        if posture_state in ("ELEVATED", "CONTAINMENT"):
+            _add_ref("containment_criteria")
+            _add_ref("CC-01")
+            sev = "high" if posture_state == "CONTAINMENT" else "medium"
+            _bump(sev)
+            findings.append({
+                "category": "posture",
+                "indicator": posture_state,
+                "severity": sev,
+                "detail": f"Workstation posture is {posture_state}",
+                "recommended_action": "enforce_posture",
+            })
+
+        if self._is_containment_active():
+            _add_ref("containment_criteria")
+            _add_ref("CC-02")
+
+        auth_failures = int(sec_telemetry.get("auth_failures_5m") or 0)
+        if auth_failures >= 5:
+            _add_ref("threat_indicators")
+            _add_ref("TI-05")
+            _add_ref("TT-02")
+            _bump("high")
+            findings.append({
+                "category": "auth",
+                "indicator": "auth_failures_5m",
+                "severity": "high",
+                "detail": f"{auth_failures} authentication failures in last 5m",
+                "recommended_action": "monitor",
+            })
+
+        for usb_dev in (sec_telemetry.get("new_usb_devices") or [])[:4]:
+            _add_ref("threat_indicators")
+            _add_ref("TI-05")
+            _add_ref("TT-02")
+            _bump("medium")
+            findings.append({
+                "category": "usb",
+                "indicator": str(usb_dev)[:128],
+                "severity": "medium",
+                "detail": f"New USB peripheral attached: {usb_dev}",
+                "recommended_action": "review",
+            })
+
+        if str(sec_telemetry.get("last_clam_status", "idle")) == "infected":
+            _add_ref("service_health")
+            _add_ref("SH-03")
+            _add_ref("containment_criteria")
+            _add_ref("CC-01")
+            _add_ref("CC-04")
+            _bump("critical")
+            findings.append({
+                "category": "malware",
+                "indicator": "last_clam_status:infected",
+                "severity": "critical",
+                "detail": "Recent ClamAV scan reported infected artifact",
+                "recommended_action": "quarantine",
+            })
+
+        for ev in escalated:
+            ev_type = str(ev.get("type", "event")).lower()
+            sev = str(ev.get("severity", "medium")).lower()
+            if sev not in ALLOWED_RISK_LEVELS:
+                sev = "medium"
+            _bump(sev)
+            reasons = [str(r) for r in (ev.get("reasons") or []) if r]
+            reason_str = ", ".join(reasons) if reasons else str(ev.get("reason") or "anomaly_detected")
+            sha = str(ev.get("sha256", "")).strip().lower()
+            rip = str(ev.get("remote_ip", "")).strip()
+            path = str(ev.get("path", "")).strip()
+
+            _add_ref("TT-02")
+            _add_ref("threat_indicators")
+            if (
+                any("high_entropy" in r or "unsigned_temp_script" in r for r in reasons)
+                or ev_type in ("unsigned_script", "high_entropy_binary", "file_anomaly")
+                or path.startswith(SUSPICIOUS_TEMP_PREFIXES)
+            ):
+                _add_ref("TI-01")
+            if (
+                path.startswith("memfd:")
+                or "memfd:" in path
+                or "memfd" in ev_type
+                or any("memfd" in r.lower() or "ptrace" in r.lower() or "shell_cradle" in r.lower() for r in reasons)
+            ):
+                _add_ref("TI-02")
+            if sha or any("suspicious_hash" in r for r in reasons):
+                _add_ref("TI-03")
+            if rip or ev_type == "outbound_socket":
+                _add_ref("TI-04")
+
+            if sha and "matched_host_suspicious_hash" in reasons:
+                rec_action = "quarantine"
+                _add_ref("containment_criteria")
+                _add_ref("CC-04")
+            elif ev_type in ("file", "file_anomaly", "high_entropy_binary", "unsigned_script") or path.startswith(SUSPICIOUS_TEMP_PREFIXES):
+                rec_action = "clam_scan"
+                _add_ref("containment_criteria")
+                _add_ref("CC-04")
+            else:
+                rec_action = "monitor"
+
+            if ev_type == "usb_device_added":
+                cat = "usb"
+                _add_ref("TI-05")
+            elif rip or ev_type == "outbound_socket":
+                cat = "network"
+            elif path or sha or ev_type in ("file", "file_anomaly", "high_entropy_binary", "unsigned_script"):
+                cat = "file"
+            else:
+                cat = "posture"
+
+            indicator = sha or path or rip or ev_type
+            findings.append({
+                "category": cat,
+                "indicator": indicator[:256],
+                "severity": sev,
+                "detail": reason_str[:256],
+                "recommended_action": rec_action,
+            })
+
+            if len(peer_questions) < MAX_PEER_QUESTIONS:
+                if sha:
+                    q = f"Have other peers observed sha256 {sha[:16]}... ({path or ev_type})?"
+                    if q not in peer_questions:
+                        peer_questions.append(q)
+                elif rip:
+                    q = f"Have other peers observed anomalous outbound traffic to {rip}?"
+                    if q not in peer_questions:
+                        peer_questions.append(q)
+                elif path and sev in ("high", "critical"):
+                    q = f"Have other peers observed suspicious artifact {path}?"
+                    if q not in peer_questions:
+                        peer_questions.append(q)
+
+        if score < 50.0 and sev_rank[highest_sev] < 3:
+            highest_sev = "critical"
+        elif score < 70.0 and sev_rank[highest_sev] < 2:
+            highest_sev = "high"
+        elif score < 90.0 and sev_rank[highest_sev] < 1:
+            highest_sev = "medium"
+
+        if not findings:
+            summary = f"Endpoint posture healthy (score={score}, posture={posture_state})."
+        else:
+            top_inds = ", ".join(f["indicator"] for f in findings[:3] if f.get("indicator"))
+            summary = f"{len(findings)} finding(s) detected (risk={highest_sev}): {top_inds}"[:512]
+
+        return normalize_ai_report({
+            "risk_level": highest_sev,
+            "summary": summary,
+            "skill_refs": skill_refs,
+            "findings": findings,
+            "peer_questions": peer_questions,
+        })
+
     def prepare_connection_handshake(self, raw_events: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
         Pre-Connection Preparation & Handshake Broker.
         Evaluates local posture via Ollama (with deterministic fallback if throttled/offline),
-        compresses telemetry, and returns a signed `client_telemetry_digest`.
+        compresses telemetry, and returns a signed `client_telemetry_digest` with `ai_report`.
         """
         resources = self.collect_resource_metrics()
         network = self.collect_network_posture()
         services = self.collect_service_health()
         sec_telemetry = self.collect_security_telemetry()
+        software_ver = self.detect_software_version()
         escalated, noise_filtered = self.triage_local_events(raw_events or [])
         for usb_desc in sec_telemetry.get("new_usb_devices") or []:
             escalated.append({
@@ -1050,22 +1322,49 @@ class FritnetClientAI:
         in_containment = self._is_containment_active()
         inference_mode = "deterministic_only" if (self.ai_mode == "deterministic_only" or in_containment) else "deterministic_fallback"
         score, _ = self._deterministic_posture_eval(network, services, escalated)
+        det_report = self._synthesize_deterministic_ai_report(network, services, sec_telemetry, escalated, score)
+        ai_report: Optional[Dict[str, Any]] = None
 
         if not in_containment and self.ai_mode == "ollama" and not resources.get("throttled", False):
+            skill_block = build_workstation_skill_block(tier=self.hardware_tier)
+            event_cap = 8 if self.hardware_tier <= 1 else 20
+            max_chars = 900 if self.hardware_tier <= 1 else 2400
+            compact_sec = {
+                "posture_state": sec_telemetry.get("posture_state", "NORMAL"),
+                "exposed_ports_count": sec_telemetry.get("exposed_ports_count", 0),
+                "auth_failures_5m": sec_telemetry.get("auth_failures_5m", 0),
+                "new_usb_devices": list(sec_telemetry.get("new_usb_devices") or [])[:4],
+                "last_clam_status": sec_telemetry.get("last_clam_status", "idle"),
+            }
             prompt_data = wrap_untrusted_logs(
                 json.dumps({
                     "dns": network.get("dns_integrity", {}),
                     "sockets": network.get("active_sockets_summary", {}),
                     "services": services,
-                    "escalated_events": escalated[:20],
+                    "escalated_events": escalated[:event_cap],
+                    "software_version": software_ver,
+                    "sec_telemetry": compact_sec,
                 }, sort_keys=True),
-                max_chars=2400,
+                max_chars=max_chars,
             )
-            ai_result = self._query_ollama_json(
-                "You are Fritnet Client Edge Sentinel. Evaluate endpoint posture strictly from the telemetry. "
-                "Respond ONLY with JSON: {\"attestation_score\": <number 0-100>, \"risk_level\": \"low|medium|high|critical\", \"summary\": \"...\"}.",
-                prompt_data,
-            )
+            if self.hardware_tier <= 1:
+                schema_instr = (
+                    'Respond ONLY with JSON: {"attestation_score":<0-100>,"risk_level":"low|medium|high|critical",'
+                    '"summary":"...","skill_refs":["TT-01"],"findings":[],"peer_questions":[]}.'
+                )
+                sys_prompt = f"{skill_block}\n{schema_instr}"
+            else:
+                schema_instr = (
+                    "You are Fritnet Client Edge Sentinel. Evaluate endpoint posture strictly from the telemetry and skills above. "
+                    'Respond ONLY with JSON: {"attestation_score": <0-100>, "risk_level": "low|medium|high|critical", '
+                    '"summary": "...", "skill_refs": ["TT-01"], '
+                    '"findings": [{"category": "file|network|service|auth|usb|malware|posture", "indicator": "...", '
+                    '"severity": "low|medium|high|critical", "detail": "...", "recommended_action": "clam_scan|review|quarantine|enforce_posture|monitor"}], '
+                    '"peer_questions": ["..."]}.'
+                )
+                sys_prompt = f"{skill_block}\n\n{schema_instr}"
+
+            ai_result = self._query_ollama_json(sys_prompt, prompt_data)
             if ai_result and isinstance(ai_result.get("attestation_score"), (int, float)) and not isinstance(ai_result.get("attestation_score"), bool):
                 ai_score = max(0.0, min(100.0, float(ai_result["attestation_score"])))
                 # Never allow AI to inflate score above deterministic floor-adjusted cap when critical events exist
@@ -1074,8 +1373,45 @@ class FritnetClientAI:
                 else:
                     score = round(ai_score, 2)
                 inference_mode = "ollama"
+
+                raw_risk = str(ai_result.get("risk_level", "")).strip().lower()
+                merged_risk = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else det_report["risk_level"]
+                raw_summary = ai_result.get("summary")
+                merged_summary = raw_summary.strip()[:512] if isinstance(raw_summary, str) and raw_summary.strip() else det_report["summary"]
+
+                raw_refs = ai_result.get("skill_refs")
+                merged_refs = raw_refs if isinstance(raw_refs, list) and len(raw_refs) > 0 else det_report["skill_refs"]
+
+                raw_findings = ai_result.get("findings")
+                if isinstance(raw_findings, list) and (len(raw_findings) > 0 or not det_report["findings"]):
+                    merged_findings = raw_findings
+                else:
+                    merged_findings = det_report["findings"]
+
+                raw_questions = ai_result.get("peer_questions")
+                if isinstance(raw_questions, list) and (len(raw_questions) > 0 or not det_report["peer_questions"]):
+                    merged_questions = raw_questions
+                else:
+                    merged_questions = det_report["peer_questions"]
+
+                ai_report = normalize_ai_report({
+                    "risk_level": merged_risk,
+                    "summary": merged_summary,
+                    "skill_refs": merged_refs,
+                    "findings": merged_findings,
+                    "peer_questions": merged_questions,
+                    "inference_mode": inference_mode,
+                    "model": self.ollama_model or None,
+                })
             elif self.ai_mode == "deterministic_only":
                 inference_mode = "deterministic_only"
+
+        if ai_report is None:
+            ai_report = normalize_ai_report({
+                **det_report,
+                "inference_mode": inference_mode,
+                "model": self.ollama_model or None,
+            })
 
         return build_client_telemetry_digest(
             node_id=self.node_id,
@@ -1091,10 +1427,47 @@ class FritnetClientAI:
             resource_metrics=resources,
             hardware_tier=self.hardware_tier,
             active_model=self.ollama_model or None,
-            software_version=self.detect_software_version(),
+            software_version=software_ver,
             security_telemetry=sec_telemetry,
+            ai_report=ai_report,
             token=self.token or None,
         )
+
+    def apply_host_ai_advisory(
+        self,
+        advisory: Dict[str, Any],
+        *,
+        expected_digest_id: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Verifies and stores a signed `host_ai_advisory` fail-closed."""
+        cands = self.get_candidate_tokens()
+        c2_verifier = getattr(self.c2_dispatcher, "verifier", None) if self.c2_dispatcher is not None else None
+        ok, msg = verify_host_ai_advisory(
+            advisory,
+            candidate_tokens=cands or None,
+            c2_verifier=c2_verifier,
+            expected_node_id=self.node_id,
+            expected_digest_id=expected_digest_id,
+        )
+        if not ok:
+            if self.outbox_store is not None and hasattr(self.outbox_store, "record_forensic_event"):
+                try:
+                    self.outbox_store.record_forensic_event(
+                        "INVALID_HOST_AI_ADVISORY",
+                        {
+                            "node_id": self.node_id,
+                            "expected_digest_id": expected_digest_id,
+                            "reason": msg,
+                            "advisory_id": advisory.get("advisory_id") if isinstance(advisory, dict) else None,
+                        },
+                        severity="high",
+                        priority=1,
+                    )
+                except Exception:
+                    pass
+            return False, msg
+        self.latest_host_advisory = dict(advisory)
+        return True, msg
 
     @staticmethod
     def detect_software_version() -> str:

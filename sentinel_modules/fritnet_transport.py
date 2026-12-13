@@ -41,9 +41,24 @@ from .hive_protocol import (
     verify_hive_payload,
 )
 from .nftables_containment import validate_host_ip
+from .security_utils import redact_secrets
 
 DEFAULT_HIVE_PORT = 8790
 MAX_HIVE_BODY_BYTES = 512 * 1024
+
+
+def _reject_non_finite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+
+
+def _sanitize_log_token(value: Any, max_len: int = 160) -> str:
+    """Redacts secrets and strips newlines/control characters for single-line journal logging."""
+    redacted = redact_secrets("" if value is None else str(value))
+    cleaned = "".join(
+        " " if (ch in "\r\n\t\x00" or ord(ch) < 32 or ord(ch) == 127 or not ch.isprintable()) else ch
+        for ch in redacted
+    )
+    return " ".join(cleaned.split())[:max_len]
 
 
 def detect_local_lan_subnets() -> List[str]:
@@ -131,7 +146,7 @@ def _probe_hive_endpoint(host: str, port: int, timeout: float = 0.4) -> Optional
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            data = json.loads(resp.read(8192).decode("utf-8"))
+            data = json.loads(resp.read(8192).decode("utf-8"), parse_constant=_reject_non_finite_json)
             if isinstance(data, dict) and data.get("service") == "fritnet-host-hive":
                 return {
                     "url": f"http://{host}:{int(port)}",
@@ -248,7 +263,7 @@ class FritnetHiveServer:
                     return None
                 raw = self.rfile.read(length)
                 try:
-                    data = json.loads(raw.decode("utf-8"))
+                    data = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json)
                     return data if isinstance(data, dict) else None
                 except Exception:
                     return None
@@ -303,7 +318,9 @@ class FritnetHiveServer:
                         latest = hive.rule_broadcasts[-1]
                         signed_bcast = hive.sign_broadcast_for_node(latest, nid)
                     hive.export_hud_snapshot()
-                    node_info = hive.nodes.get(nid, {})
+                    with hive._state_lock:
+                        node_info = dict(hive.nodes.get(nid, {}))
+                        advisory = hive.last_advisories_by_node.get(nid)
                     sec_tel = node_info.get("security_telemetry") or {}
                     print(
                         f"[fritnet-host-hive] [HANDSHAKE] node={nid} ver={node_info.get('software_version') or 'unknown'} "
@@ -313,6 +330,20 @@ class FritnetHiveServer:
                         f"filtered={node_info.get('noise_filtered_count', 0)}",
                         flush=True,
                     )
+                    if isinstance(body.get("ai_report"), dict) or isinstance(advisory, dict):
+                        ai_rep = body.get("ai_report") if isinstance(body.get("ai_report"), dict) else {}
+                        adv_obj = advisory if isinstance(advisory, dict) else {}
+                        risk_str = _sanitize_log_token(adv_obj.get("risk_level") or ai_rep.get("risk_level") or "low", 24)
+                        verdict_str = _sanitize_log_token(adv_obj.get("verdict") or "benign", 32)
+                        skills_raw = adv_obj.get("skill_refs") or ai_rep.get("skill_refs") or []
+                        skills_str = _sanitize_log_token(",".join(str(s) for s in skills_raw[:12]) or "none", 128)
+                        q_count = len(ai_rep.get("peer_questions") or [])
+                        summary_str = _sanitize_log_token(adv_obj.get("summary") or ai_rep.get("summary") or "", 160)
+                        print(
+                            f"[fritnet-host-hive] [AI_REPORT] node={nid} risk={risk_str} verdict={verdict_str} "
+                            f"skills={skills_str} questions={q_count} summary={summary_str}",
+                            flush=True,
+                        )
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -320,6 +351,7 @@ class FritnetHiveServer:
                             "message": msg,
                             "rule_version": hive.rule_version,
                             "host_rule_broadcast": signed_bcast,
+                            "host_ai_advisory": advisory,
                         },
                     )
                     return
@@ -354,6 +386,21 @@ class FritnetHiveServer:
                         f"[fritnet-host-hive] [TASK] {msg}",
                         flush=True,
                     )
+                    if body.get("task_type") == "clam_scan":
+                        res = body.get("result") if isinstance(body.get("result"), dict) else {}
+                        payload_obj = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                        c_nid = _sanitize_log_token(body.get("assigned_to") or "unknown", 64)
+                        c_status = _sanitize_log_token(res.get("status") or body.get("status") or "unknown", 24)
+                        c_scanner = _sanitize_log_token(res.get("scanner") or "unknown", 24)
+                        c_infected = len(res.get("infected") or [])
+                        c_quarantined = len(res.get("quarantined") or [])
+                        c_paths_list = res.get("scanned_paths") or payload_obj.get("paths") or []
+                        c_paths = _sanitize_log_token(",".join(str(p) for p in c_paths_list[:8]) or "none", 160)
+                        print(
+                            f"[fritnet-host-hive] [CLAM_RESULT] node={c_nid} status={c_status} "
+                            f"scanner={c_scanner} infected={c_infected} quarantined={c_quarantined} paths={c_paths}",
+                            flush=True,
+                        )
                     self._send_json(HTTPStatus.OK, {"ok": True, "message": msg})
                     return
 
@@ -441,12 +488,12 @@ class FritnetHiveServer:
 def _post_hive_json(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
     req = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload, allow_nan=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_json)
 
 
 def poll_c2_directives(host_url: str, poll_payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:
@@ -583,6 +630,17 @@ def run_client_sync_cycle(
     if isinstance(bcast, dict):
         bcast_applied, _ = client.apply_host_rule_broadcast(bcast)
 
+    advisory = handshake_resp.get("host_ai_advisory")
+    advisory_verified = False
+    verified_advisory: Optional[Dict[str, Any]] = None
+    if isinstance(advisory, dict):
+        advisory_verified, _ = client.apply_host_ai_advisory(
+            advisory,
+            expected_digest_id=digest.get("digest_id"),
+        )
+        if advisory_verified:
+            verified_advisory = advisory
+
     c2_poll_ok: Optional[bool] = None
     c2_directives_processed = 0
     forensic_alerts_flushed = 0
@@ -674,6 +732,8 @@ def run_client_sync_cycle(
         "active_model": digest.get("active_model"),
         "outbox_queued": eff_outbox.stats()["queued"] if eff_outbox is not None else 0,
         "broadcast_applied": bcast_applied,
+        "advisory_verified": advisory_verified,
+        "host_ai_advisory": verified_advisory,
         "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
         "posture": client.current_posture(),

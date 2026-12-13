@@ -85,13 +85,18 @@ cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
 chmod 755 /opt/sentinel-healer/fritnet_hive.py
 git -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
-for dir_name in sentinel_modules client updater; do
+for dir_name in sentinel_modules client updater knowledgebank; do
     if [ -d "${SCRIPT_DIR}/${dir_name}" ]; then
         rm -rf "/opt/sentinel-healer/${dir_name}"
         cp -R "${SCRIPT_DIR}/${dir_name}" "/opt/sentinel-healer/${dir_name}"
+        chown -R root:root "/opt/sentinel-healer/${dir_name}"
         chmod -R go-w,a+rX "/opt/sentinel-healer/${dir_name}"
     fi
 done
+if [ -d /opt/sentinel-healer/knowledgebank ]; then
+    find /opt/sentinel-healer/knowledgebank -type d -exec chmod 755 {} +
+    find /opt/sentinel-healer/knowledgebank -type f -exec chmod 644 {} +
+fi
 
 # Run 64-bit Hardware Profiler
 PROF_ARGS=(--write-config --apply-systemd)

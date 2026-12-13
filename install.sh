@@ -60,6 +60,8 @@ if [ -d "${SCRIPT_DIR}/knowledgebank" ]; then
     cp -R "${SCRIPT_DIR}/knowledgebank" /opt/sentinel-healer/knowledgebank
     chown -R root:root /opt/sentinel-healer/knowledgebank
     chmod -R go-w,a+rX /opt/sentinel-healer/knowledgebank
+    find /opt/sentinel-healer/knowledgebank -type d -exec chmod 755 {} +
+    find /opt/sentinel-healer/knowledgebank -type f -exec chmod 644 {} +
 fi
 if [ -d "${SCRIPT_DIR}/ollama" ]; then
     rm -rf /opt/sentinel-healer/ollama
