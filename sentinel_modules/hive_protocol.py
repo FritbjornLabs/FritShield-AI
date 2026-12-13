@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import stat
@@ -20,12 +21,19 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from .c2_protocol import ALLOWED_C2_ACTIONS
 from .security_utils import redact_secrets_in_obj
 
 HIVE_SCHEMA_VERSION = "1.0"
 DEFAULT_NODE_TOKEN_DIR = "/etc/sentinel-healer/hive_tokens"
 MAX_DIGEST_EVENTS = 200
+MAX_AI_FINDINGS = 20
+MAX_PEER_QUESTIONS = 8
+MAX_SKILL_REFS = 32
 ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback", "deterministic_only"})
+ALLOWED_RISK_LEVELS = frozenset({"low", "medium", "high", "critical"})
+ALLOWED_ADVISORY_VERDICTS = frozenset({"benign", "monitor", "suspicious", "malicious", "action_recommended"})
+ALLOWED_POSTURE_RECOMMENDATIONS = frozenset({"NORMAL", "ELEVATED", "CONTAINMENT"})
 ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan", "suite_update", "reapply_tier"})
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
 
@@ -34,10 +42,38 @@ def _utc_iso(epoch: Optional[float] = None) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch if epoch is not None else time.time()))
 
 
+def _has_non_finite_float(obj: Any) -> bool:
+    """Recursively detects NaN/Infinity float values inside a JSON-like structure."""
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_has_non_finite_float(k) or _has_non_finite_float(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_non_finite_float(item) for item in obj)
+    return False
+
+
 def _canonical_json(payload: Dict[str, Any]) -> bytes:
     """Deterministic canonical JSON serialization for HMAC signing/verification."""
+    if _has_non_finite_float(payload):
+        raise ValueError("Non-finite float (NaN/Infinity) not allowed in canonical Hive payload")
+    if payload.get("schema_type") == "host_ai_advisory":
+        unsigned = {k: v for k, v in payload.items() if k not in ("signature", "ed25519_signature")}
+        return json.dumps(
+            unsigned,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
     unsigned = {k: v for k, v in payload.items() if k != "signature"}
-    return json.dumps(unsigned, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return json.dumps(
+        unsigned,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=str,
+    ).encode("utf-8")
 
 
 def sanitize_node_id(node_id: str) -> str:
@@ -129,8 +165,115 @@ def verify_hive_payload(payload: Dict[str, Any], token: str) -> bool:
     sig = payload.get("signature")
     if not isinstance(sig, str) or len(sig) != 64:
         return False
-    expected = hmac.new(token.encode("utf-8"), _canonical_json(payload), hashlib.sha256).hexdigest()
+    try:
+        canonical = _canonical_json(payload)
+    except (ValueError, TypeError):
+        return False
+    expected = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig.lower(), expected.lower())
+
+
+def normalize_ai_report(report: Any) -> Dict[str, Any]:
+    """Normalizes an extensible `ai_report` dictionary and redacts secrets."""
+    if not isinstance(report, dict):
+        report = {}
+    raw_risk = str(report.get("risk_level", "low")).strip().lower()
+    risk_level = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else "low"
+    summary = str(report.get("summary", "") or "").strip()[:512]
+
+    raw_refs = report.get("skill_refs")
+    skill_refs: List[str] = []
+    seen_refs: set[str] = set()
+    if isinstance(raw_refs, list):
+        for item in raw_refs:
+            s = str(item or "").strip()[:64]
+            if s and s not in seen_refs:
+                seen_refs.add(s)
+                skill_refs.append(s)
+                if len(skill_refs) >= MAX_SKILL_REFS:
+                    break
+
+    raw_findings = report.get("findings")
+    findings: List[Dict[str, Any]] = []
+    if isinstance(raw_findings, list):
+        for item in raw_findings:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity", risk_level)).strip().lower()
+            if sev not in ALLOWED_RISK_LEVELS:
+                sev = "low"
+            findings.append({
+                "category": str(item.get("category", "posture") or "posture").strip()[:32],
+                "indicator": str(item.get("indicator", "") or "").strip()[:256],
+                "severity": sev,
+                "detail": str(item.get("detail", "") or "").strip()[:256],
+                "recommended_action": str(item.get("recommended_action", "monitor") or "monitor").strip()[:64],
+            })
+            if len(findings) >= MAX_AI_FINDINGS:
+                break
+
+    raw_questions = report.get("peer_questions")
+    peer_questions: List[str] = []
+    if isinstance(raw_questions, list):
+        for q in raw_questions:
+            qs = str(q or "").strip()[:256]
+            if qs:
+                peer_questions.append(qs)
+                if len(peer_questions) >= MAX_PEER_QUESTIONS:
+                    break
+
+    normalized: Dict[str, Any] = {}
+    core_keys = {"risk_level", "summary", "skill_refs", "findings", "peer_questions"}
+    for k, v in report.items():
+        if k not in core_keys:
+            normalized[k] = v
+    normalized["risk_level"] = risk_level
+    normalized["summary"] = summary
+    normalized["skill_refs"] = skill_refs
+    normalized["findings"] = findings
+    normalized["peer_questions"] = peer_questions
+    redacted = redact_secrets_in_obj(normalized)
+    return redacted if isinstance(redacted, dict) else normalized
+
+
+def validate_ai_report(report: Any) -> Tuple[bool, str]:
+    """Validates required core fields of an extensible `ai_report` dictionary."""
+    if not isinstance(report, dict):
+        return False, "ai_report must be a JSON object"
+    if _has_non_finite_float(report):
+        return False, "ai_report contains non-finite float (NaN/Infinity)"
+    risk = report.get("risk_level")
+    if not isinstance(risk, str) or risk not in ALLOWED_RISK_LEVELS:
+        return False, f"Invalid ai_report.risk_level: {risk!r}"
+    summary = report.get("summary")
+    if not isinstance(summary, str) or len(summary) > 512:
+        return False, "ai_report.summary must be a string <= 512 chars"
+    skill_refs = report.get("skill_refs")
+    if (
+        not isinstance(skill_refs, list)
+        or len(skill_refs) > MAX_SKILL_REFS
+        or not all(isinstance(s, str) for s in skill_refs)
+    ):
+        return False, f"ai_report.skill_refs must be a list of strings (<= {MAX_SKILL_REFS})"
+    findings = report.get("findings")
+    if not isinstance(findings, list) or len(findings) > MAX_AI_FINDINGS:
+        return False, f"ai_report.findings must be a list (<= {MAX_AI_FINDINGS})"
+    for idx, f in enumerate(findings):
+        if not isinstance(f, dict):
+            return False, f"ai_report.findings[{idx}] must be an object"
+        for req_str in ("category", "indicator", "detail", "recommended_action"):
+            if not isinstance(f.get(req_str), str):
+                return False, f"ai_report.findings[{idx}].{req_str} must be a string"
+        if f.get("severity") not in ALLOWED_RISK_LEVELS:
+            return False, f"ai_report.findings[{idx}].severity invalid: {f.get('severity')!r}"
+    peer_questions = report.get("peer_questions")
+    if (
+        not isinstance(peer_questions, list)
+        or len(peer_questions) > MAX_PEER_QUESTIONS
+        or not all(isinstance(q, str) for q in peer_questions)
+    ):
+        return False, f"ai_report.peer_questions must be a list of strings (<= {MAX_PEER_QUESTIONS})"
+    return True, "ok"
 
 
 def build_client_telemetry_digest(
@@ -151,6 +294,7 @@ def build_client_telemetry_digest(
     software_version: Optional[str] = None,
     security_telemetry: Optional[Dict[str, Any]] = None,
     outbox_queued: int = 0,
+    ai_report: Optional[Dict[str, Any]] = None,
     token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Builds (and optionally signs) a v1.0 `client_telemetry_digest` payload."""
@@ -180,6 +324,8 @@ def build_client_telemetry_digest(
         "security_telemetry": dict(security_telemetry) if isinstance(security_telemetry, dict) else {},
         "outbox_queued": max(0, int(outbox_queued)),
     }
+    if ai_report is not None:
+        digest["ai_report"] = normalize_ai_report(ai_report)
     digest = redact_secrets_in_obj(digest)
     if token:
         return sign_hive_payload(digest, token)
@@ -190,6 +336,8 @@ def validate_client_telemetry_digest(payload: Dict[str, Any]) -> Tuple[bool, str
     """Validates structural integrity and schema version of `client_telemetry_digest`."""
     if not isinstance(payload, dict):
         return False, "Digest must be a JSON object"
+    if _has_non_finite_float(payload):
+        return False, "client_telemetry_digest contains non-finite float (NaN/Infinity)"
     if payload.get("schema_type") != "client_telemetry_digest":
         return False, "Invalid schema_type"
     if payload.get("schema_version") != HIVE_SCHEMA_VERSION:
@@ -220,6 +368,10 @@ def validate_client_telemetry_digest(payload: Dict[str, Any]) -> Tuple[bool, str
         return False, "attestation_score must be between 0 and 100"
     if not isinstance(payload.get("filtered_events"), list):
         return False, "filtered_events must be a list"
+    if "ai_report" in payload and payload["ai_report"] is not None:
+        ai_ok, ai_msg = validate_ai_report(payload["ai_report"])
+        if not ai_ok:
+            return False, ai_msg
     return True, "ok"
 
 
@@ -368,4 +520,273 @@ def validate_cloud_escalation_request(payload: Dict[str, Any]) -> Tuple[bool, st
     for key in ("request_id", "node_id", "timestamp", "epoch", "severity", "anomaly_summary", "context_payload"):
         if key not in payload:
             return False, f"Missing required field: {key}"
+    return True, "ok"
+
+
+def build_host_ai_advisory(
+    *,
+    node_id: str,
+    digest_id: str,
+    provider: str,
+    verdict: str,
+    risk_level: str,
+    summary: str,
+    answers: Optional[List[Dict[str, Any]]] = None,
+    skill_refs: Optional[List[str]] = None,
+    correlated_peers: Optional[List[str]] = None,
+    recommended_tasks: Optional[List[str]] = None,
+    recommended_c2_action: Optional[str] = None,
+    recommended_posture: Optional[str] = None,
+    advisory_id: Optional[str] = None,
+    epoch: Optional[float] = None,
+    timestamp: Optional[str] = None,
+    token: Optional[str] = None,
+    c2_signer: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Builds (and optionally HMAC + Ed25519 signs) a v1.0 `host_ai_advisory` payload."""
+    norm_verdict = str(verdict or "").strip().lower()
+    if norm_verdict not in ALLOWED_ADVISORY_VERDICTS:
+        raise ValueError(f"Unsupported host_ai_advisory verdict: {verdict!r}")
+    norm_risk = str(risk_level or "").strip().lower()
+    if norm_risk not in ALLOWED_RISK_LEVELS:
+        raise ValueError(f"Unsupported host_ai_advisory risk_level: {risk_level!r}")
+
+    tasks_clean: List[str] = []
+    for t in recommended_tasks or []:
+        ts = str(t).strip()
+        if ts not in ALLOWED_TASK_TYPES:
+            raise ValueError(f"Unsupported recommended_task in host_ai_advisory: {ts!r}")
+        if ts not in tasks_clean:
+            tasks_clean.append(ts)
+
+    c2_action_clean: Optional[str] = None
+    if recommended_c2_action is not None:
+        act = str(recommended_c2_action).strip()
+        if act not in ALLOWED_C2_ACTIONS:
+            raise ValueError(f"Unsupported recommended_c2_action in host_ai_advisory: {act!r}")
+        c2_action_clean = act
+
+    posture_clean: Optional[str] = None
+    if recommended_posture is not None:
+        pos = str(recommended_posture).strip().upper()
+        if pos not in ALLOWED_POSTURE_RECOMMENDATIONS:
+            raise ValueError(f"Unsupported recommended_posture in host_ai_advisory: {pos!r}")
+        posture_clean = pos
+
+    now = float(epoch) if epoch is not None else time.time()
+    if not math.isfinite(now):
+        raise ValueError("Advisory epoch must be finite")
+
+    answers_clean: List[Dict[str, Any]] = []
+    for ans in (answers or [])[:MAX_PEER_QUESTIONS]:
+        if not isinstance(ans, dict):
+            continue
+        conf_raw = ans.get("confidence", 0.5)
+        try:
+            conf = float(conf_raw)
+            if not math.isfinite(conf):
+                conf = 0.5
+        except (TypeError, ValueError):
+            conf = 0.5
+        conf = max(0.0, min(1.0, round(conf, 3)))
+        answers_clean.append({
+            "question": str(ans.get("question", "") or "").strip()[:256],
+            "answer": str(ans.get("answer", "") or "").strip()[:512],
+            "confidence": conf,
+        })
+
+    refs_clean: List[str] = []
+    seen_refs: set[str] = set()
+    for ref in (skill_refs or []):
+        rs = str(ref or "").strip()[:64]
+        if rs and rs not in seen_refs:
+            seen_refs.add(rs)
+            refs_clean.append(rs)
+            if len(refs_clean) >= MAX_SKILL_REFS:
+                break
+
+    peers_clean: List[str] = []
+    for peer in (correlated_peers or []):
+        try:
+            sp = sanitize_node_id(str(peer))
+            if sp not in peers_clean:
+                peers_clean.append(sp)
+        except ValueError:
+            continue
+
+    advisory: Dict[str, Any] = {
+        "schema_type": "host_ai_advisory",
+        "schema_version": HIVE_SCHEMA_VERSION,
+        "advisory_id": str(advisory_id or uuid.uuid4()),
+        "digest_id": str(digest_id or "").strip(),
+        "node_id": sanitize_node_id(node_id),
+        "timestamp": str(timestamp or _utc_iso(now)),
+        "epoch": round(now, 3),
+        "provider": str(provider or "host_deterministic_fallback").strip()[:64],
+        "verdict": norm_verdict,
+        "risk_level": norm_risk,
+        "summary": str(summary or "").strip()[:512],
+        "answers": answers_clean,
+        "skill_refs": refs_clean,
+        "correlated_peers": peers_clean[:64],
+        "recommended_tasks": tasks_clean,
+        "recommended_c2_action": c2_action_clean,
+        "recommended_posture": posture_clean,
+    }
+    advisory = redact_secrets_in_obj(advisory)
+    if token:
+        advisory = sign_hive_payload(advisory, token)
+    if c2_signer is not None:
+        advisory = c2_signer.sign_ai_advisory(advisory)
+    return advisory
+
+
+def validate_host_ai_advisory(payload: Any) -> Tuple[bool, str]:
+    """Validates structural integrity and allowlists of `host_ai_advisory`."""
+    if not isinstance(payload, dict):
+        return False, "host_ai_advisory must be a JSON object"
+    if _has_non_finite_float(payload):
+        return False, "host_ai_advisory contains non-finite float (NaN/Infinity)"
+    if payload.get("schema_type") != "host_ai_advisory":
+        return False, "Invalid schema_type"
+    if payload.get("schema_version") != HIVE_SCHEMA_VERSION:
+        return False, f"Unsupported schema_version: {payload.get('schema_version')!r}"
+
+    required = (
+        "advisory_id",
+        "digest_id",
+        "node_id",
+        "timestamp",
+        "epoch",
+        "provider",
+        "verdict",
+        "risk_level",
+        "summary",
+        "answers",
+        "skill_refs",
+        "correlated_peers",
+        "recommended_tasks",
+    )
+    for key in required:
+        if key not in payload:
+            return False, f"Missing required field: {key}"
+
+    if not isinstance(payload.get("advisory_id"), str) or not payload["advisory_id"].strip():
+        return False, "Invalid advisory_id"
+    if not isinstance(payload.get("digest_id"), str) or not payload["digest_id"].strip():
+        return False, "Invalid digest_id"
+    try:
+        if payload.get("node_id") != sanitize_node_id(str(payload.get("node_id"))):
+            return False, "Invalid node_id"
+    except ValueError as exc:
+        return False, f"Invalid node_id: {exc}"
+
+    ep = payload.get("epoch")
+    if isinstance(ep, bool) or not isinstance(ep, (int, float)) or not math.isfinite(float(ep)):
+        return False, "Invalid advisory epoch"
+    if not isinstance(payload.get("provider"), str) or not payload["provider"].strip():
+        return False, "Invalid provider"
+    if payload.get("verdict") not in ALLOWED_ADVISORY_VERDICTS:
+        return False, f"Invalid verdict: {payload.get('verdict')!r}"
+    if payload.get("risk_level") not in ALLOWED_RISK_LEVELS:
+        return False, f"Invalid risk_level: {payload.get('risk_level')!r}"
+    if not isinstance(payload.get("summary"), str) or len(payload["summary"]) > 512:
+        return False, "summary must be a string <= 512 chars"
+
+    answers = payload.get("answers")
+    if not isinstance(answers, list):
+        return False, "answers must be a list"
+    for idx, ans in enumerate(answers):
+        if not isinstance(ans, dict):
+            return False, f"answers[{idx}] must be an object"
+        if not isinstance(ans.get("question"), str) or not isinstance(ans.get("answer"), str):
+            return False, f"answers[{idx}] question/answer must be strings"
+
+    skill_refs = payload.get("skill_refs")
+    if (
+        not isinstance(skill_refs, list)
+        or len(skill_refs) > MAX_SKILL_REFS
+        or not all(isinstance(s, str) for s in skill_refs)
+    ):
+        return False, "skill_refs must be a list of strings"
+
+    correlated_peers = payload.get("correlated_peers")
+    if not isinstance(correlated_peers, list) or not all(isinstance(p, str) for p in correlated_peers):
+        return False, "correlated_peers must be a list of strings"
+
+    rec_tasks = payload.get("recommended_tasks")
+    if not isinstance(rec_tasks, list) or not all(isinstance(t, str) and t in ALLOWED_TASK_TYPES for t in rec_tasks):
+        return False, "recommended_tasks contains non-allowlisted or invalid task_type"
+
+    rec_c2 = payload.get("recommended_c2_action")
+    if rec_c2 is not None and (not isinstance(rec_c2, str) or rec_c2 not in ALLOWED_C2_ACTIONS):
+        return False, f"Non-allowlisted recommended_c2_action: {rec_c2!r}"
+
+    rec_posture = payload.get("recommended_posture")
+    if rec_posture is not None and (not isinstance(rec_posture, str) or rec_posture not in ALLOWED_POSTURE_RECOMMENDATIONS):
+        return False, f"Invalid recommended_posture: {rec_posture!r}"
+
+    return True, "ok"
+
+
+def verify_host_ai_advisory(
+    payload: Any,
+    *,
+    token: Optional[str] = None,
+    candidate_tokens: Optional[List[str]] = None,
+    c2_verifier: Optional[Any] = None,
+    require_ed25519: Optional[bool] = None,
+    expected_node_id: Optional[str] = None,
+    expected_digest_id: Optional[str] = None,
+    max_age_sec: float = 300.0,
+    max_clock_skew_sec: float = 30.0,
+    now_epoch: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """
+    Fail-closed verification for `host_ai_advisory`:
+    schema, node/digest binding, freshness window, HMAC-SHA256, and Ed25519 anti-stripping.
+    """
+    ok, msg = validate_host_ai_advisory(payload)
+    if not ok:
+        return False, msg
+
+    if expected_node_id is not None:
+        try:
+            exp_nid = sanitize_node_id(expected_node_id)
+        except ValueError:
+            return False, "Invalid expected_node_id"
+        if payload["node_id"] != exp_nid:
+            return False, f"Target node_id mismatch: {payload['node_id']!r} != {exp_nid!r}"
+
+    if expected_digest_id is not None and payload["digest_id"] != expected_digest_id:
+        return False, f"Digest binding mismatch: {payload['digest_id']!r} != {expected_digest_id!r}"
+
+    now = time.time() if now_epoch is None else float(now_epoch)
+    ep = float(payload["epoch"])
+    if ep > now + float(max_clock_skew_sec):
+        return False, "CLOCK_SKEW_FUTURE"
+    if (now - ep) > float(max_age_sec):
+        return False, "EXPIRED_TTL"
+
+    tokens: List[str] = []
+    if isinstance(token, str) and token:
+        tokens.append(token)
+    if candidate_tokens:
+        for tok in candidate_tokens:
+            if isinstance(tok, str) and tok and tok not in tokens:
+                tokens.append(tok)
+    if tokens:
+        if not any(verify_hive_payload(payload, tok) for tok in tokens):
+            return False, "INVALID_HMAC_SIGNATURE"
+
+    eff_require_ed25519 = (c2_verifier is not None) if require_ed25519 is None else bool(require_ed25519)
+    has_ed25519_sig = bool(payload.get("ed25519_signature"))
+    has_c2_rec = payload.get("recommended_c2_action") is not None
+    if eff_require_ed25519 or has_ed25519_sig or has_c2_rec:
+        if c2_verifier is None:
+            return False, "Missing c2_verifier for Ed25519 verification"
+        ver_res = c2_verifier.verify_ai_advisory_signature(payload)
+        if not getattr(ver_res, "ok", False):
+            return False, str(getattr(ver_res, "reason", "INVALID_ED25519_SIGNATURE"))
+
     return True, "ok"

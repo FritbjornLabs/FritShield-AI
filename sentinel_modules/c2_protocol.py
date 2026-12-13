@@ -70,6 +70,7 @@ CANONICAL_DOMAIN_ROTATE_POP = b"FRITSHIELD_KEY_ROTATE_POP_V1\x00"
 CANONICAL_DOMAIN_C2_POLL = b"FRITSHIELD_C2_POLL_V1\x00"
 CANONICAL_DOMAIN_C2_ACK = b"FRITSHIELD_C2_ACK_V1\x00"
 CANONICAL_DOMAIN_QUORUM_REQ = b"FRITSHIELD_QUORUM_REQ_V1\x00"
+CANONICAL_DOMAIN_AI_ADVISORY = b"FRITSHIELD_AI_ADVISORY_V1\x00"
 HKDF_NODE_HMAC_INFO = b"FRITSHIELD_NODE_HMAC_ROTATE_V1"
 
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -193,11 +194,17 @@ def _validate_hmac_hex(value: str) -> str:
     return value
 
 
-def canonical_json_bytes(payload: Dict[str, Any], *, exclude_signature: bool = True) -> bytes:
+def canonical_json_bytes(
+    payload: Dict[str, Any],
+    *,
+    exclude_signature: bool = True,
+    exclude_keys: Tuple[str, ...] = ("signature",),
+) -> bytes:
     """Produces deterministic UTF-8 canonical JSON bytes with sorted keys and no NaN/Inf."""
     if not isinstance(payload, dict):
         raise ValueError("Payload must be a JSON object")
-    data = {k: v for k, v in payload.items() if k != "signature"} if exclude_signature else dict(payload)
+    excluded = set(exclude_keys) if exclude_signature else set()
+    data = {k: v for k, v in payload.items() if k not in excluded} if excluded else dict(payload)
     return json.dumps(
         data,
         sort_keys=True,
@@ -207,11 +214,20 @@ def canonical_json_bytes(payload: Dict[str, Any], *, exclude_signature: bool = T
     ).encode("utf-8")
 
 
-def build_signing_input(domain_tag: bytes, payload: Dict[str, Any]) -> bytes:
+def build_signing_input(
+    domain_tag: bytes,
+    payload: Dict[str, Any],
+    *,
+    exclude_keys: Tuple[str, ...] = ("signature",),
+) -> bytes:
     """Prepends a domain separation tag to canonical JSON payload bytes."""
     if not isinstance(domain_tag, (bytes, bytearray)) or not domain_tag.endswith(b"\x00"):
         raise ValueError("Domain tag must be NUL-terminated bytes")
-    return bytes(domain_tag) + canonical_json_bytes(payload, exclude_signature=True)
+    return bytes(domain_tag) + canonical_json_bytes(
+        payload,
+        exclude_signature=True,
+        exclude_keys=exclude_keys,
+    )
 
 
 def parse_json_payload_bounded(
@@ -1258,6 +1274,24 @@ class HostC2Signer:
         }
         return self._sign_model_dict(QuorumCheckResponse, CANONICAL_DOMAIN_QUORUM_RESP, payload)
 
+    def sign_ai_advisory(self, advisory_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Ed25519-signs a `host_ai_advisory` payload excluding HMAC/Ed25519 signature fields."""
+        if not isinstance(advisory_payload, dict):
+            raise ValueError("advisory_payload must be a dictionary")
+        if advisory_payload.get("schema_type") != "host_ai_advisory":
+            raise ValueError("advisory_payload schema_type must be 'host_ai_advisory'")
+        candidate = dict(advisory_payload)
+        parse_json_payload_bounded(candidate)
+        signing_input = build_signing_input(
+            CANONICAL_DOMAIN_AI_ADVISORY,
+            candidate,
+            exclude_keys=("signature", "ed25519_signature"),
+        )
+        sig_b64 = base64.b64encode(self._privkey.sign(signing_input)).decode("ascii")
+        candidate["ed25519_signature"] = sig_b64
+        parse_json_payload_bounded(candidate)
+        return candidate
+
 
 def sign_c2_hmac_payload(domain_tag: bytes, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
     """Signs a workstation -> host C2 payload using domain-separated HMAC-SHA256."""
@@ -1639,17 +1673,74 @@ class WorkstationC2Verifier:
             return self._injected_pubkey
         return load_pinned_host_pubkey(self.host_pubkey_path)
 
-    def _verify_ed25519_sig(self, domain_tag: bytes, data: Dict[str, Any], signature_b64: str) -> Tuple[bool, str]:
+    def _verify_ed25519_sig(
+        self,
+        domain_tag: bytes,
+        data: Dict[str, Any],
+        signature_b64: str,
+        *,
+        exclude_keys: Tuple[str, ...] = ("signature",),
+    ) -> Tuple[bool, str]:
         try:
             pubkey = self._get_pinned_pubkey()
             sig_bytes = base64.b64decode(signature_b64.encode("ascii"), validate=True)
             if len(sig_bytes) != 64:
                 return False, "Invalid signature length"
-            signing_input = build_signing_input(domain_tag, data)
+            signing_input = build_signing_input(domain_tag, data, exclude_keys=exclude_keys)
             pubkey.verify(sig_bytes, signing_input)
             return True, "ok"
         except (InvalidSignature, ValueError, OSError, binascii.Error, UnicodeEncodeError) as exc:
             return False, f"Ed25519 signature verification failed: {exc}"
+
+    def verify_ai_advisory_signature(
+        self,
+        advisory_payload: Union[bytes, str, Dict[str, Any]],
+    ) -> VerificationResult:
+        """Verifies `ed25519_signature` on a `host_ai_advisory` against the pinned host public key."""
+        try:
+            data = parse_json_payload_bounded(advisory_payload, max_bytes=MAX_C2_BODY_BYTES)
+        except Exception as exc:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SCHEMA",
+                reason=f"AI advisory size/JSON validation failed: {exc}",
+                is_auth_failure=False,
+            )
+        if data.get("schema_type") != "host_ai_advisory":
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SCHEMA",
+                reason="Invalid schema_type for host_ai_advisory",
+                is_auth_failure=False,
+            )
+        sig_b64 = data.get("ed25519_signature")
+        if not isinstance(sig_b64, str) or not sig_b64:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SIGNATURE",
+                reason="Missing ed25519_signature on host_ai_advisory",
+                is_auth_failure=True,
+            )
+        sig_ok, sig_reason = self._verify_ed25519_sig(
+            CANONICAL_DOMAIN_AI_ADVISORY,
+            data,
+            sig_b64,
+            exclude_keys=("signature", "ed25519_signature"),
+        )
+        if not sig_ok:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SIGNATURE",
+                reason=sig_reason,
+                is_auth_failure=True,
+            )
+        return VerificationResult(
+            ok=True,
+            error_code="OK",
+            reason="ok",
+            envelope=data,
+            is_auth_failure=False,
+        )
 
     def verify_directive(
         self,
@@ -1879,6 +1970,7 @@ __all__ = [
     "C2PollRequest",
     "C2PollResponse",
     "C2_SCHEMA_VERSION",
+    "CANONICAL_DOMAIN_AI_ADVISORY",
     "CANONICAL_DOMAIN_C2",
     "CANONICAL_DOMAIN_C2_ACK",
     "CANONICAL_DOMAIN_C2_POLL",

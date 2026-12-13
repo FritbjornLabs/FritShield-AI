@@ -277,6 +277,7 @@ _PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
 _PEM_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
 _GOOGLE_OAUTH_TOKEN_RE = re.compile(r"\bAQ\.[0-9A-Za-z_-]{20,}\b")
+_OPENAI_API_KEY_RE = re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")
 _TELEGRAM_BOT_TOKEN_RE = re.compile(r"(?<!\d)\d{7,12}:[A-Za-z0-9_-]{30,}")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(Authorization[ \t]*:[ \t]*(?:Bearer|Basic|Token)[ \t]+)([^\s\"',;\r\n]+)"
@@ -766,6 +767,7 @@ def redact_secrets(text: str, extra_secrets: Optional[Iterable[str]] = None) -> 
     out = _PEM_PRIVATE_KEY_HEADER_RE.sub("[REDACTED]", out)
     out = _GOOGLE_API_KEY_RE.sub("[REDACTED]", out)
     out = _GOOGLE_OAUTH_TOKEN_RE.sub("[REDACTED]", out)
+    out = _OPENAI_API_KEY_RE.sub("[REDACTED]", out)
     out = _TELEGRAM_BOT_TOKEN_RE.sub("[REDACTED]", out)
     out = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", out)
     out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", out)

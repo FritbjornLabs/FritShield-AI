@@ -22,6 +22,7 @@ import os
 import secrets
 import socket
 import sqlite3
+import threading
 import time
 import urllib.request
 import uuid
@@ -53,10 +54,15 @@ from .c2_protocol import (
 )
 from .fritnet_client_ai import FritnetClientAI
 from .hive_protocol import (
+    ALLOWED_ADVISORY_VERDICTS,
+    ALLOWED_RISK_LEVELS,
+    ALLOWED_TASK_TYPES,
     HIVE_SCHEMA_VERSION,
     build_hive_task_delegation,
+    build_host_ai_advisory,
     build_host_rule_broadcast,
     ensure_node_token,
+    normalize_ai_report,
     sanitize_node_id,
     validate_client_telemetry_digest,
     validate_cloud_escalation_request,
@@ -65,6 +71,23 @@ from .hive_protocol import (
 )
 from .ledger import ForensicLedger
 from .security_utils import atomic_write_json, parse_strict_json_object, redact_secrets_in_obj, wrap_untrusted_logs
+
+try:
+    from .triage_skill import build_workstation_skill_block
+except ImportError:  # pragma: no cover - fallback before M1 lands
+    def build_workstation_skill_block(
+        tier: int = 2,
+        skill_ids: Optional[List[str]] = None,
+        kb_dir: Optional[Any] = None,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        return (
+            "# Host Workstation Triage & Containment Skills\n"
+            "- TT-01..TT-04: Telemetry triage & noise filtering.\n"
+            "- TI-01..TI-05: Threat indicators (entropy>=7.2, unsigned temp scripts, outbound C2, auth spikes, USB deltas).\n"
+            "- SH-01..SH-03: Defensive service health & DNS integrity.\n"
+            "- CC-01..CC-04: Containment criteria & allowlisted C2 actions."
+        )
 
 DEFAULT_HIVE_SNAPSHOT_PATH = "/run/sentinel-healer/hive_snapshot.json"
 MAX_RING_ITEMS = 100
@@ -84,6 +107,8 @@ class FritnetHostHive:
         quorum_breach_threshold: int = 2,
         quorum_window_sec: float = 120.0,
         host_posture: str = "NORMAL",
+        ai_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        host_ai_timeout_sec: float = 5.0,
     ) -> None:
         self.hostname = socket.gethostname()
         self.ledger = ledger
@@ -97,6 +122,9 @@ class FritnetHostHive:
         if host_posture not in ("NORMAL", "ELEVATED", "CONTAINMENT"):
             raise ValueError(f"Invalid host_posture: {host_posture!r}")
         self.host_posture: str = host_posture
+        self.ai_evaluator = ai_evaluator
+        self.host_ai_timeout_sec: float = max(1.0, min(6.0, float(host_ai_timeout_sec)))
+        self._state_lock = threading.RLock()
 
         self._node_tokens: Dict[str, str] = {}
         self._node_pending_tokens: Dict[str, Dict[str, Any]] = {}
@@ -110,9 +138,13 @@ class FritnetHostHive:
         # Cross-node correlation tracking
         self._hash_to_nodes: Dict[str, Set[str]] = {}
         self._ip_to_nodes: Dict[str, Set[str]] = {}
+        self._indicator_to_nodes: Dict[str, Set[str]] = {}
         self.correlation_alerts: List[Dict[str, Any]] = []
         self.rule_broadcasts: List[Dict[str, Any]] = []
         self.tasks: Dict[str, Dict[str, Any]] = {}
+        self.ai_advisories: List[Dict[str, Any]] = []
+        self.peer_clam_results: List[Dict[str, Any]] = []
+        self.last_advisories_by_node: Dict[str, Dict[str, Any]] = {}
         self.c2_directives: Dict[str, Dict[str, Any]] = {}
         self._c2_delivered_to: Dict[str, Set[str]] = {}
         self.c2_acks: List[Dict[str, Any]] = []
@@ -301,124 +333,489 @@ class FritnetHostHive:
 
         now = time.time()
         events = list(digest.get("filtered_events", []))
-        prev_sec = (self.nodes.get(nid) or {}).get("security_telemetry") or {}
-        sec_tel = dict(digest.get("security_telemetry") or {})
-        self.nodes[nid] = {
-            "node_id": nid,
-            "hostname": digest.get("hostname", nid),
-            "last_seen_epoch": round(now, 3),
-            "attestation_score": float(digest.get("attestation_score", 0.0)),
-            "inference_mode": digest.get("inference_mode", "deterministic_fallback"),
-            "hardware_tier": digest.get("hardware_tier"),
-            "active_model": digest.get("active_model"),
-            "software_version": digest.get("software_version"),
-            "security_telemetry": sec_tel,
-            "outbox_queued": int(digest.get("outbox_queued", 0)),
-            "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
-            "escalated_count": len(events),
-            "resource_metrics": dict(digest.get("resource_metrics", {})),
-            "dns_integrity": dict(digest.get("dns_integrity", {})),
-            "service_health": dict(digest.get("service_health", {})),
-        }
+        raw_ai_report = digest.get("ai_report")
+        ai_report = normalize_ai_report(raw_ai_report) if isinstance(raw_ai_report, dict) else None
 
-        prev_fp = prev_sec.get("integrity_fingerprint")
-        new_fp = sec_tel.get("integrity_fingerprint")
-        if prev_fp and new_fp and prev_fp != new_fp:
-            self._add_correlation_alert(
-                "node_integrity_fingerprint_drift",
-                "high",
-                f"Core file integrity fingerprint changed on {nid} ({prev_fp} -> {new_fp})",
-                [nid],
-                {"prev_fingerprint": prev_fp, "new_fingerprint": new_fp},
-            )
-        if int(sec_tel.get("auth_failures_5m") or 0) >= 5:
-            self._add_correlation_alert(
-                "node_auth_failure_spike",
-                "high",
-                f"Authentication failure spike on {nid}: {sec_tel.get('auth_failures_5m')} failures in 5m",
-                [nid],
-                {"auth_failures_5m": sec_tel.get("auth_failures_5m")},
-            )
-
-        new_hashes: List[str] = []
-        new_ips: List[str] = []
-
-        for ev in events:
-            sha = str(ev.get("sha256", "")).lower().strip()
-            rip = str(ev.get("remote_ip", "")).strip()
-            sev = str(ev.get("severity", "low")).lower()
-            if sha:
-                nodes_set = self._hash_to_nodes.setdefault(sha, set())
-                nodes_set.add(nid)
-                if len(nodes_set) >= 2 and sha not in self.suspicious_hashes:
-                    new_hashes.append(sha)
-                    self._add_correlation_alert(
-                        "cross_node_shared_hash",
-                        "critical",
-                        f"Shared suspicious hash {sha[:16]}... detected across {len(nodes_set)} nodes",
-                        sorted(nodes_set),
-                        {"sha256": sha},
-                    )
-                elif sev == "critical" and sha not in self.suspicious_hashes:
-                    new_hashes.append(sha)
-
-            if rip:
-                ip_nodes = self._ip_to_nodes.setdefault(rip, set())
-                ip_nodes.add(nid)
-                if len(ip_nodes) >= 2 and rip not in self.blocked_indicators:
-                    new_ips.append(rip)
-                    self._add_correlation_alert(
-                        "cross_node_lateral_or_c2_ip",
-                        "high",
-                        f"Synchronized anomalous IP {rip} reported across {len(ip_nodes)} nodes",
-                        sorted(ip_nodes),
-                        {"remote_ip": rip},
-                    )
-
+        correlated_peers: List[str] = []
+        peer_context: Dict[str, Any] = {}
         broadcast: Optional[Dict[str, Any]] = None
-        if new_hashes or new_ips:
-            broadcast = self.publish_rule_broadcast(
-                suspicious_hashes=new_hashes,
-                blocked_indicators=new_ips,
-                heuristic_patterns=[],
-                reason="cross_node_correlation",
-            )
 
-        # Red-flag targeted ClamAV orchestration: if client reports high/critical file anomaly,
-        # immediately push a targeted one-shot clam_scan task to that workstation (with 120s cooldown).
-        redflag_paths: List[str] = []
-        has_redflag = False
-        for ev in events:
-            sev = str(ev.get("severity", "low")).lower()
-            ev_type = str(ev.get("type", "")).lower()
-            ev_path = str(ev.get("path", "")).strip()
-            if sev in ("high", "critical") or ev_type in ("file_anomaly", "high_entropy_binary", "unsigned_script"):
-                has_redflag = True
-                if ev_path:
-                    parent_dir = os.path.dirname(ev_path) or ev_path
-                    if parent_dir not in redflag_paths:
-                        redflag_paths.append(parent_dir)
+        with self._state_lock:
+            prev_node = self.nodes.get(nid) or {}
+            prev_sec = prev_node.get("security_telemetry") or {}
+            sec_tel = dict(digest.get("security_telemetry") or {})
+            node_record: Dict[str, Any] = {
+                "node_id": nid,
+                "hostname": digest.get("hostname", nid),
+                "last_seen_epoch": round(now, 3),
+                "attestation_score": float(digest.get("attestation_score", 0.0)),
+                "inference_mode": digest.get("inference_mode", "deterministic_fallback"),
+                "hardware_tier": digest.get("hardware_tier"),
+                "active_model": digest.get("active_model"),
+                "software_version": digest.get("software_version"),
+                "security_telemetry": sec_tel,
+                "outbox_queued": int(digest.get("outbox_queued", 0)),
+                "noise_filtered_count": int(digest.get("noise_filtered_count", 0)),
+                "escalated_count": len(events),
+                "resource_metrics": dict(digest.get("resource_metrics", {})),
+                "dns_integrity": dict(digest.get("dns_integrity", {})),
+                "service_health": dict(digest.get("service_health", {})),
+                "ai_report": ai_report if ai_report is not None else prev_node.get("ai_report"),
+                "last_ai_report_epoch": round(now, 3) if ai_report is not None else prev_node.get("last_ai_report_epoch"),
+                "host_ai_advisory": prev_node.get("host_ai_advisory"),
+                "last_clam_result": prev_node.get("last_clam_result"),
+            }
+            if "posture" in prev_node:
+                node_record["posture"] = prev_node["posture"]
+            if "last_c2_poll_utc" in prev_node:
+                node_record["last_c2_poll_utc"] = prev_node["last_c2_poll_utc"]
+            self.nodes[nid] = node_record
 
-        if self.auto_clam_on_redflag and has_redflag and (now - self._last_node_redflag_clam_epoch.get(nid, 0.0) >= 120.0):
-            self._last_node_redflag_clam_epoch[nid] = now
-            self._last_node_clam_epoch[nid] = now
-            scan_targets = redflag_paths[:5] if redflag_paths else ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"]
-            self.enqueue_task(
-                "clam_scan",
-                {"paths": scan_targets, "trigger": "red_flag", "auto_quarantine": True},
-                priority=1,
-                max_runtime_sec=180,
-                assigned_to=nid,
-            )
-            self._record_ledger(
-                "hive_redflag_clam_push",
-                "high",
-                "REDFLAG_CLAM_DISPATCHED",
-                f"Pushed targeted ClamAV scan to {nid} on red-flag event",
-                {"node_id": nid, "paths": scan_targets},
+            prev_fp = prev_sec.get("integrity_fingerprint")
+            new_fp = sec_tel.get("integrity_fingerprint")
+            if prev_fp and new_fp and prev_fp != new_fp:
+                self._add_correlation_alert(
+                    "node_integrity_fingerprint_drift",
+                    "high",
+                    f"Core file integrity fingerprint changed on {nid} ({prev_fp} -> {new_fp})",
+                    [nid],
+                    {"prev_fingerprint": prev_fp, "new_fingerprint": new_fp},
+                )
+            if int(sec_tel.get("auth_failures_5m") or 0) >= 5:
+                self._add_correlation_alert(
+                    "node_auth_failure_spike",
+                    "high",
+                    f"Authentication failure spike on {nid}: {sec_tel.get('auth_failures_5m')} failures in 5m",
+                    [nid],
+                    {"auth_failures_5m": sec_tel.get("auth_failures_5m")},
+                )
+
+            new_hashes: List[str] = []
+            new_ips: List[str] = []
+            corr_set: Set[str] = set()
+
+            for ev in events:
+                sha = str(ev.get("sha256", "")).lower().strip()
+                rip = str(ev.get("remote_ip", "")).strip()
+                sev = str(ev.get("severity", "low")).lower()
+                if sha:
+                    nodes_set = self._hash_to_nodes.setdefault(sha, set())
+                    nodes_set.add(nid)
+                    for other in nodes_set:
+                        if other != nid:
+                            corr_set.add(other)
+                    if len(nodes_set) >= 2 and sha not in self.suspicious_hashes:
+                        new_hashes.append(sha)
+                        self._add_correlation_alert(
+                            "cross_node_shared_hash",
+                            "critical",
+                            f"Shared suspicious hash {sha[:16]}... detected across {len(nodes_set)} nodes",
+                            sorted(nodes_set),
+                            {"sha256": sha},
+                        )
+                    elif sev == "critical" and sha not in self.suspicious_hashes:
+                        new_hashes.append(sha)
+
+                if rip:
+                    ip_nodes = self._ip_to_nodes.setdefault(rip, set())
+                    ip_nodes.add(nid)
+                    for other in ip_nodes:
+                        if other != nid:
+                            corr_set.add(other)
+                    if len(ip_nodes) >= 2 and rip not in self.blocked_indicators:
+                        new_ips.append(rip)
+                        self._add_correlation_alert(
+                            "cross_node_lateral_or_c2_ip",
+                            "high",
+                            f"Synchronized anomalous IP {rip} reported across {len(ip_nodes)} nodes",
+                            sorted(ip_nodes),
+                            {"remote_ip": rip},
+                        )
+
+            if ai_report is not None:
+                for finding in ai_report.get("findings", []):
+                    ind = str(finding.get("indicator", "") or "").strip()
+                    if not ind:
+                        continue
+                    ind_nodes = self._indicator_to_nodes.setdefault(ind, set())
+                    was_present = nid in ind_nodes
+                    ind_nodes.add(nid)
+                    for other in ind_nodes:
+                        if other != nid:
+                            corr_set.add(other)
+                    if not was_present and len(ind_nodes) >= 2:
+                        self._add_correlation_alert(
+                            "cross_node_ai_indicator_correlation",
+                            "high",
+                            f"AI finding indicator '{ind[:64]}' correlated across {len(ind_nodes)} nodes",
+                            sorted(ind_nodes),
+                            {"indicator": ind},
+                        )
+
+                baseline_refs = {"telemetry_triage", "TT-01", "TT-03"}
+                my_sig_refs = {r for r in ai_report.get("skill_refs", []) if r not in baseline_refs}
+                for other_nid, other_info in self.nodes.items():
+                    if other_nid == nid:
+                        continue
+                    other_ai = other_info.get("ai_report") or {}
+                    if not isinstance(other_ai, dict):
+                        continue
+                    other_risk = str(other_ai.get("risk_level", "low")).lower()
+                    other_refs = {r for r in (other_ai.get("skill_refs") or []) if r not in baseline_refs}
+                    if other_risk in ("high", "critical") or (my_sig_refs and (my_sig_refs & other_refs)):
+                        corr_set.add(other_nid)
+
+            correlated_peers = sorted(corr_set)
+
+            if new_hashes or new_ips:
+                broadcast = self.publish_rule_broadcast(
+                    suspicious_hashes=new_hashes,
+                    blocked_indicators=new_ips,
+                    heuristic_patterns=[],
+                    reason="cross_node_correlation",
+                )
+
+            # Red-flag targeted ClamAV orchestration: MUST run BEFORE evaluate_peer_ai_report
+            # so _last_node_clam_epoch is updated and AI never duplicates or suppresses red-flag scans.
+            redflag_paths: List[str] = []
+            has_redflag = False
+            for ev in events:
+                sev = str(ev.get("severity", "low")).lower()
+                ev_type = str(ev.get("type", "")).lower()
+                ev_path = str(ev.get("path", "")).strip()
+                if sev in ("high", "critical") or ev_type in ("file_anomaly", "high_entropy_binary", "unsigned_script"):
+                    has_redflag = True
+                    if ev_path:
+                        parent_dir = os.path.dirname(ev_path) or ev_path
+                        if parent_dir not in redflag_paths:
+                            redflag_paths.append(parent_dir)
+
+            if self.auto_clam_on_redflag and has_redflag and (now - self._last_node_redflag_clam_epoch.get(nid, 0.0) >= 120.0):
+                self._last_node_redflag_clam_epoch[nid] = now
+                self._last_node_clam_epoch[nid] = now
+                scan_targets = redflag_paths[:5] if redflag_paths else ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"]
+                self.enqueue_task(
+                    "clam_scan",
+                    {"paths": scan_targets, "trigger": "red_flag", "auto_quarantine": True},
+                    priority=1,
+                    max_runtime_sec=180,
+                    assigned_to=nid,
+                )
+                self._record_ledger(
+                    "hive_redflag_clam_push",
+                    "high",
+                    "REDFLAG_CLAM_DISPATCHED",
+                    f"Pushed targeted ClamAV scan to {nid} on red-flag event",
+                    {"node_id": nid, "paths": scan_targets},
+                )
+
+            if ai_report is not None:
+                peer_context = self._snapshot_peer_context_locked(nid)
+
+        if ai_report is not None:
+            self.evaluate_peer_ai_report(
+                nid,
+                digest,
+                correlated_peers=correlated_peers,
+                peer_context=peer_context,
             )
 
         return True, f"Ingested digest from {nid}", broadcast
+
+    def _snapshot_peer_context_locked(self, exclude_nid: str) -> Dict[str, Any]:
+        peers: Dict[str, Any] = {}
+        for other_nid, info in self.nodes.items():
+            if other_nid == exclude_nid:
+                continue
+            other_ai = info.get("ai_report") or {}
+            peers[other_nid] = {
+                "attestation_score": info.get("attestation_score"),
+                "risk_level": other_ai.get("risk_level", "low") if isinstance(other_ai, dict) else "low",
+                "summary": other_ai.get("summary", "") if isinstance(other_ai, dict) else "",
+                "skill_refs": list(other_ai.get("skill_refs", []))[:8] if isinstance(other_ai, dict) else [],
+                "findings": list(other_ai.get("findings", []))[:5] if isinstance(other_ai, dict) else [],
+            }
+        return {
+            "peers": peers,
+            "shared_hashes": sorted(k for k, v in self._hash_to_nodes.items() if len(v) >= 2)[:10],
+            "shared_ips": sorted(k for k, v in self._ip_to_nodes.items() if len(v) >= 2)[:10],
+            "shared_indicators": sorted(k for k, v in self._indicator_to_nodes.items() if len(v) >= 2)[:10],
+        }
+
+    def _query_host_ollama_advisory(self, eval_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Queries Host loopback `gemma4-smart` for peer AI report evaluation without holding locks."""
+        skill_block = str(eval_context.get("skill_block") or "")
+        framed = wrap_untrusted_logs(
+            json.dumps({
+                "node_id": eval_context.get("node_id"),
+                "ai_report": eval_context.get("ai_report"),
+                "peer_questions": eval_context.get("peer_questions"),
+                "filtered_events": eval_context.get("filtered_events"),
+                "security_telemetry": eval_context.get("security_telemetry"),
+                "correlated_peers": eval_context.get("correlated_peers"),
+                "peer_context": eval_context.get("peer_context"),
+            }, sort_keys=True),
+            max_chars=4000,
+        )
+        system_prompt = (
+            f"{skill_block}\n\n"
+            "You are Fritnet Host Hive Tier-2/3 AI Coordinator (`gemma4-smart`). "
+            "Evaluate the workstation `ai_report`, answer any `peer_questions` using cross-peer context, "
+            "and recommend ONLY allowlisted tasks (`clam_scan`, `hash_lookup`, `endpoint_check`, `log_chunk_summary`) "
+            "or C2 action (`ENFORCE_POSTURE` with `ELEVATED` or `CONTAINMENT`, or null). "
+            'Respond ONLY with JSON: {"verdict": "benign|monitor|suspicious|malicious|action_recommended", '
+            '"risk_level": "low|medium|high|critical", "summary": "<=512 chars", '
+            '"answers": [{"question": "...", "answer": "...", "confidence": 0.9}], '
+            '"skill_refs": ["TI-01"], "recommended_tasks": [], '
+            '"recommended_c2_action": null, "recommended_posture": null}.'
+        )
+        body = {
+            "model": "gemma4-smart",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": framed},
+            ],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1},
+        }
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/chat",
+                data=json.dumps(body).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=self.host_ai_timeout_sec) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
+            if isinstance(content, dict):
+                return content
+            if isinstance(content, str):
+                return parse_strict_json_object(content)
+        except Exception:
+            return None
+        return None
+
+    def evaluate_peer_ai_report(
+        self,
+        nid: str,
+        digest: Dict[str, Any],
+        *,
+        correlated_peers: Optional[List[str]] = None,
+        peer_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates a peer's `ai_report` + `peer_questions` via `ai_evaluator` / `gemma4-smart`
+        (or fast deterministic fallback), enforces allowlists, triggers `clam_scan` / C2 directives,
+        signs `host_ai_advisory`, and stores it in Host state & ForensicLedger.
+        """
+        nid = sanitize_node_id(nid)
+        raw_ai = digest.get("ai_report")
+        ai_report = normalize_ai_report(raw_ai) if isinstance(raw_ai, dict) else normalize_ai_report({})
+        risk_level = ai_report["risk_level"]
+        findings = list(ai_report.get("findings") or [])
+        peer_questions = list(ai_report.get("peer_questions") or [])
+        filtered_events = list(digest.get("filtered_events") or [])
+        corr_peers = list(correlated_peers or [])
+        digest_id = str(digest.get("digest_id") or str(uuid.uuid4()))
+
+        is_actionable = bool(
+            peer_questions
+            or risk_level != "low"
+            or findings
+            or filtered_events
+            or corr_peers
+            or self.ai_evaluator is not None
+        )
+
+        provider = "host_deterministic_fallback"
+        verdict = "benign"
+        out_risk = risk_level
+        summary = ai_report.get("summary") or f"Routine healthy posture from {nid}; no threats detected."
+        answers: List[Dict[str, Any]] = []
+        skill_refs: List[str] = list(ai_report.get("skill_refs") or ["telemetry_triage"])
+        recommended_tasks: List[str] = []
+        recommended_c2_action: Optional[str] = None
+        recommended_posture: Optional[str] = None
+
+        if is_actionable:
+            if peer_context is None:
+                with self._state_lock:
+                    peer_context = self._snapshot_peer_context_locked(nid)
+            skill_block = build_workstation_skill_block(tier=3)
+            eval_context = {
+                "node_id": nid,
+                "digest_id": digest_id,
+                "ai_report": ai_report,
+                "peer_questions": peer_questions,
+                "filtered_events": filtered_events[:20],
+                "security_telemetry": dict(digest.get("security_telemetry") or {}),
+                "correlated_peers": corr_peers,
+                "peer_context": peer_context,
+                "skill_block": skill_block,
+            }
+            ai_out: Optional[Dict[str, Any]] = None
+            if self.ai_evaluator is not None:
+                try:
+                    raw_eval = self.ai_evaluator(eval_context)
+                    if isinstance(raw_eval, dict):
+                        ai_out = raw_eval
+                except Exception:
+                    ai_out = None
+            else:
+                ai_out = self._query_host_ollama_advisory(eval_context)
+
+            if isinstance(ai_out, dict):
+                provider = str(ai_out.get("provider") or "host_ollama_gemma4_smart")
+                raw_verdict = str(ai_out.get("verdict") or "").strip().lower()
+                if raw_verdict in ALLOWED_ADVISORY_VERDICTS:
+                    verdict = raw_verdict
+                else:
+                    verdict = "suspicious" if risk_level in ("high", "critical") else ("monitor" if risk_level == "medium" else "benign")
+
+                raw_risk = str(ai_out.get("risk_level") or "").strip().lower()
+                if raw_risk in ALLOWED_RISK_LEVELS:
+                    out_risk = raw_risk
+
+                raw_sum = ai_out.get("summary")
+                if isinstance(raw_sum, str) and raw_sum.strip():
+                    summary = raw_sum.strip()[:512]
+
+                if isinstance(ai_out.get("answers"), list):
+                    for a in ai_out["answers"]:
+                        if isinstance(a, dict) and a.get("question") and a.get("answer"):
+                            answers.append(a)
+
+                if isinstance(ai_out.get("skill_refs"), list):
+                    for ref in ai_out["skill_refs"]:
+                        rs = str(ref or "").strip()
+                        if rs and rs not in skill_refs:
+                            skill_refs.append(rs)
+
+                for t in (ai_out.get("recommended_tasks") or []):
+                    ts = str(t).strip()
+                    if ts in ALLOWED_TASK_TYPES and ts not in recommended_tasks:
+                        recommended_tasks.append(ts)
+
+                raw_c2 = ai_out.get("recommended_c2_action")
+                if isinstance(raw_c2, str) and raw_c2.strip() in ALLOWED_C2_ACTIONS:
+                    recommended_c2_action = raw_c2.strip()
+
+                raw_pos = ai_out.get("recommended_posture")
+                if isinstance(raw_pos, str) and raw_pos.strip().upper() in ("NORMAL", "ELEVATED", "CONTAINMENT"):
+                    recommended_posture = raw_pos.strip().upper()
+            else:
+                provider = "host_deterministic_fallback"
+                verdict = (
+                    "suspicious"
+                    if (risk_level in ("high", "critical") or corr_peers)
+                    else ("monitor" if (risk_level == "medium" or findings) else "benign")
+                )
+                if self.auto_clam_on_redflag and (
+                    any(f.get("recommended_action") == "clam_scan" for f in findings)
+                    or (risk_level in ("high", "critical") and any(f.get("category") == "file" for f in findings))
+                ):
+                    recommended_tasks = ["clam_scan"]
+
+            answered_qs = {str(a.get("question", "")).strip() for a in answers}
+            for q in peer_questions:
+                if q not in answered_qs:
+                    if corr_peers:
+                        ans_text = f"Correlated across peer(s): {', '.join(corr_peers)}."
+                        conf = 0.85
+                    else:
+                        ans_text = "Not observed on other connected peers; continue local monitoring."
+                        conf = 0.7
+                    answers.append({"question": q, "answer": ans_text, "confidence": conf})
+
+        now = time.time()
+        with self._state_lock:
+            if "clam_scan" in recommended_tasks:
+                has_active_clam = any(
+                    t.get("task_type") == "clam_scan"
+                    and t.get("assigned_to") == nid
+                    and t.get("status") in ("queued", "dispatched")
+                    for t in self.tasks.values()
+                )
+                if not has_active_clam and (now - self._last_node_clam_epoch.get(nid, 0.0) >= 120.0):
+                    scan_paths: List[str] = []
+                    for ev in filtered_events:
+                        p = str(ev.get("path", "")).strip()
+                        if p:
+                            pdir = os.path.dirname(p) or p
+                            if pdir not in scan_paths:
+                                scan_paths.append(pdir)
+                    for f in findings:
+                        if f.get("category") == "file" and f.get("indicator", "").startswith("/"):
+                            pdir = os.path.dirname(f["indicator"]) or f["indicator"]
+                            if pdir not in scan_paths:
+                                scan_paths.append(pdir)
+                    if not scan_paths:
+                        scan_paths = ["/tmp", "/var/tmp", "/dev/shm"]
+                    self.enqueue_task(
+                        "clam_scan",
+                        {"paths": scan_paths[:5], "trigger": "host_ai_advisory", "auto_quarantine": True},
+                        priority=1 if out_risk in ("high", "critical") else 3,
+                        max_runtime_sec=180,
+                        assigned_to=nid,
+                    )
+                    self._last_node_clam_epoch[nid] = now
+
+            if (
+                recommended_c2_action == "ENFORCE_POSTURE"
+                and recommended_posture in ("ELEVATED", "CONTAINMENT")
+                and self._get_c2_signer(required=False) is not None
+            ):
+                clean_reason = "".join(ch if ch.isprintable() else " " for ch in summary)[:256]
+                self.issue_c2_directive(
+                    nid,
+                    "ENFORCE_POSTURE",
+                    {"posture": recommended_posture, "reason": clean_reason or f"Host AI {recommended_posture}"},
+                )
+
+            tok = self._get_node_token(nid)
+            c2_signer = self._get_c2_signer(required=False)
+
+        advisory = build_host_ai_advisory(
+            node_id=nid,
+            digest_id=digest_id,
+            provider=provider,
+            verdict=verdict,
+            risk_level=out_risk,
+            summary=summary,
+            answers=answers,
+            skill_refs=skill_refs,
+            correlated_peers=corr_peers,
+            recommended_tasks=recommended_tasks,
+            recommended_c2_action=recommended_c2_action,
+            recommended_posture=recommended_posture,
+            token=tok,
+            c2_signer=c2_signer,
+        )
+
+        with self._state_lock:
+            self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})["host_ai_advisory"] = advisory
+            self.last_advisories_by_node[nid] = advisory
+            self.ai_advisories.append(advisory)
+            if len(self.ai_advisories) > MAX_RING_ITEMS:
+                self.ai_advisories = self.ai_advisories[-MAX_RING_ITEMS:]
+
+        self._record_ledger(
+            "hive_ai_advisory",
+            "high" if out_risk in ("high", "critical") else "info",
+            f"AI_ADVISORY_{verdict.upper()}",
+            f"Host AI advisory for {nid}: verdict={verdict} risk={out_risk}",
+            {
+                "node_id": nid,
+                "advisory_id": advisory["advisory_id"],
+                "digest_id": digest_id,
+                "verdict": verdict,
+                "risk_level": out_risk,
+                "correlated_peers": corr_peers,
+            },
+        )
+        return advisory
 
     def _add_correlation_alert(
         self,
@@ -523,49 +920,51 @@ class FritnetHostHive:
             max_runtime_sec=max_runtime_sec,
             status="queued",
         )
-        self.tasks[task["task_id"]] = task
+        with self._state_lock:
+            self.tasks[task["task_id"]] = task
         return task
 
     def dispatch_pending_tasks(self) -> List[Dict[str, Any]]:
         """Dispatches queued tasks to idle Fritnet clients (or targeted nodes for operator commands)."""
-        idle_nodes = [
-            nid for nid, info in self.nodes.items()
-            if info.get("resource_metrics", {}).get("idle_for_delegation", False)
-        ]
-        all_nodes = list(self.nodes.keys())
+        with self._state_lock:
+            idle_nodes = [
+                nid for nid, info in self.nodes.items()
+                if info.get("resource_metrics", {}).get("idle_for_delegation", False)
+            ]
+            all_nodes = list(self.nodes.keys())
 
-        dispatched: List[Dict[str, Any]] = []
-        queued = sorted(
-            (t for t in self.tasks.values() if t["status"] == "queued"),
-            key=lambda x: x.get("priority", 5),
-        )
-        for idx, task in enumerate(queued):
-            explicit_target = str(task.get("assigned_to") or "").strip()
-            if explicit_target:
-                if explicit_target not in self.nodes:
-                    continue
-                target_nid = explicit_target
-            elif int(task.get("priority", 5)) <= 2 and all_nodes:
-                target_nid = all_nodes[idx % len(all_nodes)]
-            elif idle_nodes:
-                target_nid = idle_nodes[idx % len(idle_nodes)]
-            else:
-                continue
-
-            tok = self._get_node_token(target_nid)
-            signed_task = build_hive_task_delegation(
-                task_id=task["task_id"],
-                task_type=task["task_type"],
-                payload=task["payload"],
-                assigned_to=target_nid,
-                priority=task["priority"],
-                max_runtime_sec=task["max_runtime_sec"],
-                status="dispatched",
-                token=tok,
+            dispatched: List[Dict[str, Any]] = []
+            queued = sorted(
+                (t for t in self.tasks.values() if t["status"] == "queued"),
+                key=lambda x: x.get("priority", 5),
             )
-            self.tasks[task["task_id"]] = signed_task
-            dispatched.append(signed_task)
-        return dispatched
+            for idx, task in enumerate(queued):
+                explicit_target = str(task.get("assigned_to") or "").strip()
+                if explicit_target:
+                    if explicit_target not in self.nodes:
+                        continue
+                    target_nid = explicit_target
+                elif int(task.get("priority", 5)) <= 2 and all_nodes:
+                    target_nid = all_nodes[idx % len(all_nodes)]
+                elif idle_nodes:
+                    target_nid = idle_nodes[idx % len(idle_nodes)]
+                else:
+                    continue
+
+                tok = self._get_node_token(target_nid)
+                signed_task = build_hive_task_delegation(
+                    task_id=task["task_id"],
+                    task_type=task["task_type"],
+                    payload=task["payload"],
+                    assigned_to=target_nid,
+                    priority=task["priority"],
+                    max_runtime_sec=task["max_runtime_sec"],
+                    status="dispatched",
+                    token=tok,
+                )
+                self.tasks[task["task_id"]] = signed_task
+                dispatched.append(signed_task)
+            return dispatched
 
     @staticmethod
     def enqueue_local_command(db_path: str, target_node: str, task_type: str, payload: Optional[Dict[str, Any]] = None) -> int:
@@ -642,26 +1041,60 @@ class FritnetHostHive:
         if not ok:
             return False, msg
         tid = task_envelope["task_id"]
-        if tid not in self.tasks:
-            return False, f"Unknown task_id: {tid}"
-        nid = task_envelope.get("assigned_to", "")
-        if nid and self._get_candidate_node_tokens(nid) and task_envelope.get("signature") and not self._verify_node_token_or_pending(nid, task_envelope):
-            return False, "Invalid task result signature"
+        with self._state_lock:
+            existing = self.tasks.get(tid)
+            if existing is None:
+                return False, f"Unknown task_id: {tid}"
+            nid = task_envelope.get("assigned_to", "")
+            if nid and self._get_candidate_node_tokens(nid) and task_envelope.get("signature") and not self._verify_node_token_or_pending(nid, task_envelope):
+                return False, "Invalid task result signature"
 
-        if task_envelope["status"] == "rejected":
-            # Re-queue so another idle client can pick it up
-            requeued = build_hive_task_delegation(
-                task_id=tid,
-                task_type=task_envelope["task_type"],
-                payload=task_envelope["payload"],
-                priority=task_envelope["priority"],
-                max_runtime_sec=task_envelope["max_runtime_sec"],
-                status="queued",
-            )
-            self.tasks[tid] = requeued
-            return True, f"Task {tid} rejected by {nid}; re-queued"
+            if task_envelope["status"] == "rejected":
+                res_obj = task_envelope.get("result")
+                err_code = res_obj.get("error") if isinstance(res_obj, dict) else None
+                is_targeted = bool(existing.get("assigned_to"))
+                if task_envelope.get("task_type") == "clam_scan" or err_code == "containment_audit_lock" or is_targeted:
+                    self.tasks[tid] = dict(task_envelope)
+                    return True, f"Task {tid} rejected by {nid}; recorded terminal rejection"
+                # Re-queue unassigned pool task so another idle client can pick it up
+                requeued = build_hive_task_delegation(
+                    task_id=tid,
+                    task_type=task_envelope["task_type"],
+                    payload=task_envelope["payload"],
+                    priority=task_envelope["priority"],
+                    max_runtime_sec=task_envelope["max_runtime_sec"],
+                    status="queued",
+                )
+                self.tasks[tid] = requeued
+                return True, f"Task {tid} rejected by {nid}; re-queued"
 
-        self.tasks[tid] = dict(task_envelope)
+            self.tasks[tid] = dict(task_envelope)
+            if task_envelope.get("task_type") == "clam_scan":
+                res = dict(task_envelope.get("result") or {})
+                clam_record = redact_secrets_in_obj({
+                    "node_id": nid or "unknown",
+                    "task_id": tid,
+                    "status": str(res.get("status") or task_envelope.get("status") or "unknown"),
+                    "scanner": str(res.get("scanner") or "unknown"),
+                    "infected": list(res.get("infected") or []),
+                    "quarantined": list(res.get("quarantined") or []),
+                    "scanned_paths": list(res.get("scanned_paths") or (task_envelope.get("payload") or {}).get("paths") or []),
+                    "timestamp": task_envelope.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "epoch": round(time.time(), 3),
+                })
+                if nid and nid in self.nodes:
+                    self.nodes[nid]["last_clam_result"] = clam_record
+                self.peer_clam_results.append(clam_record)
+                if len(self.peer_clam_results) > MAX_RING_ITEMS:
+                    self.peer_clam_results = self.peer_clam_results[-MAX_RING_ITEMS:]
+                if clam_record.get("status") == "infected":
+                    self._record_ledger(
+                        "hive_peer_clam_detection",
+                        "critical",
+                        "PEER_CLAM_INFECTED",
+                        f"Peer {nid} ClamAV scan detected {len(clam_record.get('infected', []))} infected file(s)",
+                        clam_record,
+                    )
         return True, f"Task {tid} recorded with status={task_envelope['status']}"
 
     def run_host_drive_scan(self, network_sentinel: Any) -> Dict[str, Any]:
@@ -728,31 +1161,32 @@ class FritnetHostHive:
         """
         ts = float(now if now is not None else time.time())
         scheduled: List[Dict[str, Any]] = []
-        active_clam_targets = {
-            t.get("assigned_to")
-            for t in self.tasks.values()
-            if t.get("task_type") == "clam_scan" and t.get("status") in ("queued", "dispatched")
-        }
-        for nid, info in self.nodes.items():
-            if nid in active_clam_targets:
-                continue
-            if ts - self._last_node_clam_epoch.get(nid, 0.0) < interval_sec:
-                continue
-            if not self.is_node_idle(info):
-                continue
-            task = self.enqueue_task(
-                "clam_scan",
-                {
-                    "paths": ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"],
-                    "trigger": "idle_scheduled",
-                    "auto_quarantine": True,
-                },
-                priority=6,
-                max_runtime_sec=180,
-                assigned_to=nid,
-            )
-            self._last_node_clam_epoch[nid] = ts
-            scheduled.append(task)
+        with self._state_lock:
+            active_clam_targets = {
+                t.get("assigned_to")
+                for t in self.tasks.values()
+                if t.get("task_type") == "clam_scan" and t.get("status") in ("queued", "dispatched")
+            }
+            for nid, info in list(self.nodes.items()):
+                if nid in active_clam_targets:
+                    continue
+                if ts - self._last_node_clam_epoch.get(nid, 0.0) < interval_sec:
+                    continue
+                if not self.is_node_idle(info):
+                    continue
+                task = self.enqueue_task(
+                    "clam_scan",
+                    {
+                        "paths": ["/tmp", "/var/tmp", "/dev/shm", "~/Downloads"],
+                        "trigger": "idle_scheduled",
+                        "auto_quarantine": True,
+                    },
+                    priority=6,
+                    max_runtime_sec=180,
+                    assigned_to=nid,
+                )
+                self._last_node_clam_epoch[nid] = ts
+                scheduled.append(task)
         return scheduled
 
     def run_host_clam_scan(
@@ -993,7 +1427,8 @@ class FritnetHostHive:
             nonce=nonce,
             issued_at_utc=issued_at_utc,
         )
-        self._enqueue_signed_c2_directive(signed)
+        with self._state_lock:
+            self._enqueue_signed_c2_directive(signed)
         self._record_ledger(
             "hive_c2_directive_issued",
             "high" if action in ("QUARANTINE_NODE", "ENFORCE_POSTURE") else "info",
@@ -1297,36 +1732,39 @@ class FritnetHostHive:
         if signer is None:
             return {"ok": False, "error_code": "C2_KEY_UNCONFIGURED", "error": "Host C2 Ed25519 key not configured"}
 
-        node_entry = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
-        node_entry["last_seen_epoch"] = round(now, 3)
-        node_entry["posture"] = req.posture
-        node_entry["last_c2_poll_utc"] = req.issued_at_utc
+        with self._state_lock:
+            node_entry = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
+            node_entry["last_seen_epoch"] = round(now, 3)
+            node_entry["posture"] = req.posture
+            node_entry["last_c2_poll_utc"] = req.issued_at_utc
 
-        pending_directives: List[Dict[str, Any]] = []
-        expired_ids: List[str] = []
-        for cmd_id, item in list(self.c2_directives.items()):
-            if now > float(item.get("expires_at_epoch", 0.0)):
-                expired_ids.append(cmd_id)
-                continue
-            env = item["directive"]
-            if env.get("target_node_id") not in (nid, "BROADCAST"):
-                continue
-            delivered = self._c2_delivered_to.setdefault(cmd_id, set())
-            if nid in delivered:
-                continue
-            delivered.add(nid)
-            pending_directives.append(dict(env))
-            if env.get("target_node_id") == nid:
-                item["status"] = "dispatched"
+            pending_directives: List[Dict[str, Any]] = []
+            expired_ids: List[str] = []
+            for cmd_id, item in list(self.c2_directives.items()):
+                if now > float(item.get("expires_at_epoch", 0.0)):
+                    expired_ids.append(cmd_id)
+                    continue
+                env = item["directive"]
+                if env.get("target_node_id") not in (nid, "BROADCAST"):
+                    continue
+                delivered = self._c2_delivered_to.setdefault(cmd_id, set())
+                if nid in delivered:
+                    continue
+                delivered.add(nid)
+                pending_directives.append(dict(env))
+                if env.get("target_node_id") == nid:
+                    item["status"] = "dispatched"
 
-        for eid in expired_ids:
-            self.c2_directives.pop(eid, None)
-            self._c2_delivered_to.pop(eid, None)
+            for eid in expired_ids:
+                self.c2_directives.pop(eid, None)
+                self._c2_delivered_to.pop(eid, None)
+
+            host_posture = self.host_posture
 
         hb_ack = signer.sign_heartbeat_ack(
             node_id=nid,
             nonce=req.nonce,
-            host_posture=self.host_posture,
+            host_posture=host_posture,
             ttl_seconds=60,
             issued_at_utc=utc_iso_now(now),
         )
@@ -1548,60 +1986,71 @@ class FritnetHostHive:
 
     def build_hud_snapshot(self) -> Dict[str, Any]:
         """Builds a sanitized zero-touch telemetry snapshot for `FritShield-HUD`."""
-        task_counts = {"queued": 0, "dispatched": 0, "completed": 0, "failed": 0}
-        for t in self.tasks.values():
-            st = t.get("status", "queued")
-            if st in task_counts:
-                task_counts[st] += 1
+        with self._state_lock:
+            task_counts = {"queued": 0, "dispatched": 0, "completed": 0, "failed": 0, "rejected": 0}
+            for t in self.tasks.values():
+                st = t.get("status", "queued")
+                if st in task_counts:
+                    task_counts[st] += 1
 
-        c2_counts = {"queued": 0, "dispatched": 0, "applied": 0, "rejected": 0, "failed": 0}
-        for item in self.c2_directives.values():
-            st = str(item.get("status", "queued"))
-            if st in c2_counts:
-                c2_counts[st] += 1
+            c2_counts = {"queued": 0, "dispatched": 0, "applied": 0, "rejected": 0, "failed": 0}
+            for item in self.c2_directives.values():
+                st = str(item.get("status", "queued"))
+                if st in c2_counts:
+                    c2_counts[st] += 1
 
-        node_postures = {
-            nid: info.get("posture", "NORMAL")
-            for nid, info in self.nodes.items()
-        }
+            node_postures = {
+                nid: info.get("posture", "NORMAL")
+                for nid, info in self.nodes.items()
+            }
 
-        snapshot = {
-            "schema_version": HIVE_SCHEMA_VERSION,
-            "collected_at": round(time.time(), 3),
-            "host": self.hostname,
-            "posture": {
-                "host_posture": self.host_posture,
-                "node_postures": node_postures,
-                "active_quorum_breach_nodes": len(self._quorum_breach_reports),
-            },
-            "rule_version": self.rule_version,
-            "connected_nodes": list(self.nodes.values()),
-            "node_count": len(self.nodes),
-            "correlation_alerts": self.correlation_alerts[-20:],
-            "recent_broadcasts": [
-                {
-                    "broadcast_id": b.get("broadcast_id"),
-                    "rule_version": b.get("rule_version"),
-                    "reason": b.get("reason"),
-                    "timestamp": b.get("timestamp"),
-                    "hashes_count": len(b.get("suspicious_hashes", [])),
-                    "indicators_count": len(b.get("blocked_indicators", [])),
-                }
-                for b in self.rule_broadcasts[-10:]
-            ],
-            "delegation_queue": task_counts,
-            "c2_directives": {
-                "counts": c2_counts,
-                "recent_acks": self.c2_acks[-10:],
-                "forensic_alerts_count": len(self.c2_forensic_alerts),
-            },
-            "website_sentinel": self.website_sentinel_feed,
-            "host_drives": self.host_drives_summary,
-            "clam_scan": self.clam_scan_summary,
-            "cloud_escalations": self.cloud_escalations[-10:],
-            "remote_targets": self.remote_targets_feed,
-            "ledger_tip": self.ledger.get_tip_checkpoint() if self.ledger else None,
-        }
+            connected_nodes: List[Dict[str, Any]] = []
+            for info in self.nodes.values():
+                item = dict(info)
+                item.setdefault("ai_report", None)
+                item.setdefault("host_ai_advisory", None)
+                item.setdefault("last_clam_result", None)
+                connected_nodes.append(item)
+
+            snapshot = {
+                "schema_version": HIVE_SCHEMA_VERSION,
+                "collected_at": round(time.time(), 3),
+                "host": self.hostname,
+                "posture": {
+                    "host_posture": self.host_posture,
+                    "node_postures": node_postures,
+                    "active_quorum_breach_nodes": len(self._quorum_breach_reports),
+                },
+                "rule_version": self.rule_version,
+                "connected_nodes": connected_nodes,
+                "node_count": len(connected_nodes),
+                "correlation_alerts": self.correlation_alerts[-20:],
+                "ai_advisories": self.ai_advisories[-20:],
+                "peer_clam_results": self.peer_clam_results[-20:],
+                "recent_broadcasts": [
+                    {
+                        "broadcast_id": b.get("broadcast_id"),
+                        "rule_version": b.get("rule_version"),
+                        "reason": b.get("reason"),
+                        "timestamp": b.get("timestamp"),
+                        "hashes_count": len(b.get("suspicious_hashes", [])),
+                        "indicators_count": len(b.get("blocked_indicators", [])),
+                    }
+                    for b in self.rule_broadcasts[-10:]
+                ],
+                "delegation_queue": task_counts,
+                "c2_directives": {
+                    "counts": c2_counts,
+                    "recent_acks": self.c2_acks[-10:],
+                    "forensic_alerts_count": len(self.c2_forensic_alerts),
+                },
+                "website_sentinel": self.website_sentinel_feed,
+                "host_drives": self.host_drives_summary,
+                "clam_scan": self.clam_scan_summary,
+                "cloud_escalations": self.cloud_escalations[-10:],
+                "remote_targets": self.remote_targets_feed,
+                "ledger_tip": self.ledger.get_tip_checkpoint() if self.ledger else None,
+            }
         return redact_secrets_in_obj(snapshot)
 
     def export_hud_snapshot(self, snapshot_path: Optional[str] = None) -> str:

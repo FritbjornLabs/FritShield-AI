@@ -246,7 +246,16 @@ def main() -> int:
                 if (now - last_host_clam >= 3600.0) and hive.is_host_idle():
                     last_host_clam = now
                     clam_res = hive.run_host_clam_scan(["/tmp", "/var/tmp", "/dev/shm"])
-                    print(f"[fritnet-host-hive] [CLAM] status={clam_res.get('status')} infected={len(clam_res.get('infected', []))}", flush=True)
+                    c_status = str(clam_res.get("status") or "unknown").replace("\n", " ")
+                    c_scanner = str(clam_res.get("scanner") or "unknown").replace("\n", " ")
+                    c_infected = len(clam_res.get("infected") or [])
+                    c_quarantined = len(clam_res.get("quarantined") or [])
+                    c_paths = ",".join(str(p) for p in (clam_res.get("scanned_paths") or ["/tmp", "/var/tmp", "/dev/shm"])[:8]) or "none"
+                    print(
+                        f"[fritnet-host-hive] [CLAM_RESULT] node=host status={c_status} "
+                        f"scanner={c_scanner} infected={c_infected} quarantined={c_quarantined} paths={c_paths}",
+                        flush=True,
+                    )
                 ws_state = REPO_ROOT / "website-sentinel-agent" / "audit_state.json"
                 if ws_state.is_file():
                     try:

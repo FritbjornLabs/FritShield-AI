@@ -233,5 +233,27 @@
   ],
   "drills": [
     "drills/linux_triage_drills.json"
+  ],
+  "workstation_skills": [
+    {
+      "id": "telemetry_triage",
+      "file": "workstation_skills/telemetry_triage/SKILL.md",
+      "approx_tokens_tier1": 57
+    },
+    {
+      "id": "threat_indicators",
+      "file": "workstation_skills/threat_indicators/SKILL.md",
+      "approx_tokens_tier1": 49
+    },
+    {
+      "id": "service_health",
+      "file": "workstation_skills/service_health/SKILL.md",
+      "approx_tokens_tier1": 42
+    },
+    {
+      "id": "containment_criteria",
+      "file": "workstation_skills/containment_criteria/SKILL.md",
+      "approx_tokens_tier1": 48
+    }
   ]
 }

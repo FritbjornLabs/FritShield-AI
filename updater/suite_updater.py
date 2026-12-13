@@ -249,12 +249,22 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             with open("/opt/sentinel-healer/VERSION", "w", encoding="utf-8") as vf:
                 vf.write(ver_res.stdout.strip() + "\n")
             os.chmod("/opt/sentinel-healer/VERSION", 0o644)
-        for sub_pkg in ("sentinel_modules", "client", "updater"):
+        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank"):
             src_dir = os.path.join(repo_path, sub_pkg)
             dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
             if os.path.isdir(src_dir):
                 shutil.rmtree(dst_dir, ignore_errors=True)
                 shutil.copytree(src_dir, dst_dir)
+                os.chmod(dst_dir, 0o755)
+                for walk_root, dir_names, file_names in os.walk(dst_dir):
+                    for dname in dir_names:
+                        dp = os.path.join(walk_root, dname)
+                        if not os.path.islink(dp):
+                            os.chmod(dp, 0o755)
+                    for fname in file_names:
+                        fp = os.path.join(walk_root, fname)
+                        if os.path.isfile(fp) and not os.path.islink(fp):
+                            os.chmod(fp, 0o644)
 
         installer_triggers = ("install-client.sh", "install.sh", "systemd/", "requirements.txt")
         needs_installer = any(
