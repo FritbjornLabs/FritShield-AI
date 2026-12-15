@@ -243,6 +243,10 @@ class FritnetHiveServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                self.request.settimeout(30.0)
+                super().setup()
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
@@ -252,8 +256,10 @@ class FritnetHiveServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
+                self.close_connection = True
 
             def _read_json(self) -> Optional[Dict[str, Any]]:
                 try:
@@ -374,12 +380,14 @@ class FritnetHiveServer:
                     if not hive._verify_node_token_or_pending(nid, body):
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
                         return
-                    hive.dispatch_pending_tasks()
-                    assigned = [
-                        t for t in hive.tasks.values()
-                        if t.get("status") == "dispatched" and t.get("assigned_to") == nid
-                    ]
-                    hive.export_hud_snapshot()
+                    dispatched = hive.dispatch_pending_tasks()
+                    with hive._state_lock:
+                        assigned = [
+                            dict(t) for t in hive.tasks.values()
+                            if t.get("status") == "dispatched" and t.get("assigned_to") == nid
+                        ]
+                    if dispatched:
+                        hive.export_hud_snapshot()
                     self._send_json(HTTPStatus.OK, {"ok": True, "tasks": assigned})
                     return
 
@@ -586,7 +594,7 @@ def run_client_sync_cycle(
     client: FritnetClientAI,
     host_url: str,
     raw_events: Optional[List[Dict[str, Any]]] = None,
-    timeout: int = 10,
+    timeout: int = 30,
     escalate_to_host: bool = True,
     outbox: Any = None,
 ) -> Dict[str, Any]:
@@ -619,6 +627,9 @@ def run_client_sync_cycle(
                     eff_outbox.mark_failed(did)
             except Exception:
                 eff_outbox.mark_failed(did)
+                # Abort remaining queued digests this cycle on transport/timeout errors
+                # to prevent sequential outbox storms piling up on the Host.
+                break
     elif client.c2_dispatcher is not None:
         try:
             handshake_resp = _post_hive_json(f"{base}/hive/v1/handshake", digest, timeout=timeout)

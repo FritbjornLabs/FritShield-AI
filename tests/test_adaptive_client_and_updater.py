@@ -292,6 +292,111 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         ok_sub, _ = hive.submit_task_result(completed)
         self.assertTrue(ok_sub)
 
+    def test_outbox_flush_aborts_on_transport_timeout(self) -> None:
+        from unittest.mock import patch
+
+        outbox = OutboxStore(str(self.root / "storm_outbox.db"))
+        client = FritnetClientAI(
+            node_id="ws-storm",
+            token="a" * 64,
+            resource_reader=lambda: {"cpu_percent": 15.0, "ram_percent": 30.0, "gpu_available": False},
+            network_reader=lambda: {
+                "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                "active_sockets_summary": {"listening": 1, "established": 0, "external_established": 0},
+            },
+            service_reader=lambda: {"ufw.service": "active"},
+            ollama_requester=lambda *a: (_ for _ in ()).throw(ConnectionError("offline")),
+        )
+        # Seed 4 already-due digests in outbox
+        for _ in range(4):
+            outbox.enqueue(client.prepare_connection_handshake())
+        with outbox._connect() as conn:
+            conn.execute("UPDATE outbox SET next_retry_epoch = 0.0")
+            conn.commit()
+
+        calls = []
+
+        def _fake_post(url, payload, timeout=30):
+            calls.append((url, timeout))
+            raise socket.timeout("timed out")
+
+        with patch("sentinel_modules.fritnet_transport._post_hive_json", side_effect=_fake_post):
+            res = run_client_sync_cycle(client, "http://127.0.0.1:8790", outbox=outbox)
+
+        self.assertFalse(res["ok"])
+        handshake_calls = [c for c in calls if c[0].endswith("/hive/v1/handshake")]
+        self.assertEqual(len(handshake_calls), 1, f"Expected immediate break on timeout, got {len(handshake_calls)} calls")
+        self.assertGreaterEqual(handshake_calls[0][1], 25)
+
+    def test_hud_snapshot_caches_ledger_tip_and_releases_state_lock(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        ledger = ForensicLedger(str(self.root / "cache_ledger.jsonl"))
+        ledger.append("test", "info", "unit", "CODE", "entry 1", {})
+        hive = FritnetHostHive(ledger=ledger, token_dir=str(self.root / "toks"), snapshot_path=str(self.root / "snap.json"))
+
+        lock_held_from_other_thread = []
+        orig_tip = ledger.get_tip_checkpoint
+        tip_calls = []
+
+        def _wrapped_tip():
+            tip_calls.append(1)
+            # Probe from another thread: if _state_lock is still held, non-blocking acquire returns False
+            acquired_holder = []
+
+            def _probe():
+                got = hive._state_lock.acquire(blocking=False)
+                acquired_holder.append(got)
+                if got:
+                    hive._state_lock.release()
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=2)
+            lock_held_from_other_thread.append(not acquired_holder[0])
+            return orig_tip()
+
+        with patch.object(ledger, "get_tip_checkpoint", side_effect=_wrapped_tip):
+            snap1 = hive.build_hud_snapshot()
+            snap2 = hive.build_hud_snapshot()
+            self.assertEqual(len(tip_calls), 1)
+            self.assertEqual(lock_held_from_other_thread, [False])
+            self.assertTrue(snap1["ledger_tip"]["valid"])
+            self.assertEqual(snap1["ledger_tip"]["seq"], snap2["ledger_tip"]["seq"])
+
+            # After a new ledger entry, stat changes and cache refreshes automatically
+            ledger.append("test", "info", "unit", "CODE2", "entry 2", {})
+            snap3 = hive.build_hud_snapshot()
+            self.assertEqual(len(tip_calls), 2)
+            self.assertEqual(snap3["ledger_tip"]["seq"], 2)
+
+    def test_updater_run_git_drops_privileges_to_repo_owner_when_root(self) -> None:
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        from updater.suite_updater import _run_git, _repo_owner_name
+
+        repo_dir = self.root / "owned_repo"
+        repo_dir.mkdir()
+        owner = _repo_owner_name(str(repo_dir))
+        self.assertTrue(owner)
+
+        captured_kwargs = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured_kwargs.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout="abc1234\n", stderr="")
+
+        with patch("updater.suite_updater.os.geteuid", return_value=0), \
+             patch("updater.suite_updater.os.getuid", return_value=0), \
+             patch("updater.suite_updater.subprocess.run", side_effect=_fake_run):
+            res = _run_git(str(repo_dir), ["rev-parse", "--short", "HEAD"])
+
+        self.assertEqual(res.returncode, 0)
+        if owner != "root":
+            self.assertEqual(captured_kwargs.get("user"), owner)
+
 
 if __name__ == "__main__":
     unittest.main()

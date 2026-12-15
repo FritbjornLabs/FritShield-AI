@@ -117,11 +117,30 @@ def load_repos_manifest(manifest_path: str = DEFAULT_REPOS_MANIFEST) -> List[Dic
 
 
 def _run_git(repo_path: str, args: List[str], timeout: int = GIT_FETCH_TIMEOUT_SEC) -> subprocess.CompletedProcess:
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+    }
+    if os.geteuid() == 0:
+        owner = _repo_owner_name(repo_path)
+        if owner and owner != "root":
+            try:
+                import pwd
+                pw = pwd.getpwnam(owner)
+                if pw.pw_uid != os.getuid():
+                    run_kwargs["user"] = owner
+                    run_kwargs["group"] = pw.pw_gid
+                    env = dict(os.environ)
+                    env["HOME"] = pw.pw_dir
+                    env["USER"] = owner
+                    env["LOGNAME"] = owner
+                    run_kwargs["env"] = env
+            except Exception:
+                pass
     return subprocess.run(
         ["git", "-c", f"safe.directory={repo_path}", "-C", repo_path, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
+        **run_kwargs,
     )
 
 
