@@ -56,3 +56,20 @@ Maintain our own narrowly focused, security-hardened local language model family
 4. **Hard Promotion Gates & Shadow-Mode Rollout**
    - Every candidate checkpoint must pass 100% of `linux_triage_drills.json`, zero validator-blocked hallucinations, zero unsafe command emissions, and a minimum `ollama_vs_deterministic_agreement` threshold.
    - Run new checkpoints in shadow/comparison mode before promoting them to active triage, with pinned previous GGUF versions for instant rollback.
+
+---
+
+## 4. Unified All-in-One Host Packaging (Bundled SSH, USBGuard & Local AI)
+**Status:** Future Exploration (Packaging & Turnkey Architecture — Not Active Yet)  
+**Builds on:** `install.sh`, `bootstrap.sh`, `fritshield-net`, `sentinel-console`, and Section 3 (Custom Local LM).
+
+### Vision
+Eliminate fragmented, modular multi-step installations in favor of a **single, turnkey FritShield Host package/installer** so a fresh Linux machine (or disaster recovery rebuild) comes up completely armed in one predictable pass—without missing-service drift or manual glue work.
+
+### Key Components to Package Together
+1. **Managed SSH Service (`openssh-server` Bastion)**
+   - Package and configure hardened SSH directly as a first-class Host component (key-only authentication, LAN/VPN-scoped UFW rules, golden-master vaulting of `/etc/ssh/sshd_config`, and peer hive key/tunnel management).
+2. **Safe Turnkey USBGuard Service (`usbguard`)**
+   - Package USBGuard with a mandatory **lockout-safe bootstrap flow**: automatically snapshot and allow currently connected keyboard, mouse, and internal motherboard hubs (`generate-policy` without brittle `via-port` drift) before enabling enforcement, synchronized with `sentinel_config.json` (`allowed_usb_ids`).
+3. **Unified Suite + Local AI Bundle**
+   - Coordinate Host daemon (`sentinel-healer`), FritNet Hive (`fritnet-host-hive`), Website Sentinel timer, FritShield HUD + root bridge, ClamAV, Tailscale/overlay networking, and our packaged local AI runtime/model into a single cohesive release and recovery workflow.
