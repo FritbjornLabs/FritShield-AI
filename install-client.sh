@@ -192,6 +192,11 @@ if [ -f "$TOKEN_FILE" ] && [ ! -L "$TOKEN_FILE" ]; then
     chown fritshield:fritshield "$TOKEN_FILE"
     chmod 600 "$TOKEN_FILE"
 fi
+# Re-enforce fritshield ownership on /var/lib/fritshield after optional root --pair run
+# (pairing initializes nonce_ledger.db, posture_state.json, last_host.json, etc.)
+chown -R fritshield:fritshield /var/lib/fritshield
+chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
+chown fritshield:fritshield /run/fritshield
 if [ -f /etc/fritshield/host_pubkey.ed25519 ] && [ ! -L /etc/fritshield/host_pubkey.ed25519 ]; then
     chown root:fritshield /etc/fritshield/host_pubkey.ed25519
     chmod 644 /etc/fritshield/host_pubkey.ed25519
@@ -317,6 +322,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable fritnet-client-ai.service
+systemctl reset-failed fritnet-client-ai.service >/dev/null 2>&1 || true
 systemctl restart fritnet-client-ai.service
 if [ -f /etc/systemd/system/fritshield-updater.service ]; then
     systemctl enable fritshield-updater.service

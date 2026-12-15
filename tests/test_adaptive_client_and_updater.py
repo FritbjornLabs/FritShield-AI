@@ -603,6 +603,82 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertIn("boom install failed", res_err["repos"][0]["error"])
         self.assertTrue(any(kw.get("urgency") == "critical" for _, _, kw in notifs))
 
+    def test_ensure_fritshield_state_ownership_chowns_non_symlinks(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from fritnet_hive import ensure_fritshield_state_ownership
+
+        state_dir = self.root / "var_lib_fritshield"
+        etc_dir = self.root / "etc_fritshield"
+        run_dir = self.root / "run_fritshield"
+        (state_dir / "quarantine").mkdir(parents=True)
+        etc_dir.mkdir(parents=True)
+        run_dir.mkdir(parents=True)
+
+        nonce_db = state_dir / "nonce_ledger.db"
+        nonce_wal = state_dir / "nonce_ledger.db-wal"
+        tok_file = state_dir / "node.token"
+        pub_file = etc_dir / "host_pubkey.ed25519"
+        symlink_file = state_dir / "evil_link"
+        nonce_db.write_bytes(b"sqlite")
+        nonce_wal.write_bytes(b"wal")
+        tok_file.write_text("a" * 64 + "\n", encoding="utf-8")
+        pub_file.write_text("-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----\n", encoding="utf-8")
+        symlink_file.symlink_to(pub_file)
+
+        chowned: list[tuple[str, int, int]] = []
+
+        def _fake_chown(path: str, uid: int, gid: int) -> None:
+            chowned.append((os.path.abspath(path), uid, gid))
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("pwd.getpwnam", return_value=SimpleNamespace(pw_uid=995)),
+            mock.patch("grp.getgrnam", return_value=SimpleNamespace(gr_gid=981)),
+            mock.patch("os.chown", side_effect=_fake_chown),
+        ):
+            ok = ensure_fritshield_state_ownership(
+                state_dir=str(state_dir),
+                etc_dir=str(etc_dir),
+                run_dir=str(run_dir),
+                token_path=str(tok_file),
+                pubkey_path=str(pub_file),
+            )
+        self.assertTrue(ok)
+        chowned_map = {p: (u, g) for p, u, g in chowned}
+        self.assertEqual(chowned_map.get(str(nonce_db)), (995, 981))
+        self.assertEqual(chowned_map.get(str(nonce_wal)), (995, 981))
+        self.assertEqual(chowned_map.get(str(tok_file)), (995, 981))
+        self.assertEqual(chowned_map.get(str(pub_file)), (0, 981))
+        self.assertNotIn(str(symlink_file), chowned_map)
+        self.assertEqual(os.stat(tok_file).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(pub_file).st_mode & 0o777, 0o644)
+
+    def test_service_restarter_revives_failed_enabled_unit(self) -> None:
+        from unittest import mock
+        from updater.suite_updater import _default_service_restarter
+
+        calls: list[list[str]] = []
+
+        def _fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            if cmd[:2] == ["systemctl", "is-failed"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["systemctl", "is-enabled"]:
+                return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("updater.suite_updater.subprocess.run", side_effect=_fake_run),
+        ):
+            _default_service_restarter(["fritnet-client-ai.service"])
+
+        self.assertIn(["systemctl", "reset-failed", "fritnet-client-ai.service"], calls)
+        self.assertIn(["systemctl", "restart", "fritnet-client-ai.service"], calls)
+        self.assertNotIn(["systemctl", "try-restart", "fritnet-client-ai.service"], calls)
+
 
 if __name__ == "__main__":
     unittest.main()

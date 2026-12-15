@@ -69,6 +69,88 @@ from sentinel_modules.nftables_containment import (
 )
 
 
+def ensure_fritshield_state_ownership(
+    *,
+    state_dir: str = "/var/lib/fritshield",
+    etc_dir: str = "/etc/fritshield",
+    run_dir: str = "/run/fritshield",
+    token_path: str = "",
+    pubkey_path: str = "",
+) -> bool:
+    """
+    When root runs one-shot client CLI commands (e.g. `fritnet_hive.py client --once --pair`),
+    ensure files created under `/var/lib/fritshield`, `/run/fritshield`, and `/etc/fritshield`
+    remain owned by the unprivileged `fritshield` service account so `fritnet-client-ai.service`
+    can open SQLite WAL ledgers (`nonce_ledger.db`, `outbox.db`) and state files.
+    """
+    if getattr(os, "geteuid", lambda: 1)() != 0:
+        return False
+    try:
+        import grp
+        import pwd
+
+        uid = pwd.getpwnam("fritshield").pw_uid
+        gid = grp.getgrnam("fritshield").gr_gid
+    except Exception:
+        return False
+
+    def _safe_chown(path: str, owner_uid: int, owner_gid: int) -> None:
+        try:
+            if path and os.path.lexists(path) and not os.path.islink(path):
+                os.chown(path, owner_uid, owner_gid)
+        except OSError:
+            pass
+
+    if state_dir and os.path.isdir(state_dir) and not os.path.islink(state_dir):
+        _safe_chown(state_dir, uid, gid)
+        try:
+            os.chmod(state_dir, 0o700)
+        except OSError:
+            pass
+        for root_dir, dirnames, filenames in os.walk(state_dir, followlinks=False):
+            for dname in dirnames:
+                _safe_chown(os.path.join(root_dir, dname), uid, gid)
+            for fname in filenames:
+                _safe_chown(os.path.join(root_dir, fname), uid, gid)
+
+    if run_dir and os.path.isdir(run_dir) and not os.path.islink(run_dir):
+        _safe_chown(run_dir, uid, gid)
+        try:
+            for entry in os.listdir(run_dir):
+                _safe_chown(os.path.join(run_dir, entry), uid, gid)
+        except OSError:
+            pass
+
+    if token_path and os.path.isfile(token_path) and not os.path.islink(token_path):
+        abs_tok = os.path.abspath(token_path)
+        abs_state = os.path.abspath(state_dir) if state_dir else ""
+        if abs_state and (abs_tok == abs_state or abs_tok.startswith(abs_state + os.sep)):
+            _safe_chown(abs_tok, uid, gid)
+            try:
+                os.chmod(abs_tok, 0o600)
+            except OSError:
+                pass
+
+    if etc_dir and os.path.isdir(etc_dir) and not os.path.islink(etc_dir):
+        _safe_chown(etc_dir, 0, gid)
+        try:
+            os.chmod(etc_dir, 0o750)
+        except OSError:
+            pass
+
+    if pubkey_path and os.path.isfile(pubkey_path) and not os.path.islink(pubkey_path):
+        abs_pub = os.path.abspath(pubkey_path)
+        abs_etc = os.path.abspath(etc_dir) if etc_dir else ""
+        if abs_etc and (abs_pub == abs_etc or abs_pub.startswith(abs_etc + os.sep)):
+            _safe_chown(abs_pub, 0, gid)
+            try:
+                os.chmod(abs_pub, 0o644)
+            except OSError:
+                pass
+
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fritnet Two-Tier Native AI Hive CLI")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -326,6 +408,18 @@ def main() -> int:
         return 0
 
     if args.mode == "client":
+        try:
+            return _run_client_mode(args)
+        finally:
+            ensure_fritshield_state_ownership(
+                token_path=args.token_path,
+                pubkey_path=args.host_pubkey,
+            )
+
+    return 1
+
+
+def _run_client_mode(args: argparse.Namespace) -> int:
         outbox = OutboxStore(args.outbox_db)
         c2_dispatcher = None
         state_machine = None
@@ -561,8 +655,6 @@ def main() -> int:
                 break
             time.sleep(max(5, args.interval))
         return 0
-
-    return 1
 
 
 if __name__ == "__main__":

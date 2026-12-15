@@ -660,6 +660,15 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 else:
                     os.unlink(sud_tmp)
                     raise RuntimeError("Invalid sudoers syntax in config/sudoers.d/fritshield-c2")
+            # Self-heal /var/lib/fritshield ownership if a prior root CLI command created state files
+            try:
+                from fritnet_hive import ensure_fritshield_state_ownership
+                ensure_fritshield_state_ownership(
+                    token_path="/var/lib/fritshield/node.token",
+                    pubkey_path="/etc/fritshield/host_pubkey.ed25519",
+                )
+            except Exception:
+                pass
 
         ver_res = _run_git(repo_path, ["rev-parse", "--short", "HEAD"], timeout=5)
         if ver_res.returncode == 0 and ver_res.stdout.strip():
@@ -804,7 +813,15 @@ def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
             if owner:
                 _restart_user_unit(owner, unit)
             continue
-        res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
+        # Revive enabled units stuck in `failed` state (e.g. after StartLimitBurst) while
+        # leaving intentionally stopped/paused units untouched via `try-restart`.
+        is_failed = subprocess.run(["systemctl", "is-failed", "--quiet", unit], capture_output=True, timeout=10).returncode == 0
+        is_enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", unit], capture_output=True, timeout=10).returncode == 0
+        if is_failed and is_enabled:
+            subprocess.run(["systemctl", "reset-failed", unit], capture_output=True, timeout=15)
+            res = subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=15)
+        else:
+            res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
         if res.returncode != 0 and owner:
             _restart_user_unit(owner, unit)
 
