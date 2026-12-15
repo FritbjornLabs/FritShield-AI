@@ -292,6 +292,7 @@ class CollectiveBreachStateMachine:
         quorum_checker: Optional[Callable[..., Any]] = None,
         verifier: Optional[WorkstationC2Verifier] = None,
         elevate_on_missed_heartbeat: bool = True,
+        deadman_contain_on_missed_heartbeat: bool = True,
         heartbeat_interval_sec: float = 30.0,
         deadman_missed_heartbeats: int = 3,
         invalid_sig_threshold: int = 5,
@@ -322,6 +323,7 @@ class CollectiveBreachStateMachine:
         self.verifier = verifier
 
         self.elevate_on_missed_heartbeat = bool(elevate_on_missed_heartbeat)
+        self.deadman_contain_on_missed_heartbeat = bool(deadman_contain_on_missed_heartbeat)
         self.heartbeat_interval_sec = float(heartbeat_interval_sec)
         self.deadman_missed_heartbeats = int(deadman_missed_heartbeats)
         self.invalid_sig_threshold = int(invalid_sig_threshold)
@@ -697,6 +699,18 @@ class CollectiveBreachStateMachine:
             self._missed_heartbeats = 0
             self._last_auth_heartbeat_epoch = ts
             self._updated_at_utc = utc_iso_now(ts)
+            if (
+                self._posture == NodePosture.ELEVATED
+                and self._trigger_source in ("missed_heartbeat", "deadman_switch_elevated")
+            ):
+                self._posture = NodePosture.NORMAL
+                self._reason = "Authenticated Hive Host heartbeat restored"
+                self._trigger_source = ""
+                if self.ai_lock_callback is not None:
+                    try:
+                        self.ai_lock_callback(False, self._reason)
+                    except Exception:
+                        pass
             self._persist_state(allow_symlink_skip=True)
             return {
                 "ok": True,
@@ -733,14 +747,50 @@ class CollectiveBreachStateMachine:
                 }
 
             if self._missed_heartbeats >= self.deadman_missed_heartbeats:
-                if self._posture == NodePosture.ELEVATED or self.elevate_on_missed_heartbeat:
-                    return self._enter_containment(
-                        reason=f"Dead-man's switch triggered after {self._missed_heartbeats} missed authenticated heartbeats",
-                        trigger_source="deadman_switch",
-                        arm_rollback=False,
-                        evidence={"missed_heartbeats": self._missed_heartbeats},
-                        now=ts,
+                if self.deadman_contain_on_missed_heartbeat:
+                    if self._posture == NodePosture.ELEVATED or self.elevate_on_missed_heartbeat:
+                        return self._enter_containment(
+                            reason=f"Dead-man's switch triggered after {self._missed_heartbeats} missed authenticated heartbeats",
+                            trigger_source="deadman_switch",
+                            arm_rollback=False,
+                            evidence={"missed_heartbeats": self._missed_heartbeats},
+                            now=ts,
+                        )
+                elif self.elevate_on_missed_heartbeat:
+                    already_elevated = (
+                        self._posture == NodePosture.ELEVATED
+                        and self._trigger_source == "deadman_switch_elevated"
                     )
+                    self._posture = NodePosture.ELEVATED
+                    self._reason = (
+                        f"Host unreachable after {self._missed_heartbeats} missed heartbeats "
+                        "(laptop-safe ELEVATED audit_lock; nftables drop-all reserved for cryptographic/tamper triggers)"
+                    )
+                    self._trigger_source = "deadman_switch_elevated"
+                    if self.ai_lock_callback is not None:
+                        try:
+                            self.ai_lock_callback(True, self._reason)
+                        except Exception:
+                            pass
+                    self._persist_state(allow_symlink_skip=True)
+                    if not already_elevated:
+                        self._record_forensic(
+                            "posture_elevated_deadman_laptop",
+                            {
+                                "node_id": self.node_id,
+                                "missed_heartbeats": self._missed_heartbeats,
+                                "reason": self._reason,
+                            },
+                            severity="medium",
+                            priority=2,
+                        )
+                    return {
+                        "ok": True,
+                        "posture": self._posture.value,
+                        "missed_heartbeats": self._missed_heartbeats,
+                        "trigger_source": self._trigger_source,
+                        "audit_lock": True,
+                    }
 
             if self._posture == NodePosture.NORMAL and self.elevate_on_missed_heartbeat:
                 self._posture = NodePosture.ELEVATED

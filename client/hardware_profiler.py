@@ -203,9 +203,8 @@ def detect_hardware_profile(
         selected_tier = 3
     elif cores >= 4 and total_gb >= 7.0:
         selected_tier = 2
-    elif cores >= 2 and total_gb >= 3.0:
-        selected_tier = 1
     else:
+        # Low-resource laptops (<8 GB RAM or <4 cores) default to Tier 0 (deterministic_only + Host-delegated gemma4-smart)
         selected_tier = 0
 
     return build_tier_profile(
@@ -272,12 +271,21 @@ def write_ollama_systemd_dropin(
 
     threads = max(1, int(profile.get("num_threads") or 1))
     keep_alive = str(profile.get("keep_alive") or "90s")
+    tier_num = int(profile.get("tier", 1))
+    if tier_num <= 1:
+        mem_high, mem_max = "1G", "1536M"
+    elif tier_num == 2:
+        mem_high, mem_max = "3G", "4G"
+    else:
+        mem_high, mem_max = "6G", "8G"
     content = (
         "# Managed by Fritnet Hardware Profiler — do not edit manually\n"
         "[Service]\n"
         f"Environment=\"OLLAMA_NUM_THREADS={threads}\"\n"
         "Environment=\"OLLAMA_MAX_LOADED_MODELS=1\"\n"
         f"Environment=\"OLLAMA_KEEP_ALIVE={keep_alive}\"\n"
+        f"MemoryHigh={mem_high}\n"
+        f"MemoryMax={mem_max}\n"
     )
     tmp_path = f"{dropin_path}.tmp.{os.getpid()}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)

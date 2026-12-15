@@ -34,8 +34,11 @@ from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in
 DEFAULT_REPOS_MANIFEST = "/etc/fritnet/update_repos.json"
 DEFAULT_UPDATER_CONF = "/etc/fritnet/updater.conf"
 DEFAULT_UPDATER_STATUS_PATH = "/run/sentinel-healer/updater_status.json"
+DEFAULT_NOTIFY_STATE_PATH = "/run/sentinel-healer/updater_notify_state.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
+DEFAULT_NOTIFY_COOLDOWN_SEC = 21600  # 6 hours per repo+error state
 GIT_FETCH_TIMEOUT_SEC = 30
+SELF_RESTART_TRIGGERS = ("updater/", "systemd/fritshield-updater.service")
 
 
 def discover_default_repos(home_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -144,6 +147,144 @@ def _run_git(repo_path: str, args: List[str], timeout: int = GIT_FETCH_TIMEOUT_S
     )
 
 
+def _record_ledger_event(
+    ledger: Optional[ForensicLedger],
+    *,
+    event_type: str,
+    severity: str,
+    code: str,
+    description: str,
+    metadata: Dict[str, Any],
+) -> None:
+    if ledger is None:
+        return
+    try:
+        ledger.append(
+            event_type=event_type,
+            severity=severity,
+            component="fritshield-updater",
+            code=code,
+            description=description,
+            metadata=metadata,
+        )
+    except Exception:
+        pass
+
+
+def _is_self_restart_needed(repo_name: str, changed_files: List[str]) -> bool:
+    if repo_name != "sentinel-stack":
+        return False
+    return any(
+        cf == trig or cf.startswith(trig)
+        for cf in changed_files
+        for trig in SELF_RESTART_TRIGGERS
+    )
+
+
+def notify_desktop_sessions(
+    title: str,
+    body: str,
+    *,
+    urgency: str = "normal",
+    cooldown_key: Optional[str] = None,
+    cooldown_sec: int = DEFAULT_NOTIFY_COOLDOWN_SEC,
+    state_path: str = DEFAULT_NOTIFY_STATE_PATH,
+) -> int:
+    """
+    Dispatches a desktop notification (`notify-send`) to active logged-in desktop
+    user sessions (`/run/user/<uid>/bus`) by dropping UID/GID (works under
+    `NoNewPrivileges=true` without `pkexec`). Cooldown-throttles repeated alerts.
+    Returns number of user sessions notified.
+    """
+    import shutil
+
+    notify_bin = shutil.which("notify-send")
+    if not notify_bin:
+        return 0
+
+    now = time.time()
+    notify_state: Dict[str, float] = {}
+    if cooldown_key and os.path.isfile(state_path) and not os.path.islink(state_path):
+        try:
+            with open(state_path, "r", encoding="utf-8") as sf:
+                loaded = json.load(sf)
+            if isinstance(loaded, dict):
+                notify_state = {str(k): float(v) for k, v in loaded.items()}
+        except Exception:
+            notify_state = {}
+        last_sent = notify_state.get(cooldown_key, 0.0)
+        if cooldown_sec > 0 and (now - last_sent) < cooldown_sec:
+            return 0
+
+    sent = 0
+    if not os.path.isdir("/run/user"):
+        return 0
+    try:
+        import pwd
+    except ImportError:
+        return 0
+
+    for entry in sorted(os.listdir("/run/user")):
+        if not entry.isdigit():
+            continue
+        uid = int(entry)
+        if uid < 1000:
+            continue
+        bus_sock = f"/run/user/{uid}/bus"
+        if not os.path.exists(bus_sock):
+            continue
+        try:
+            pw = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        env = {
+            "HOME": pw.pw_dir,
+            "USER": pw.pw_name,
+            "LOGNAME": pw.pw_name,
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_sock}",
+        }
+        # Discover Wayland or X11 display if present
+        wayland_socks = [
+            fn for fn in os.listdir(f"/run/user/{uid}")
+            if fn.startswith("wayland-") and not fn.endswith(".lock")
+        ]
+        if wayland_socks:
+            env["WAYLAND_DISPLAY"] = sorted(wayland_socks)[0]
+        env["DISPLAY"] = ":0"
+        run_kwargs: Dict[str, Any] = {
+            "env": env,
+            "capture_output": True,
+            "timeout": 5,
+        }
+        if os.geteuid() == 0:
+            run_kwargs["user"] = pw.pw_uid
+            run_kwargs["group"] = pw.pw_gid
+        elif os.geteuid() != uid:
+            continue
+        try:
+            res = subprocess.run(
+                [notify_bin, "-a", "FritShield Updater", "-u", urgency, title, body],
+                **run_kwargs,
+            )
+            if res.returncode == 0:
+                sent += 1
+        except Exception:
+            continue
+
+    if sent > 0 and cooldown_key:
+        notify_state[cooldown_key] = round(now, 3)
+        try:
+            parent = os.path.dirname(os.path.abspath(state_path))
+            if parent:
+                os.makedirs(parent, mode=0o755, exist_ok=True)
+            atomic_write_json(state_path, notify_state, mode=0o644)
+        except OSError:
+            pass
+    return sent
+
+
 def update_single_repo(
     repo: Dict[str, Any],
     *,
@@ -154,7 +295,7 @@ def update_single_repo(
 ) -> Dict[str, Any]:
     """
     Fetches upstream commits for one repo, verifies clean working tree,
-    runs `git pull --ff-only`, reconciles profiler/permissions, and restarts mapped units.
+    runs `git pull --ff-only`, reconciles profiler/permissions/installers, and restarts mapped units.
     """
     name = str(repo.get("name") or os.path.basename(str(repo["local_path"])))
     path = str(repo["local_path"])
@@ -171,15 +312,32 @@ def update_single_repo(
     try:
         fetch_res = _run_git(path, ["fetch", "--quiet", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="medium",
+            code="FETCH_TIMEOUT",
+            description=f"Timed out fetching {name} ({remote}/{branch})",
+            metadata={"repo": name, "commit": old_sha},
+        )
         return {"name": name, "path": path, "status": "fetch_error", "commit": old_sha, "error": "fetch_timeout"}
 
     if fetch_res.returncode != 0:
+        err_msg = (fetch_res.stderr or "").strip()[:200]
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="medium",
+            code="FETCH_ERROR",
+            description=f"Failed fetching {name}: {err_msg}",
+            metadata={"repo": name, "commit": old_sha, "error": err_msg},
+        )
         return {
             "name": name,
             "path": path,
             "status": "fetch_error",
             "commit": old_sha,
-            "error": (fetch_res.stderr or "").strip()[:200],
+            "error": err_msg,
         }
 
     cnt_res = _run_git(path, ["rev-list", "--count", f"HEAD..{remote}/{branch}"], timeout=10)
@@ -209,16 +367,46 @@ def update_single_repo(
                     diff_res = _run_git(path, ["diff", "--name-only", f"{installed_sha}..{old_sha}"], timeout=10)
                     if diff_res.returncode == 0:
                         drift_changed = [f.strip() for f in diff_res.stdout.splitlines() if f.strip()]
+                reconcile_err = ""
                 if reconciler is not None:
                     repo_ctx = dict(repo)
                     repo_ctx["_changed_files"] = drift_changed
-                    reconciler(repo_ctx)
+                    try:
+                        reconciler(repo_ctx)
+                    except Exception as exc:
+                        reconcile_err = str(exc)[:240]
+                if reconcile_err:
+                    _record_ledger_event(
+                        ledger,
+                        event_type="suite_auto_update_error",
+                        severity="high",
+                        code="RECONCILE_ERROR",
+                        description=f"Reconciliation failed for {name} ({installed_sha} -> {old_sha}): {reconcile_err}",
+                        metadata={"repo": name, "old_sha": installed_sha, "new_sha": old_sha, "error": reconcile_err},
+                    )
+                    return {
+                        "name": name,
+                        "path": path,
+                        "status": "reconcile_error",
+                        "old_commit": installed_sha,
+                        "commit": old_sha,
+                        "error": reconcile_err,
+                        "behind": 0,
+                    }
                 if service_restarter is not None and units:
                     if service_restarter is _default_service_restarter:
                         _default_service_restarter(units, repo_path=path)
                     else:
                         service_restarter(units)
-                return {"name": name, "path": path, "status": "updated", "old_commit": installed_sha, "commit": old_sha, "behind": 0}
+                return {
+                    "name": name,
+                    "path": path,
+                    "status": "updated",
+                    "old_commit": installed_sha,
+                    "commit": old_sha,
+                    "behind": 0,
+                    "restart_self": _is_self_restart_needed(name, drift_changed),
+                }
         return {"name": name, "path": path, "status": "up_to_date", "commit": old_sha, "behind": 0}
 
     if not auto_update:
@@ -226,16 +414,33 @@ def update_single_repo(
 
     dirty_res = _run_git(path, ["status", "--porcelain"], timeout=10)
     if dirty_res.returncode != 0 or dirty_res.stdout.strip():
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_skipped",
+            severity="low",
+            code="DIRTY_SKIPPED",
+            description=f"Skipped auto-update for {name} ({behind} commit(s) behind): local working tree has uncommitted changes",
+            metadata={"repo": name, "commit": old_sha, "behind": behind},
+        )
         return {"name": name, "path": path, "status": "dirty_skipped", "commit": old_sha, "behind": behind}
 
     pull_res = _run_git(path, ["pull", "--ff-only", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
     if pull_res.returncode != 0:
+        err_msg = (pull_res.stderr or "").strip()[:200]
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="medium",
+            code="PULL_ERROR",
+            description=f"Fast-forward pull failed for {name}: {err_msg}",
+            metadata={"repo": name, "commit": old_sha, "error": err_msg},
+        )
         return {
             "name": name,
             "path": path,
             "status": "fetch_error",
             "commit": old_sha,
-            "error": (pull_res.stderr or "").strip()[:200],
+            "error": err_msg,
         }
 
     new_res = _run_git(path, ["rev-parse", "--short", "HEAD"], timeout=10)
@@ -243,20 +448,43 @@ def update_single_repo(
     diff_res = _run_git(path, ["diff", "--name-only", f"{old_sha}..{new_sha}"], timeout=10)
     changed_files = [f.strip() for f in diff_res.stdout.splitlines() if f.strip()] if diff_res.returncode == 0 else []
 
-    if ledger is not None:
-        ledger.append(
-            event_type="suite_auto_update",
-            severity="info",
-            component="fritshield-updater",
-            code="REPO_UPDATED",
-            description=f"Updated {name} ({old_sha} -> {new_sha}, {len(changed_files)} file(s))",
-            metadata={"repo": name, "old_sha": old_sha, "new_sha": new_sha, "changed_files": changed_files[:50]},
-        )
+    _record_ledger_event(
+        ledger,
+        event_type="suite_auto_update",
+        severity="info",
+        code="REPO_UPDATED",
+        description=f"Updated {name} ({old_sha} -> {new_sha}, {len(changed_files)} file(s))",
+        metadata={"repo": name, "old_sha": old_sha, "new_sha": new_sha, "changed_files": changed_files[:50]},
+    )
 
+    reconcile_err = ""
     if reconciler is not None:
         repo_ctx = dict(repo)
         repo_ctx["_changed_files"] = changed_files
-        reconciler(repo_ctx)
+        try:
+            reconciler(repo_ctx)
+        except Exception as exc:
+            reconcile_err = str(exc)[:240]
+
+    if reconcile_err:
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="high",
+            code="RECONCILE_ERROR",
+            description=f"Reconciliation failed for {name} ({old_sha} -> {new_sha}): {reconcile_err}",
+            metadata={"repo": name, "old_sha": old_sha, "new_sha": new_sha, "error": reconcile_err},
+        )
+        return {
+            "name": name,
+            "path": path,
+            "status": "reconcile_error",
+            "old_commit": old_sha,
+            "commit": new_sha,
+            "changed_files": changed_files[:50],
+            "error": reconcile_err,
+        }
+
     if service_restarter is not None and units:
         if service_restarter is _default_service_restarter:
             _default_service_restarter(units, repo_path=path)
@@ -270,6 +498,7 @@ def update_single_repo(
         "old_commit": old_sha,
         "commit": new_sha,
         "changed_files": changed_files[:50],
+        "restart_self": _is_self_restart_needed(name, changed_files),
     }
 
 
@@ -284,60 +513,237 @@ def _repo_owner_name(repo_path: str) -> Optional[str]:
         return None
 
 
+def _stage_copy_tree(src_dir: str, dst_dir: str) -> None:
+    """Stages a copy of `src_dir` before swapping into `dst_dir` while preserving execute bits."""
+    import shutil
+
+    stage_dir = f"{dst_dir}.new.{os.getpid()}"
+    backup_dir = f"{dst_dir}.old.{os.getpid()}"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.rmtree(backup_dir, ignore_errors=True)
+    shutil.copytree(src_dir, stage_dir)
+    os.chmod(stage_dir, 0o755)
+    for walk_root, dir_names, file_names in os.walk(stage_dir):
+        for dname in dir_names:
+            dp = os.path.join(walk_root, dname)
+            if not os.path.islink(dp):
+                os.chmod(dp, 0o755)
+        for fname in file_names:
+            fp = os.path.join(walk_root, fname)
+            if os.path.isfile(fp) and not os.path.islink(fp):
+                mode = os.stat(fp).st_mode
+                os.chmod(fp, 0o755 if (mode & 0o111) else 0o644)
+    if os.path.exists(dst_dir):
+        os.rename(dst_dir, backup_dir)
+    try:
+        os.rename(stage_dir, dst_dir)
+    except Exception:
+        if os.path.exists(backup_dir) and not os.path.exists(dst_dir):
+            os.rename(backup_dir, dst_dir)
+        raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _run_as_repo_owner(repo_path: str, cmd: List[str], *, cwd: Optional[str] = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    owner = _repo_owner_name(repo_path)
+    if not owner or owner == "root":
+        return subprocess.run(cmd, cwd=cwd or repo_path, capture_output=True, text=True, timeout=timeout)
+    import pwd
+    pw = pwd.getpwnam(owner)
+    env = {
+        "HOME": pw.pw_dir,
+        "USER": owner,
+        "LOGNAME": owner,
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{pw.pw_uid}/bus",
+    }
+    return subprocess.run(
+        cmd,
+        cwd=cwd or repo_path,
+        env=env,
+        user=pw.pw_uid,
+        group=pw.pw_gid,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
 def _default_reconciler(repo: Dict[str, Any]) -> None:
     if os.geteuid() != 0:
         return
+    import shutil
+
+    repo_name = str(repo.get("name") or "")
     repo_path = str(repo.get("local_path") or "")
     changed_files = [str(f) for f in (repo.get("_changed_files") or [])]
-    if repo.get("name") == "sentinel-stack" and os.path.isdir(repo_path):
-        import shutil
-        hive_src = os.path.join(repo_path, "fritnet_hive.py")
-        if os.path.isfile(hive_src):
-            shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
-            os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
-        ver_res = _run_git(repo_path, ["rev-parse", "--short", "HEAD"], timeout=5)
-        if ver_res.returncode == 0 and ver_res.stdout.strip():
-            with open("/opt/sentinel-healer/VERSION", "w", encoding="utf-8") as vf:
-                vf.write(ver_res.stdout.strip() + "\n")
-            os.chmod("/opt/sentinel-healer/VERSION", 0o644)
-        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank"):
-            src_dir = os.path.join(repo_path, sub_pkg)
-            dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
-            if os.path.isdir(src_dir):
-                shutil.rmtree(dst_dir, ignore_errors=True)
-                shutil.copytree(src_dir, dst_dir)
-                os.chmod(dst_dir, 0o755)
-                for walk_root, dir_names, file_names in os.walk(dst_dir):
-                    for dname in dir_names:
-                        dp = os.path.join(walk_root, dname)
-                        if not os.path.islink(dp):
-                            os.chmod(dp, 0o755)
-                    for fname in file_names:
-                        fp = os.path.join(walk_root, fname)
-                        if os.path.isfile(fp) and not os.path.islink(fp):
-                            os.chmod(fp, 0o644)
+
+    if repo_name == "sentinel-stack" and os.path.isdir(repo_path):
+        is_host = os.path.exists("/usr/local/bin/sentinel-healer")
+        is_workstation = os.path.isfile("/etc/fritnet/client_tier.json") and not is_host
 
         installer_triggers = ("install-client.sh", "install.sh", "systemd/", "requirements.txt")
         needs_installer = any(
             cf == t or cf.startswith(t) for cf in changed_files for t in installer_triggers
         )
+
+        # Stage-copy core Python packages + Modelfiles
+        hive_src = os.path.join(repo_path, "fritnet_hive.py")
+        if os.path.isfile(hive_src):
+            shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
+            os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
+        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank", "ollama"):
+            src_dir = os.path.join(repo_path, sub_pkg)
+            dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
+            if os.path.isdir(src_dir):
+                _stage_copy_tree(src_dir, dst_dir)
+
+        if is_host and not needs_installer:
+            # Sync Host CLI binaries & scripts cleanly so normal code pulls update live Host daemons
+            healer_src = os.path.join(repo_path, "self_healer.py")
+            if os.path.isfile(healer_src):
+                was_active = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "sentinel-healer.service"],
+                    capture_output=True,
+                ).returncode == 0
+                if was_active:
+                    subprocess.run(["systemctl", "stop", "sentinel-healer.service"], capture_output=True, timeout=30)
+                try:
+                    with open(healer_src, "r", encoding="utf-8") as hf:
+                        body = hf.read()
+                    if os.path.isfile("/opt/sentinel-healer/venv/bin/python3"):
+                        lines = body.splitlines(True)
+                        if lines and lines[0].startswith("#!"):
+                            lines[0] = "#!/opt/sentinel-healer/venv/bin/python3\n"
+                        else:
+                            lines.insert(0, "#!/opt/sentinel-healer/venv/bin/python3\n")
+                        body = "".join(lines)
+                    tmp_bin = f"/usr/local/bin/sentinel-healer.tmp.{os.getpid()}"
+                    with open(tmp_bin, "w", encoding="utf-8") as tf:
+                        tf.write(body)
+                    os.chmod(tmp_bin, 0o755)
+                    os.replace(tmp_bin, "/usr/local/bin/sentinel-healer")
+                finally:
+                    subprocess.run(
+                        ["/usr/local/bin/sentinel-healer", "--config", "/etc/sentinel-healer/sentinel_config.json", "--init-baseline"],
+                        capture_output=True,
+                        timeout=60,
+                    )
+                    if was_active:
+                        subprocess.run(["systemctl", "start", "sentinel-healer.service"], capture_output=True, timeout=30)
+            hands_src = os.path.join(repo_path, "agent_hands.py")
+            if os.path.isfile(hands_src):
+                shutil.copy2(hands_src, "/opt/sentinel-healer/agent_hands.py")
+                os.chmod("/opt/sentinel-healer/agent_hands.py", 0o755)
+
+        if is_workstation and not needs_installer:
+            os.makedirs("/usr/local/libexec", mode=0o755, exist_ok=True)
+            for helper_name in ("fritshield-nft-lockdown", "fritshield-key-promote"):
+                hsrc = os.path.join(repo_path, "scripts", helper_name)
+                if os.path.isfile(hsrc):
+                    hdst = os.path.join("/usr/local/libexec", helper_name)
+                    shutil.copy2(hsrc, hdst)
+                    os.chmod(hdst, 0o755)
+            sud_src = os.path.join(repo_path, "config", "sudoers.d", "fritshield-c2")
+            if os.path.isfile(sud_src):
+                visudo_bin = shutil.which("visudo")
+                sud_tmp = f"/etc/sudoers.d/.fritshield-c2.tmp.{os.getpid()}"
+                shutil.copy2(sud_src, sud_tmp)
+                os.chmod(sud_tmp, 0o440)
+                ok_sud = True
+                if visudo_bin:
+                    ok_sud = subprocess.run([visudo_bin, "-cf", sud_tmp], capture_output=True).returncode == 0
+                if ok_sud:
+                    os.replace(sud_tmp, "/etc/sudoers.d/fritshield-c2")
+                else:
+                    os.unlink(sud_tmp)
+                    raise RuntimeError("Invalid sudoers syntax in config/sudoers.d/fritshield-c2")
+
+        ver_res = _run_git(repo_path, ["rev-parse", "--short", "HEAD"], timeout=5)
+        if ver_res.returncode == 0 and ver_res.stdout.strip():
+            with open("/opt/sentinel-healer/VERSION", "w", encoding="utf-8") as vf:
+                vf.write(ver_res.stdout.strip() + "\n")
+            os.chmod("/opt/sentinel-healer/VERSION", 0o644)
+
         if needs_installer:
             inst_env = dict(os.environ)
+            inst_env["FRITSHIELD_UPDATER_NO_SELF_RESTART"] = "1"
             owner = _repo_owner_name(repo_path)
             if owner and owner != "root":
                 inst_env["SUDO_USER"] = owner
-            if os.path.isfile("/etc/fritnet/client_tier.json") and not os.path.exists("/usr/local/bin/sentinel-healer"):
+            if is_workstation:
                 client_inst = os.path.join(repo_path, "install-client.sh")
                 if os.path.isfile(client_inst):
-                    subprocess.run(["bash", client_inst], cwd=repo_path, env=inst_env, capture_output=True, timeout=180)
-            elif os.path.exists("/usr/local/bin/sentinel-healer"):
+                    res = subprocess.run(["bash", client_inst], cwd=repo_path, env=inst_env, capture_output=True, text=True, timeout=600)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"install-client.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+            elif is_host:
                 host_inst = os.path.join(repo_path, "install.sh")
                 if os.path.isfile(host_inst):
-                    subprocess.run(["bash", host_inst], cwd=repo_path, env=inst_env, capture_output=True, timeout=180)
+                    res = subprocess.run(["bash", host_inst], cwd=repo_path, env=inst_env, capture_output=True, text=True, timeout=600)
+                    if res.returncode != 0:
+                        raise RuntimeError(f"install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+
+    elif repo_name == "sentinel-console" and os.path.isdir(repo_path):
+        owner = _repo_owner_name(repo_path)
+        owner_home = ""
+        if owner:
+            try:
+                import pwd
+                owner_home = pwd.getpwnam(owner).pw_dir
+            except Exception:
+                owner_home = ""
+        has_user_install = bool(
+            owner_home
+            and (
+                os.path.isfile(os.path.join(owner_home, ".config", "systemd", "user", "sentinel-console.service"))
+                or os.path.exists(os.path.join(owner_home, ".local", "bin", "sentinel-console"))
+            )
+        )
+        console_inst = os.path.join(repo_path, "install.sh")
+        if has_user_install and os.path.isfile(console_inst):
+            res = _run_as_repo_owner(repo_path, ["bash", console_inst], cwd=repo_path, timeout=120)
+            if res.returncode != 0:
+                raise RuntimeError(f"sentinel-console/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+        bridge_changed = any(
+            cf == "install-bridge.sh" or cf.startswith("bridge/") or cf.startswith("systemd/sentinel-console-bridge")
+            for cf in changed_files
+        )
+        bridge_inst = os.path.join(repo_path, "install-bridge.sh")
+        if bridge_changed and os.path.isfile("/etc/systemd/system/sentinel-console-bridge.timer") and os.path.isfile(bridge_inst):
+            res = subprocess.run(["bash", bridge_inst], cwd=repo_path, capture_output=True, text=True, timeout=120)
+            if res.returncode != 0:
+                raise RuntimeError(f"sentinel-console/install-bridge.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+
+    elif repo_name == "fritshield-net" and os.path.isdir(repo_path):
+        owner = _repo_owner_name(repo_path)
+        owner_home = ""
+        if owner:
+            try:
+                import pwd
+                owner_home = pwd.getpwnam(owner).pw_dir
+            except Exception:
+                owner_home = ""
+        has_net_install = bool(
+            owner_home
+            and (
+                os.path.isdir(os.path.join(owner_home, ".config", "fritshield-net"))
+                or os.path.exists(os.path.join(owner_home, ".local", "bin", "fritshield-tunnel"))
+            )
+        )
+        net_inst = os.path.join(repo_path, "install.sh")
+        if has_net_install and os.path.isfile(net_inst):
+            res = _run_as_repo_owner(repo_path, ["bash", net_inst], cwd=repo_path, timeout=120)
+            if res.returncode != 0:
+                raise RuntimeError(f"fritshield-net/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
 
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
-        subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, timeout=15)
+        prof_res = subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, text=True, timeout=15)
+        if prof_res.returncode != 0:
+            raise RuntimeError(f"hardware_profiler failed (rc={prof_res.returncode}): {(prof_res.stderr or prof_res.stdout).strip()[:200]}")
         if os.path.isfile("/etc/fritnet/client_tier.json"):
             try:
                 os.chmod("/etc/fritnet/client_tier.json", 0o644)
@@ -351,25 +757,56 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 os.chmod(fp, 0o600)
 
 
+def _restart_user_unit(owner: str, unit: str) -> None:
+    try:
+        import pwd
+        pw = pwd.getpwnam(owner)
+    except Exception:
+        return
+    bus_sock = f"/run/user/{pw.pw_uid}/bus"
+    if not os.path.exists(bus_sock):
+        return
+    env = {
+        "HOME": pw.pw_dir,
+        "USER": owner,
+        "LOGNAME": owner,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_sock}",
+    }
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "try-restart", unit],
+            env=env,
+            user=pw.pw_uid,
+            group=pw.pw_gid,
+            capture_output=True,
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
 def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
     if os.geteuid() != 0:
         return
     owner = _repo_owner_name(repo_path)
     for unit in units:
         if unit == "sentinel-console.service" and owner:
-            subprocess.run(
-                ["systemctl", "--machine", f"{owner}@.host", "--user", "try-restart", unit],
-                capture_output=True,
-                timeout=15,
-            )
+            _restart_user_unit(owner, unit)
+            continue
+        # Only try-restart system units that actually exist on this host
+        if not (
+            os.path.exists(f"/etc/systemd/system/{unit}")
+            or os.path.exists(f"/usr/lib/systemd/system/{unit}")
+            or os.path.exists(f"/lib/systemd/system/{unit}")
+        ):
+            if owner:
+                _restart_user_unit(owner, unit)
             continue
         res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
         if res.returncode != 0 and owner:
-            subprocess.run(
-                ["systemctl", "--machine", f"{owner}@.host", "--user", "try-restart", unit],
-                capture_output=True,
-                timeout=15,
-            )
+            _restart_user_unit(owner, unit)
 
 
 def run_update_cycle(
@@ -380,8 +817,9 @@ def run_update_cycle(
     ledger: Optional[ForensicLedger] = None,
     reconciler: Optional[Callable[[Dict[str, Any]], None]] = _default_reconciler,
     service_restarter: Optional[Callable[[List[str]], None]] = _default_service_restarter,
+    notifier: Optional[Callable[..., int]] = None,
 ) -> Dict[str, Any]:
-    """Runs one update check cycle across all configured repos and writes status JSON."""
+    """Runs one update check cycle across all configured repos, writes status JSON, and notifies active desktops."""
     cfg = load_updater_config(conf_path)
     repos = load_repos_manifest(manifest_path)
     results = [
@@ -394,17 +832,53 @@ def run_update_cycle(
         )
         for r in repos
     ]
+    restart_self_required = any(bool(r.get("restart_self")) for r in results)
     summary = redact_secrets_in_obj({
         "last_check_epoch": round(time.time(), 3),
         "last_check_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "auto_update": cfg["auto_update"],
         "poll_interval_sec": cfg["poll_interval_sec"],
+        "restart_self_required": restart_self_required,
         "repos": results,
     })
     try:
+        parent = os.path.dirname(os.path.abspath(status_path))
+        if parent:
+            os.makedirs(parent, mode=0o755, exist_ok=True)
         atomic_write_json(status_path, summary, mode=0o644)
     except OSError:
         pass
+
+    eff_notifier = notifier if notifier is not None else (notify_desktop_sessions if os.geteuid() == 0 else None)
+    if eff_notifier is not None:
+        updated = [r for r in results if r.get("status") == "updated"]
+        if updated:
+            parts = [f"{r['name']} ({r.get('old_commit') or '?'} -> {r.get('commit') or '?'})" for r in updated]
+            try:
+                eff_notifier(
+                    "FritShield Auto-Update Installed",
+                    "Updated: " + ", ".join(parts),
+                    urgency="normal",
+                )
+            except Exception:
+                pass
+        for r in results:
+            st = r.get("status")
+            if st in ("dirty_skipped", "fetch_error", "reconcile_error"):
+                detail = r.get("error") or (
+                    f"{r.get('behind', 0)} commit(s) behind with uncommitted local changes"
+                    if st == "dirty_skipped"
+                    else st
+                )
+                try:
+                    eff_notifier(
+                        f"FritShield Updater Attention ({r['name']})",
+                        f"{st}: {detail}",
+                        urgency="critical" if st == "reconcile_error" else "normal",
+                        cooldown_key=f"{r['name']}:{st}",
+                    )
+                except Exception:
+                    pass
     return summary
 
 
@@ -447,6 +921,9 @@ def main() -> int:
             ledger=ledger,
         )
         print(f"[fritshield-updater] checked {len(res.get('repos', []))} repo(s)", flush=True)
+        if res.get("restart_self_required"):
+            print("[fritshield-updater] Updater code/unit updated; exiting cleanly so systemd restarts daemon.", flush=True)
+            return 0
         interval = int(res.get("poll_interval_sec", DEFAULT_POLL_INTERVAL_SEC))
         slept = 0
         while not stop and slept < interval:

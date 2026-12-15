@@ -166,14 +166,14 @@ CORE_SECURITY_SERVICES = frozenset({
     "ufw.service",
     "auditd.service",
     "ollama.service",
-    "tailscaled.service",
     "clamav-freshclam.service",
     "fritshield-updater.service",
 })
 _CONTRADICTORY_THREAT_RE = re.compile(
-    r"\b(critical|malicious|compromised|breach|infected|ransomware|backdoor|dropper|trojan|exploit)\b",
+    r"\b(critical|malicious|compromised|breach|infected|ransomware|backdoor|dropper|trojan|exploit|attack|intrusion|malware|unauthorized|suspicious|high\s+risk|severe)\b",
     re.IGNORECASE,
 )
+DEFAULT_RUNTIME_TIER_PATH = "/var/lib/fritshield/runtime_tier.json"
 
 
 def calculate_shannon_entropy(data: bytes) -> float:
@@ -200,12 +200,14 @@ class FritnetClientAI:
         node_id: Optional[str] = None,
         token: Optional[str] = None,
         token_path: Optional[str] = None,
+        auto_create_token: bool = True,
         ollama_url: Optional[str] = None,
         ollama_model: Optional[str] = None,
         max_cpu_percent: float = 80.0,
         max_ram_percent: float = 85.0,
         ollama_timeout_sec: Optional[int] = None,
         tier_config_path: str = "/etc/fritnet/client_tier.json",
+        runtime_tier_path: str = DEFAULT_RUNTIME_TIER_PATH,
         tier_profile: Optional[Dict[str, Any]] = None,
         resource_reader: Optional[Callable[[], Dict[str, Any]]] = None,
         network_reader: Optional[Callable[[], Dict[str, Any]]] = None,
@@ -226,7 +228,16 @@ class FritnetClientAI:
         if token:
             self.token = token
         elif self.token_path:
-            self.token = ensure_node_token(self.token_path)
+            if auto_create_token:
+                self.token = ensure_node_token(self.token_path)
+            elif os.path.isfile(self.token_path) and not os.path.islink(self.token_path):
+                try:
+                    with open(self.token_path, "r", encoding="utf-8") as tf:
+                        self.token = tf.read().strip()
+                except OSError:
+                    self.token = ""
+            else:
+                self.token = ""
         else:
             self.token = ""
 
@@ -238,16 +249,16 @@ class FritnetClientAI:
         if not is_loopback_ollama_url(resolved):
             raise ValueError(f"FritnetClientAI requires a loopback Ollama URL, got: {resolved!r}")
         self.ollama_url = resolved
-        self.tier_config_path = tier_config_path
-        self._load_tier_profile(tier_profile, ollama_model=ollama_model, ollama_timeout_sec=ollama_timeout_sec)
-        self.max_cpu_percent = max(10.0, min(100.0, float(max_cpu_percent)))
-        self.max_ram_percent = max(10.0, min(100.0, float(max_ram_percent)))
-        self.consecutive_timeouts: int = 0
-
         self._resource_reader = resource_reader
         self._network_reader = network_reader
         self._service_reader = service_reader
         self._ollama_requester = ollama_requester
+        self.tier_config_path = tier_config_path
+        self.runtime_tier_path = runtime_tier_path
+        self._load_tier_profile(tier_profile, ollama_model=ollama_model, ollama_timeout_sec=ollama_timeout_sec)
+        self.max_cpu_percent = max(10.0, min(100.0, float(max_cpu_percent)))
+        self.max_ram_percent = max(10.0, min(100.0, float(max_ram_percent)))
+        self.consecutive_timeouts: int = 0
 
         self.quarantine_dir = os.path.expanduser(quarantine_dir) if quarantine_dir else None
         self.host_pubkey_path = host_pubkey_path
@@ -432,10 +443,11 @@ class FritnetClientAI:
             metrics = dict(self._resource_reader())
         else:
             cpu_pct = self._read_cpu_percent()
-            ram_pct = self._read_ram_percent()
+            ram_pct, mem_avail_mb = self._read_ram_stats()
             metrics = {
                 "cpu_percent": cpu_pct,
                 "ram_percent": ram_pct,
+                "mem_available_mb": mem_avail_mb,
                 "gpu_available": os.path.exists("/dev/nvidia0") or os.path.exists("/dev/kfd"),
             }
         cpu = float(metrics.get("cpu_percent", 0.0))
@@ -455,7 +467,7 @@ class FritnetClientAI:
             return 0.0
 
     @staticmethod
-    def _read_ram_percent() -> float:
+    def _read_ram_stats() -> Tuple[float, float]:
         try:
             mem_total = 0
             mem_avail = 0
@@ -465,11 +477,15 @@ class FritnetClientAI:
                         mem_total = int(line.split()[1])
                     elif line.startswith("MemAvailable:"):
                         mem_avail = int(line.split()[1])
-            if mem_total > 0:
-                return round(((mem_total - mem_avail) / mem_total) * 100.0, 1)
+            avail_mb = round(mem_avail / 1024.0, 1)
+            pct = round(((mem_total - mem_avail) / mem_total) * 100.0, 1) if mem_total > 0 else 0.0
+            return pct, avail_mb
         except (OSError, ValueError, IndexError):
-            pass
-        return 0.0
+            return 0.0, 0.0
+
+    @staticmethod
+    def _read_ram_percent() -> float:
+        return FritnetClientAI._read_ram_stats()[0]
 
     def collect_network_posture(self) -> Dict[str, Any]:
         """Inspects local interfaces, DNS integrity, and active socket summary."""
@@ -531,28 +547,30 @@ class FritnetClientAI:
         }
 
     def collect_service_health(self) -> Dict[str, Any]:
-        """Checks local defensive service health."""
+        """Checks local defensive service health in a single batched systemctl call."""
         if self._service_reader is not None:
             return dict(self._service_reader())
 
-        services: Dict[str, str] = {}
-        for unit in (
+        units = (
             "ufw.service",
             "auditd.service",
             "ollama.service",
-            "tailscaled.service",
             "clamav-freshclam.service",
             "fritshield-updater.service",
-        ):
-            try:
-                res = subprocess.run(
-                    ["systemctl", "is-active", unit],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                )
-                services[unit] = res.stdout.strip() or "inactive"
-            except Exception:
+        )
+        services: Dict[str, str] = {}
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", *units],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            lines = res.stdout.splitlines()
+            for idx, unit in enumerate(units):
+                services[unit] = lines[idx].strip() if idx < len(lines) and lines[idx].strip() else "inactive"
+        except Exception:
+            for unit in units:
                 services[unit] = "unknown"
         return services
 
@@ -864,8 +882,27 @@ class FritnetClientAI:
             if scanner_bin == "clamdscan":
                 cmd = [scanner_bin, "--fdpass", "--no-summary", "--infected", *clean_paths[:10]]
             else:
-                base_cmd = [scanner_bin, "--no-summary", "--infected", *clean_paths[:10]]
-                cmd = ["nice", "-n", "15", *base_cmd] if runner is None and subprocess.run(["which", "nice"], capture_output=True).returncode == 0 else base_cmd
+                if runner is None:
+                    _, avail_mb = FritnetClientAI._read_ram_stats()
+                    if 0 < avail_mb < 1200.0:
+                        return 99, "", f"insufficient_ram_for_clamscan ({avail_mb:.0f}MB < 1200MB)"
+                base_cmd = [
+                    scanner_bin,
+                    "--no-summary",
+                    "--infected",
+                    "--max-filesize=100M",
+                    "--max-scansize=250M",
+                    *clean_paths[:10],
+                ]
+                if runner is None:
+                    prefix: List[str] = []
+                    if shutil.which("ionice"):
+                        prefix.extend(["ionice", "-c", "3"])
+                    if shutil.which("nice"):
+                        prefix.extend(["nice", "-n", "15"])
+                    cmd = [*prefix, *base_cmd]
+                else:
+                    cmd = base_cmd
             if runner is not None:
                 return runner(cmd)
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
@@ -887,6 +924,17 @@ class FritnetClientAI:
                 err_low = (stderr or "").lower()
         except Exception as exc:
             return {"status": "error", "error": str(exc), "infected": []}
+
+        if rc == 99:
+            return {
+                "status": "skipped",
+                "scanner": scanner,
+                "scanned_paths": clean_paths[:10],
+                "infected": [],
+                "quarantined": [],
+                "requires_approval": [],
+                "detail": (stderr or "").strip()[:240],
+            }
 
         infected = [ln.strip() for ln in (stdout or "").splitlines() if "FOUND" in ln]
         quarantined: List[Dict[str, Any]] = []
@@ -1078,6 +1126,14 @@ class FritnetClientAI:
         ollama_timeout_sec: Optional[int] = None,
     ) -> None:
         profile = dict(tier_profile) if isinstance(tier_profile, dict) else None
+        if profile is None and self.runtime_tier_path and os.path.isfile(self.runtime_tier_path) and not os.path.islink(self.runtime_tier_path):
+            try:
+                with open(self.runtime_tier_path, "r", encoding="utf-8") as rf:
+                    loaded = json.load(rf)
+                if isinstance(loaded, dict):
+                    profile = loaded
+            except Exception:
+                profile = None
         if profile is None and os.path.isfile(self.tier_config_path) and not os.path.islink(self.tier_config_path):
             try:
                 with open(self.tier_config_path, "r", encoding="utf-8") as f:
@@ -1088,8 +1144,8 @@ class FritnetClientAI:
                 profile = None
 
         if profile:
-            self.hardware_tier = int(profile.get("tier", 2))
-            self.ai_mode = str(profile.get("ai_mode", "ollama"))
+            self.hardware_tier = int(profile.get("tier", 0))
+            self.ai_mode = str(profile.get("ai_mode", "deterministic_only" if self.hardware_tier == 0 else "ollama"))
             self.num_ctx = max(512, int(profile.get("num_ctx") or 1024)) if self.hardware_tier > 0 else 0
             raw_model = profile.get("model")
             if self.ai_mode == "deterministic_only" or self.hardware_tier == 0:
@@ -1101,15 +1157,51 @@ class FritnetClientAI:
             else:
                 default_model = "gemma4-fast"
             default_timeout = int(profile.get("ollama_timeout_sec") or 20)
-        else:
+        elif ollama_model or self._ollama_requester is not None:
             self.hardware_tier = 2
             self.ai_mode = "ollama"
             self.num_ctx = 2048
             default_model = "gemma4-fast"
             default_timeout = 15
+        else:
+            # Safe low-resource default when client_tier.json is missing/unreadable
+            self.hardware_tier = 0
+            self.ai_mode = "deterministic_only"
+            self.num_ctx = 0
+            default_model = ""
+            default_timeout = 10
 
         self.ollama_model = (ollama_model or default_model).strip()
         self.ollama_timeout_sec = max(3, int(ollama_timeout_sec if ollama_timeout_sec is not None else default_timeout))
+
+    def _persist_runtime_tier(self) -> None:
+        """Persists runtime auto-downgrades into `/var/lib/fritshield/runtime_tier.json` (writable under ProtectSystem=strict)."""
+        if not self.runtime_tier_path or os.path.islink(self.runtime_tier_path):
+            return
+        parent = os.path.dirname(os.path.abspath(self.runtime_tier_path))
+        if not parent or not os.path.isdir(parent) or not os.access(parent, os.W_OK):
+            return
+        payload = {
+            "tier": self.hardware_tier,
+            "ai_mode": self.ai_mode,
+            "model": self.ollama_model or None,
+            "num_ctx": self.num_ctx,
+            "ollama_timeout_sec": self.ollama_timeout_sec,
+            "downgraded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp = f"{self.runtime_tier_path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as tf:
+                json.dump(payload, tf, indent=2, sort_keys=True)
+                tf.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.runtime_tier_path)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
     def _maybe_auto_downgrade(self, timed_out: bool, available_ram_mb: Optional[float] = None) -> None:
         if timed_out:
@@ -1121,17 +1213,16 @@ class FritnetClientAI:
             if self.hardware_tier > 0:
                 self.hardware_tier -= 1
                 self.consecutive_timeouts = 0
-                if self.hardware_tier == 0:
+                if self.hardware_tier <= 1:
+                    # Step directly to Tier 0 (deterministic_only + Host-delegated AI) instead of unstable 0.5B models
+                    self.hardware_tier = 0
                     self.ai_mode = "deterministic_only"
                     self.ollama_model = ""
                     self.num_ctx = 0
-                elif self.hardware_tier == 1:
-                    self.ollama_model = "qwen2.5:0.5b"
-                    self.num_ctx = 1024
-                    self.ollama_timeout_sec = 30
                 elif self.hardware_tier == 2:
                     self.ollama_model = "gemma4-fast"
                     self.num_ctx = 2048
+                self._persist_runtime_tier()
 
     def _query_ollama_json(
         self,
@@ -1139,6 +1230,7 @@ class FritnetClientAI:
         user_prompt: str,
         *,
         allow_read_only_audit: bool = False,
+        available_ram_mb: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Queries loopback Ollama with `format: json` and tier-matched `num_ctx`."""
         in_containment = self._is_containment_active()
@@ -1167,7 +1259,6 @@ class FritnetClientAI:
             "format": "json",
             "options": {"temperature": temperature, "num_ctx": self.num_ctx},
         }
-        timed_out = False
         try:
             if self._ollama_requester is not None:
                 resp = self._ollama_requester(self.ollama_url, payload, self.ollama_timeout_sec)
@@ -1180,14 +1271,13 @@ class FritnetClientAI:
                 )
                 with urllib.request.urlopen(req, timeout=self.ollama_timeout_sec) as r:
                     resp = json.loads(r.read().decode("utf-8"))
-        except (TimeoutError, socket.timeout):
-            timed_out = True
-            self._maybe_auto_downgrade(timed_out=True)
+        except (TimeoutError, socket.timeout, urllib.error.URLError, OSError):
+            self._maybe_auto_downgrade(timed_out=True, available_ram_mb=available_ram_mb)
             return None
         except Exception:
             return None
 
-        self._maybe_auto_downgrade(timed_out=False)
+        self._maybe_auto_downgrade(timed_out=False, available_ram_mb=available_ram_mb)
         if not isinstance(resp, dict):
             return None
         # Support both /api/chat (message.content) and /api/generate (response)
@@ -1237,7 +1327,7 @@ class FritnetClientAI:
             })
 
         for svc, state in (services or {}).items():
-            if svc in ("ufw.service", "auditd.service", "ollama.service", "tailscaled.service", "clamav-freshclam.service", "fritshield-updater.service"):
+            if svc in ("ufw.service", "auditd.service", "ollama.service", "clamav-freshclam.service", "fritshield-updater.service"):
                 st_str = str(state)
                 if st_str not in ("active", "running", "unknown"):
                     if svc == "ollama.service" and (self.hardware_tier == 0 or self.ai_mode == "deterministic_only"):
@@ -1447,7 +1537,13 @@ class FritnetClientAI:
         model_contradictions: List[str] = []
         ai_conf: Optional[float] = None
 
-        if not in_containment and self.ai_mode == "ollama" and not resources.get("throttled", False):
+        skip_clean_local_llm = (
+            self._ollama_requester is None
+            and not escalated
+            and det_report["risk_level"] == "low"
+            and det_score >= 95.0
+        )
+        if not in_containment and self.ai_mode == "ollama" and not resources.get("throttled", False) and not skip_clean_local_llm:
             skill_block = build_workstation_skill_block(tier=self.hardware_tier)
             if self.skill_deltas:
                 if self.hardware_tier <= 1:
@@ -1526,7 +1622,11 @@ class FritnetClientAI:
                 )
                 sys_prompt = f"{skill_block}\n\n{schema_instr}"
 
-            ai_result = self._query_ollama_json(sys_prompt, prompt_data)
+            ai_result = self._query_ollama_json(
+                sys_prompt,
+                prompt_data,
+                available_ram_mb=resources.get("mem_available_mb"),
+            )
             if ai_result and isinstance(ai_result.get("attestation_score"), (int, float)) and not isinstance(ai_result.get("attestation_score"), bool):
                 ai_score = max(0.0, min(100.0, float(ai_result["attestation_score"])))
                 # Never allow AI to inflate score above deterministic floor-adjusted cap when critical events exist
@@ -1539,13 +1639,13 @@ class FritnetClientAI:
                 raw_risk = str(ai_result.get("risk_level", "")).strip().lower()
                 raw_model_risk_level = raw_risk if raw_risk in ALLOWED_RISK_LEVELS else None
                 merged_risk = raw_model_risk_level if raw_model_risk_level is not None else det_report["risk_level"]
-                # Guard Tier-1 small models (e.g. qwen2.5:0.5b) from over-calling high/critical
+                # Guard Tier-1 small models (e.g. qwen2.5:0.5b) from over-calling medium/high/critical
                 # when deterministic telemetry has zero escalated events and low deterministic risk.
                 if (
                     self.hardware_tier <= 1
                     and det_report["risk_level"] == "low"
                     and not escalated
-                    and merged_risk in ("high", "critical")
+                    and merged_risk in ("medium", "high", "critical")
                 ):
                     tier1_guard_override = True
                     merged_risk = "low"
@@ -1599,6 +1699,17 @@ class FritnetClientAI:
                     and not (isinstance(raw_findings, list) and raw_findings)
                 ):
                     model_contradictions.append("score_risk_mismatch")
+
+                # Sanitize contradictory or guard-overridden outputs with clean deterministic baseline fields
+                # while keeping raw contradictions in `model_contradictions` / `gap_report` for Host learning.
+                if tier1_guard_override or (
+                    model_contradictions and det_report["risk_level"] == "low" and not escalated
+                ):
+                    merged_risk = det_report["risk_level"]
+                    merged_summary = det_report["summary"]
+                    merged_findings = det_report["findings"]
+                    merged_refs = det_report["skill_refs"]
+                    score = round(det_score, 2)
 
                 raw_conf = ai_result.get("confidence")
                 if not isinstance(raw_conf, bool) and isinstance(raw_conf, (int, float)) and math.isfinite(float(raw_conf)):
