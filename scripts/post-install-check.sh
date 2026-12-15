@@ -22,9 +22,27 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CONSOLE_DIR="${HOME}/sentinel-console"
-CURRENT_USER="$(id -un)"
-CURRENT_GROUP="$(id -gn)"
+if [ "$(id -u)" -eq 0 ]; then
+    CURRENT_USER="${SUDO_USER:-$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo root)}"
+else
+    CURRENT_USER="$(id -un)"
+fi
+CURRENT_GROUP="$(id -gn "$CURRENT_USER" 2>/dev/null || id -gn)"
+TARGET_UID="$(id -u "$CURRENT_USER" 2>/dev/null || id -u)"
+TARGET_HOME="$(getent passwd "$CURRENT_USER" 2>/dev/null | cut -d: -f6 || echo "$HOME")"
+CONSOLE_DIR="${TARGET_HOME}/sentinel-console"
+
+run_as_target_user() {
+    if [ "$(id -u)" -eq 0 ] && [ "$CURRENT_USER" != "root" ]; then
+        runuser -u "$CURRENT_USER" -- env \
+            HOME="$TARGET_HOME" \
+            XDG_RUNTIME_DIR="/run/user/${TARGET_UID}" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${TARGET_UID}/bus" \
+            "$@"
+    else
+        "$@"
+    fi
+}
 
 DO_FIX=0
 for arg in "$@"; do
@@ -62,7 +80,7 @@ echo "================================================================"
 # ------------------------------------------------------------------
 echo ""
 echo "[1/8] FritShield HUD (sentinel-console) & pkexec capability"
-HUD_UNIT="${HOME}/.config/systemd/user/sentinel-console.service"
+HUD_UNIT="${TARGET_HOME}/.config/systemd/user/sentinel-console.service"
 HUD_PID="$(pgrep -u "$CURRENT_USER" -f 'python3 -m sentinel_console' | head -n 1 || true)"
 HUD_NNP=""
 if [ -n "$HUD_PID" ] && [ -r "/proc/${HUD_PID}/status" ]; then
@@ -79,7 +97,7 @@ if [ ! -f "$HUD_UNIT" ]; then
 elif grep -qE '^\s*(ProtectSystem|PrivateTmp|SystemCallFilter|RestrictNamespaces|LockPersonality)=' "$HUD_UNIT" || [ "$HUD_NNP" = "1" ]; then
     fail "sentinel-console.service has NoNewPrivs=1 (blocks pkexec HUD buttons with 'must be setuid root')"
     USER_FIXES+=("reinstall_hud")
-elif ! systemctl --user is-active --quiet sentinel-console.service 2>/dev/null; then
+elif ! run_as_target_user systemctl --user is-active --quiet sentinel-console.service 2>/dev/null; then
     fail "sentinel-console.service is not active"
     USER_FIXES+=("reinstall_hud")
 else
@@ -127,7 +145,7 @@ fi
 echo ""
 echo "[3/8] Git repository ownership (root-owned .git guard)"
 ROOT_GIT_REPOS=()
-for rdir in "${HOME}/sentinel-stack" "${HOME}/sentinel-console" "${HOME}/fritshield-net" "${HOME}/mindhive" "${HOME}/fritchat"; do
+for rdir in "${TARGET_HOME}/sentinel-stack" "${TARGET_HOME}/sentinel-console" "${TARGET_HOME}/fritshield-net" "${TARGET_HOME}/mindhive" "${TARGET_HOME}/fritchat"; do
     if [ -d "${rdir}/.git" ]; then
         BAD_COUNT="$(find "${rdir}/.git" -uid 0 -print -quit 2>/dev/null | wc -l)"
         if [ "$BAD_COUNT" -gt 0 ]; then
@@ -220,7 +238,7 @@ fi
 # ------------------------------------------------------------------
 echo ""
 echo "[6/8] User timers (Website Sentinel)"
-if systemctl --user is-active --quiet website-sentinel.timer 2>/dev/null; then
+if run_as_target_user systemctl --user is-active --quiet website-sentinel.timer 2>/dev/null; then
     ok "website-sentinel.timer: active"
 elif [ -f "${REPO_DIR}/website-sentinel-agent/website-sentinel.timer" ]; then
     fail "website-sentinel.timer: NOT active"
@@ -276,7 +294,7 @@ else
 fi
 
 if [ -x "${SCRIPT_DIR}/sync-status.sh" ]; then
-    if "${SCRIPT_DIR}/sync-status.sh" >/dev/null 2>&1; then
+    if run_as_target_user "${SCRIPT_DIR}/sync-status.sh" >/dev/null 2>&1; then
         ok "sync-status.sh reports ALL IN SYNC"
     else
         warn "sync-status.sh detected drift (run ./scripts/sync-status.sh for details)"
@@ -308,19 +326,19 @@ for fix in "${USER_FIXES[@]}"; do
     case "$fix" in
         reinstall_hud)
             echo "==> [User Fix] Reinstalling sentinel-console HUD (NoNewPrivs=false)..."
-            "${CONSOLE_DIR}/install.sh"
+            run_as_target_user "${CONSOLE_DIR}/install.sh"
             ;;
         enable_website_timer)
             echo "==> [User Fix] Enabling website-sentinel.timer..."
-            mkdir -p "${HOME}/.config/systemd/user"
-            cp "${REPO_DIR}/website-sentinel-agent/website-sentinel.service" "${HOME}/.config/systemd/user/"
-            cp "${REPO_DIR}/website-sentinel-agent/website-sentinel.timer" "${HOME}/.config/systemd/user/"
-            systemctl --user daemon-reload
-            systemctl --user enable --now website-sentinel.timer
+            run_as_target_user mkdir -p "${TARGET_HOME}/.config/systemd/user"
+            run_as_target_user cp "${REPO_DIR}/website-sentinel-agent/website-sentinel.service" "${TARGET_HOME}/.config/systemd/user/"
+            run_as_target_user cp "${REPO_DIR}/website-sentinel-agent/website-sentinel.timer" "${TARGET_HOME}/.config/systemd/user/"
+            run_as_target_user systemctl --user daemon-reload
+            run_as_target_user systemctl --user enable --now website-sentinel.timer
             ;;
         build_gemma4_fast)
             echo "==> [User Fix] Building gemma4-fast from Modelfile..."
-            ollama create gemma4-fast -f "${REPO_DIR}/ollama/Modelfile.gemma4-fast"
+            run_as_target_user ollama create gemma4-fast -f "${REPO_DIR}/ollama/Modelfile.gemma4-fast"
             ;;
     esac
 done
@@ -401,7 +419,11 @@ EOF
         echo 'systemctl start sentinel-healer.service'
     } > "$TMP_FIX_SCRIPT"
     chmod 700 "$TMP_FIX_SCRIPT"
-    pkexec /bin/bash "$TMP_FIX_SCRIPT"
+    if [ "$(id -u)" -eq 0 ]; then
+        /bin/bash "$TMP_FIX_SCRIPT"
+    else
+        pkexec /bin/bash "$TMP_FIX_SCRIPT"
+    fi
 fi
 
 echo ""
