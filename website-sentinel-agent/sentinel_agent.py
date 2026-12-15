@@ -242,6 +242,32 @@ def _resolve_expected_host_key(host: str, port: int) -> paramiko.PKey | None:
     )
 
 
+def _open_tcp_socket_prefer_ipv4(host: str, port: int, timeout: int) -> socket.socket:
+    """Connects via TCP preferring IPv4 so blackholed IPv6 routes don't stall SFTP."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return socket.create_connection((host, port), timeout=timeout)
+    ordered = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    seen_addrs: list[str] = []
+    for _family, _socktype, _proto, _canon, sockaddr in ordered:
+        addr = sockaddr[0]
+        if addr not in seen_addrs:
+            seen_addrs.append(addr)
+    if not seen_addrs:
+        return socket.create_connection((host, port), timeout=timeout)
+    last_err: Exception | None = None
+    per_try_timeout = max(3, min(timeout, 10)) if len(seen_addrs) > 1 else timeout
+    for addr in seen_addrs:
+        try:
+            sock = socket.create_connection((addr, port), timeout=per_try_timeout)
+            sock.settimeout(timeout)
+            return sock
+        except Exception as exc:
+            last_err = exc
+    raise last_err if last_err is not None else OSError(f"Unable to resolve {host}:{port}")
+
+
 def open_sftp_connection() -> tuple[paramiko.Transport, paramiko.SFTPClient]:
     """Establishes an authenticated, host-key-verified SFTP session using key or password auth."""
     if not HOST_ADDR or not HOST_USER:
@@ -250,7 +276,7 @@ def open_sftp_connection() -> tuple[paramiko.Transport, paramiko.SFTPClient]:
         raise RuntimeError(f"Invalid SSH_PORT: {SSH_PORT}")
 
     expected_hostkey = _resolve_expected_host_key(HOST_ADDR, SSH_PORT)
-    sock = socket.create_connection((HOST_ADDR, SSH_PORT), timeout=SFTP_TIMEOUT)
+    sock = _open_tcp_socket_prefer_ipv4(HOST_ADDR, SSH_PORT, SFTP_TIMEOUT)
     transport = paramiko.Transport(sock)
     transport.banner_timeout = SFTP_TIMEOUT
     transport.auth_timeout = SFTP_TIMEOUT

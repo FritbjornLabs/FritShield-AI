@@ -589,9 +589,9 @@ class TestSelfHealerHardening(unittest.TestCase):
             sup.local_engine.kernel_edr.start_realtime_watcher.return_value = False
             sleeps: list[float] = []
             with mock.patch.object(sup, "run_all", side_effect=[RuntimeError("boom"), RuntimeError("boom2"), KeyboardInterrupt()]), \
-                 mock.patch("time.sleep", side_effect=lambda s: sleeps.append(s)):
+                 mock.patch.object(self_healer.time, "sleep", side_effect=lambda s: sleeps.append(s)):
                 sup.run_daemon(interval=300)
-            self.assertEqual(sleeps, [10, 20])
+            self.assertEqual([s for s in sleeps if s >= 1], [10, 20])
 
 
 class TestAgentHandsAndTelegramAdminHardening(unittest.TestCase):

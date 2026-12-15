@@ -140,7 +140,7 @@ class FritnetHostHive:
         quorum_window_sec: float = 120.0,
         host_posture: str = "NORMAL",
         ai_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
-        host_ai_timeout_sec: float = 20.0,
+        host_ai_timeout_sec: float = 15.0,
         knowledge_gaps_path: Optional[str] = None,
         gap_dedup_cooldown_sec: float = 300.0,
         knowledgebank_dir: Optional[str] = None,
@@ -162,6 +162,10 @@ class FritnetHostHive:
         self.ai_evaluator = ai_evaluator
         self.host_ai_timeout_sec: float = max(1.0, min(60.0, float(host_ai_timeout_sec)))
         self._host_ollama_backoff_until: float = 0.0
+        self._host_ollama_lock = threading.Lock()
+        self._ledger_tip_lock = threading.Lock()
+        self._ledger_tip_stat: Optional[Tuple[int, int]] = None
+        self._ledger_tip_cache: Optional[Dict[str, Any]] = None
         self._state_lock = threading.RLock()
 
         self.knowledge_gaps_path: Optional[str] = str(knowledge_gaps_path).strip() if knowledge_gaps_path else None
@@ -690,6 +694,8 @@ class FritnetHostHive:
         }
         if time.time() < self._host_ollama_backoff_until:
             return None
+        if not self._host_ollama_lock.acquire(blocking=False):
+            return None
         try:
             req = urllib.request.Request(
                 "http://127.0.0.1:11434/api/chat",
@@ -707,6 +713,8 @@ class FritnetHostHive:
         except Exception:
             self._host_ollama_backoff_until = time.time() + 120.0
             return None
+        finally:
+            self._host_ollama_lock.release()
         return None
 
     @staticmethod
@@ -2718,9 +2726,31 @@ class FritnetHostHive:
                 "clam_scan": self.clam_scan_summary,
                 "cloud_escalations": self.cloud_escalations[-10:],
                 "remote_targets": self.remote_targets_feed,
-                "ledger_tip": self.ledger.get_tip_checkpoint() if self.ledger else None,
+                "ledger_tip": None,
             }
+        snapshot["ledger_tip"] = self._get_cached_ledger_tip()
         return redact_secrets_in_obj(snapshot)
+
+    def _get_cached_ledger_tip(self) -> Optional[Dict[str, Any]]:
+        """Fetches ledger tip checkpoint without holding `_state_lock`, caching by file stat."""
+        if self.ledger is None:
+            return None
+        ledger_path = getattr(self.ledger, "ledger_path", "")
+        cur_stat: Optional[Tuple[int, int]] = None
+        if ledger_path:
+            try:
+                st = os.stat(ledger_path)
+                cur_stat = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                cur_stat = None
+        with self._ledger_tip_lock:
+            if cur_stat is not None and self._ledger_tip_stat == cur_stat and self._ledger_tip_cache is not None:
+                return dict(self._ledger_tip_cache)
+        tip = self.ledger.get_tip_checkpoint()
+        with self._ledger_tip_lock:
+            self._ledger_tip_stat = cur_stat
+            self._ledger_tip_cache = dict(tip) if isinstance(tip, dict) else None
+        return tip
 
     def export_hud_snapshot(self, snapshot_path: Optional[str] = None) -> str:
         """Atomically writes the sanitized hive snapshot for `FritShield-HUD`."""

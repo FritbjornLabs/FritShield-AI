@@ -17,6 +17,7 @@ import argparse
 import os
 import posixpath
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -190,6 +191,32 @@ def verify_https_mirror(remote_https_url: str, branch: str, expected_head: str) 
     return False
 
 
+def _open_tcp_socket_prefer_ipv4(host: str, port: int, timeout: int) -> socket.socket:
+    """Connects via TCP preferring IPv4 so broken/blackholed IPv6 routes don't stall SFTP."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return socket.create_connection((host, port), timeout=timeout)
+    ordered = sorted(infos, key=lambda item: 0 if item[0] == socket.AF_INET else 1)
+    seen_addrs: list[str] = []
+    for _family, _socktype, _proto, _canon, sockaddr in ordered:
+        addr = sockaddr[0]
+        if addr not in seen_addrs:
+            seen_addrs.append(addr)
+    if not seen_addrs:
+        return socket.create_connection((host, port), timeout=timeout)
+    last_err: Exception | None = None
+    per_try_timeout = max(3, min(timeout, 10)) if len(seen_addrs) > 1 else timeout
+    for addr in seen_addrs:
+        try:
+            sock = socket.create_connection((addr, port), timeout=per_try_timeout)
+            sock.settimeout(timeout)
+            return sock
+        except Exception as exc:
+            last_err = exc
+    raise last_err if last_err is not None else OSError(f"Unable to resolve {host}:{port}")
+
+
 def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTPClient]:
     host = (env.get("HOST_ADDR", "") or "").strip()
     user = (env.get("HOST_USER", "") or "").strip()
@@ -224,7 +251,10 @@ def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTP
         raise RuntimeError("Neither SSH_KEY_PATH nor HOST_PASSWORD is configured.")
 
     sftp = None
+    sock = None
     try:
+        sock = _open_tcp_socket_prefer_ipv4(host, port, timeout)
+        connect_kwargs["sock"] = sock
         client.connect(**connect_kwargs)
         sftp = client.open_sftp()
         chan = sftp.get_channel()
@@ -241,6 +271,11 @@ def connect_sftp(env: dict[str, str]) -> tuple[paramiko.SSHClient, paramiko.SFTP
             client.close()
         except Exception:
             pass
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
         raise
 
 
