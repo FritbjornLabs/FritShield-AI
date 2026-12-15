@@ -33,3 +33,26 @@ Expand upon the Telegram Channel Admin architecture to build a **general-purpose
 
 - Text and forensic briefing exports to Google Docs and Google Drive remain the lightweight default.
 - Future upgrade under consideration: optional resumable Google Drive uploads for local IndexedDB video and audio recordings into a dedicated `MindHive/` Drive folder (with progress tracking and manual/Wi-Fi controls).
+
+---
+
+## 3. Custom Security-Specialized Local LM ("Sniper" Model)
+**Status:** Future Exploration (Design & Base-Model Vetting — Not Active Yet)  
+**Builds on:** `knowledgebank/`, `knowledge_gaps.jsonl`, `scripts/train_gemma_from_gaps.py`, `fritnet_host_hive.py` (`ollama_vs_deterministic_agreement`), and local Ollama (`Modelfile.gemma4-fast` / `Modelfile.gemma4-smart`).
+
+### Vision
+Maintain our own narrowly focused, security-hardened local language model family tuned specifically for Linux host defense, network security, ClamAV/EDR triage, and FritShield JSON schemas—operating like a **precision sniper rather than a general-purpose machine gun**. Baking domain rules and schema discipline directly into compact model weights reduces prompt bloat, speeds up local inference, and eliminates small-model contradictions (e.g., low-tier workstation models disagreeing with deterministic guardrails).
+
+### Key Design & Safety Pillars
+1. **Strict Base-Model Vetting (Do Not Inherit a Faulty Upstream Model)**
+   - Before choosing any base checkpoint (e.g., Gemma, Qwen, or another open-weight base), run a formal candidate bake-off against our security drills and deterministic baseline.
+   - Verify license compatibility, upstream provenance/weights integrity (SHA-256 / official safetensors), strict JSON adherence, prompt-injection resistance (`<UNTRUSTED_SYSTEM_LOGS>` / `<UNTRUSTED_REMOTE_DATA>`), and **safe abstention behavior** (refusing to guess when uncertain rather than hallucinating destructive commands).
+2. **Curated Training Dataset from Verified Telemetry & Knowledge Gaps**
+   - Build a clean, secret-redacted, versioned dataset from `knowledgebank/drills/`, vetted `knowledge_gaps.jsonl` resolutions, real false-positive vs. true-positive triage cases, and workstation contradiction logs.
+   - Enforce human/automated dataset review before any training run so poisoned logs or bad verdicts can never enter training data.
+3. **Lightweight LoRA / QLoRA Fine-Tuning & GGUF Packaging**
+   - Train modular LoRA/QLoRA adapters (reproducible runs on modest or on-demand GPU compute) and export quantized **GGUF** artifacts for local Ollama deployment.
+   - Maintain a two-tier family: a Host coordinator checkpoint (replacing/augmenting `gemma4-fast` / `gemma4-smart`) and a compact workstation sibling for low-RAM/CPU nodes.
+4. **Hard Promotion Gates & Shadow-Mode Rollout**
+   - Every candidate checkpoint must pass 100% of `linux_triage_drills.json`, zero validator-blocked hallucinations, zero unsafe command emissions, and a minimum `ollama_vs_deterministic_agreement` threshold.
+   - Run new checkpoints in shadow/comparison mode before promoting them to active triage, with pinned previous GGUF versions for instant rollback.
