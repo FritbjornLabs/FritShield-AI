@@ -8,10 +8,11 @@
 #   3. Root-owned .git/ files left behind by older updater runs
 #   4. FritNet Hive (:8790) health & LAN-scoped UFW rules
 #   5. Core Host services (sentinel-healer, fritnet-host-hive, fritshield-updater,
-#      auditd, clamav-daemon, clamav-freshclam, ollama, ssh) + HUD root bridge
+#      auditd, clamav-daemon, clamav-freshclam, ollama, ssh, usbguard) + HUD bridge
 #   6. User timers/services (sentinel-console.service, website-sentinel.timer)
-#   7. Sudoers syntax typos (/etc/sudoers.d/fritshield-audit)
-#   8. Ollama gemma4-fast skill prompt & 3-layer sync-status.sh parity
+#   7. Sudoers hygiene & orphaned apt repo sources (tailscale.list)
+#   8. GPU driver activation (nouveau vs nvidia reboot check), Ollama gemma4-fast,
+#      & 3-layer sync-status.sh parity
 #
 # Usage:
 #   ./scripts/post-install-check.sh           # Read-only check (no password)
@@ -193,6 +194,18 @@ else
     ROOT_FIXES+=("install_ssh:${LAN_SUBNET:-192.168.12.0/24}")
 fi
 
+if systemctl list-unit-files usbguard.service 2>/dev/null | grep -q '^usbguard\.service'; then
+    if systemctl is-active --quiet usbguard.service 2>/dev/null; then
+        ok "usbguard.service: active"
+    else
+        fail "usbguard.service: installed but NOT active"
+        ROOT_FIXES+=("start_service:usbguard.service")
+    fi
+else
+    fail "usbguard.service is not installed (triggers recurring USBGUARD_INACTIVE alerts in sentinel-healer)"
+    ROOT_FIXES+=("install_usbguard")
+fi
+
 if systemctl is-active --quiet sentinel-console-bridge.timer 2>/dev/null && [ -s /run/sentinel-console-bridge/snapshot.json ]; then
     ok "sentinel-console-bridge.timer active & snapshot present"
 elif [ -x "${CONSOLE_DIR}/install-bridge.sh" ]; then
@@ -217,10 +230,10 @@ else
 fi
 
 # ------------------------------------------------------------------
-# 7. Sudoers typo check (/etc/sudoers.d/fritshield-audit)
+# 7. Sudoers & APT source hygiene
 # ------------------------------------------------------------------
 echo ""
-echo "[7/8] Sudoers hygiene"
+echo "[7/8] Sudoers & APT repository hygiene"
 if [ -f /etc/sudoers.d/fritshield-audit ]; then
     if [ -r /etc/sudoers.d/fritshield-audit ] && grep -qE 'NOWPASSWD|systmctl' /etc/sudoers.d/fritshield-audit 2>/dev/null; then
         fail "/etc/sudoers.d/fritshield-audit contains typos (NOWPASSWD / systmctl)"
@@ -232,11 +245,23 @@ else
     ok "No stale /etc/sudoers.d/fritshield-audit typos"
 fi
 
+if [ -f /etc/apt/sources.list.d/tailscale.list ] && ! command -v tailscale >/dev/null 2>&1; then
+    fail "Orphaned /etc/apt/sources.list.d/tailscale.list left after Tailscale removal (causes apt NO_PUBKEY warning)"
+    ROOT_FIXES+=("clean_tailscale_apt")
+else
+    ok "No orphaned Tailscale APT source files"
+fi
+
 # ------------------------------------------------------------------
-# 8. Ollama gemma4-fast & 3-layer sync-status
+# 8. GPU driver activation, Ollama gemma4-fast, & 3-layer sync-status
 # ------------------------------------------------------------------
 echo ""
-echo "[8/8] Local Ollama model & 3-layer sync parity"
+echo "[8/8] GPU driver activation, Local Ollama model, & 3-layer sync parity"
+if lsmod 2>/dev/null | grep -q '^nouveau\b' && dpkg-query -W -f='${Status}' libnvidia-compute 2>/dev/null | grep -q 'install ok installed'; then
+    warn "NVIDIA driver is installed but kernel is still running nouveau — reboot to activate GPU acceleration (cuts Ollama latency & stops modprobe EDR noise)"
+else
+    ok "No pending nouveau -> NVIDIA driver reboot detected"
+fi
 if command -v ollama >/dev/null 2>&1; then
     if ollama show gemma4-fast --system 2>/dev/null | grep -q 'NO-HALLUCINATION'; then
         ok "Ollama gemma4-fast packaged with Sentinel skill set"
@@ -350,6 +375,18 @@ EOF
                     echo 'apt-get update -qq && apt-get install -y -qq openssh-server'
                     echo 'systemctl enable --now ssh.service'
                     printf 'ufw allow in from %q to any port 22 proto tcp comment "FritNet SSH LAN" || true\n' "$arg"
+                    ;;
+                install_usbguard)
+                    cat <<'EOF'
+apt-get update -qq && apt-get install -y -qq usbguard
+# Lockout-safe bootstrap: allow all currently attached USB keyboards/mice/hubs and strip brittle via-port attributes
+usbguard generate-policy | sed -E 's/ via-port "[^"]*"//g' > /etc/usbguard/rules.conf
+chmod 600 /etc/usbguard/rules.conf
+systemctl enable --now usbguard.service
+EOF
+                    ;;
+                clean_tailscale_apt)
+                    echo 'rm -f /etc/apt/sources.list.d/tailscale.list /usr/share/keyrings/tailscale-archive-keyring.gpg'
                     ;;
                 install_bridge)
                     printf '%q\n' "${CONSOLE_DIR}/install-bridge.sh"
