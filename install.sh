@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root: pkexec /home/someone/sentinel-stack/install.sh (or sudo ./install.sh)"
+    echo "Run as root: pkexec $(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/install.sh (or sudo ./install.sh)"
     exit 1
 fi
 
@@ -438,6 +438,41 @@ if [ -d "${TARGET_HOME}/.config/fritshield-net/hive_tokens" ]; then
         fi
     done
 fi
+# Write /etc/fritnet/update_repos.json and updater.conf for Host fritshield-updater.service
+mkdir -p /etc/fritnet
+python3 - "$TARGET_HOME" << 'PY'
+import json, os, sys
+home = sys.argv[1]
+repos = []
+console_unit = os.path.join(home, ".config", "systemd", "user", "sentinel-console.service")
+console_units = ["sentinel-console.service"] if os.path.isfile(console_unit) else []
+specs = [
+    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["sentinel-healer.service", "fritnet-host-hive.service"]),
+    ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
+    ("fritshield-net", os.path.join(home, "fritshield-net"), []),
+]
+for name, path, units in specs:
+    if os.path.isdir(os.path.join(path, ".git")):
+        repos.append({"name": name, "local_path": path, "remote_name": "origin", "branch": "main", "service_units": units})
+manifest_path = "/etc/fritnet/update_repos.json"
+if not repos and os.path.isfile(manifest_path):
+    try:
+        existing = json.load(open(manifest_path, "r", encoding="utf-8"))
+        if isinstance(existing, list) and existing:
+            repos = existing
+    except Exception:
+        pass
+with open(manifest_path, "w", encoding="utf-8") as f:
+    json.dump(repos, f, indent=2)
+    f.write("\n")
+os.chmod(manifest_path, 0o644)
+if not os.path.exists("/etc/fritnet/updater.conf"):
+    with open("/etc/fritnet/updater.conf", "w", encoding="utf-8") as f:
+        json.dump({"auto_update": True, "poll_interval_sec": 900}, f, indent=2)
+        f.write("\n")
+    os.chmod("/etc/fritnet/updater.conf", 0o644)
+PY
+
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritnet-host-hive.service" /etc/systemd/system/fritnet-host-hive.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
@@ -451,6 +486,8 @@ systemctl restart sentinel-healer.service
 systemctl enable fritnet-host-hive.service
 systemctl restart fritnet-host-hive.service
 systemctl enable fritshield-updater.service
-systemctl restart fritshield-updater.service
+if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
+    systemctl restart fritshield-updater.service
+fi
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."
 echo "Configure off-box alerts (Telegram/Webhook/ntfy/Syslog) or GEMINI_API_KEY in /etc/sentinel-healer/.env, then test with: sudo sentinel-healer test-alert"

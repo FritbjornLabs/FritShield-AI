@@ -84,14 +84,21 @@ def detect_local_lan_subnets() -> List[str]:
                         subnets.append(str(net))
     except Exception:
         pass
-    return subnets or ["192.168.1.0/24"]
+    return subnets or ["192.168.12.0/24"]
 
 
-def build_ufw_hive_commands(port: int = DEFAULT_HIVE_PORT, subnets: Optional[List[str]] = None) -> List[List[str]]:
-    """Builds LAN/VPN-scoped UFW allow commands for the authenticated Hive transport port."""
+def build_ufw_hive_commands(
+    port: int = DEFAULT_HIVE_PORT,
+    subnets: Optional[List[str]] = None,
+    include_vpn: bool = False,
+) -> List[List[str]]:
+    """Builds LAN-scoped UFW allow commands for the authenticated Hive transport port."""
     cmds: List[List[str]] = []
     seen = set()
-    for cidr in (subnets or detect_local_lan_subnets()) + ["100.64.0.0/10", "10.88.0.0/24"]:
+    cidrs = list(subnets or detect_local_lan_subnets())
+    if include_vpn:
+        cidrs.extend(["100.64.0.0/10", "10.88.0.0/24"])
+    for cidr in cidrs:
         if cidr in seen:
             continue
         seen.add(cidr)
@@ -179,16 +186,17 @@ def discover_hive_host(
         if c and c not in probe_hosts:
             probe_hosts.append(c)
 
-    # Check Tailscale peers if installed
-    try:
-        out = subprocess.check_output(["tailscale", "status", "--json"], text=True, timeout=2, stderr=subprocess.DEVNULL)
-        ts = json.loads(out)
-        for peer in (ts.get("Peer") or {}).values():
-            for ip in peer.get("TailscaleIPs", []):
-                if ":" not in str(ip) and str(ip) not in probe_hosts:
-                    probe_hosts.append(str(ip))
-    except Exception:
-        pass
+    # Check Tailscale peers only if an active tailscaled socket exists (Tailscale is retired by default)
+    if os.path.exists("/run/tailscale/tailscaled.sock"):
+        try:
+            out = subprocess.check_output(["tailscale", "status", "--json"], text=True, timeout=2, stderr=subprocess.DEVNULL)
+            ts = json.loads(out)
+            for peer in (ts.get("Peer") or {}).values():
+                for ip in peer.get("TailscaleIPs", []):
+                    if ":" not in str(ip) and str(ip) not in probe_hosts:
+                        probe_hosts.append(str(ip))
+        except Exception:
+            pass
 
     for host in probe_hosts:
         found = _probe_hive_endpoint(host, port, timeout=max(timeout, 0.8))
@@ -199,13 +207,40 @@ def discover_hive_host(
         return None
 
     subnet_hosts: List[str] = []
-    for cidr in detect_local_lan_subnets():
+    scan_cidrs: List[str] = []
+    try:
+        out = subprocess.check_output(["ip", "-j", "addr", "show"], text=True, timeout=3, stderr=subprocess.DEVNULL)
+        ifaces = json.loads(out)
+        if isinstance(ifaces, list):
+            for iface in ifaces:
+                if iface.get("ifname") == "lo":
+                    continue
+                for addr in iface.get("addr_info", []):
+                    if addr.get("family") != "inet":
+                        continue
+                    local_ip = addr.get("local")
+                    prefix = addr.get("prefixlen")
+                    if not local_ip or prefix is None:
+                        continue
+                    net = ipaddress.ip_network(f"{local_ip}/{prefix}", strict=False)
+                    if not net.is_private:
+                        continue
+                    eff_net = net if net.prefixlen >= 24 else ipaddress.ip_network(f"{local_ip}/24", strict=False)
+                    c_str = str(eff_net)
+                    if c_str not in scan_cidrs:
+                        scan_cidrs.append(c_str)
+    except Exception:
+        pass
+    if not scan_cidrs:
+        scan_cidrs = detect_local_lan_subnets()
+
+    for cidr in scan_cidrs:
         try:
             net = ipaddress.ip_network(cidr, strict=False)
             if net.prefixlen >= 24:
                 for ip in net.hosts():
                     s = str(ip)
-                    if s not in probe_hosts:
+                    if s not in probe_hosts and s not in subnet_hosts:
                         subnet_hosts.append(s)
         except ValueError:
             continue
@@ -308,7 +343,10 @@ class FritnetHiveServer:
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": msg})
                         return
                     hive.export_hud_snapshot()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "node_id": nid, "token": tok, "message": msg})
+                    pair_resp: Dict[str, Any] = {"ok": True, "node_id": nid, "token": tok, "message": msg}
+                    if hasattr(hive, "get_c2_pubkey_info"):
+                        pair_resp.update(hive.get_c2_pubkey_info())
+                    self._send_json(HTTPStatus.OK, pair_resp)
                     return
 
                 if self.path == "/hive/v1/handshake":
@@ -554,10 +592,12 @@ def pair_with_hive_host(
     node_id: str,
     token_path: str,
     timeout: int = 10,
+    host_pubkey_path: Optional[str] = None,
 ) -> str:
     """
     Redeems a single-use pairing code with the Fritnet Host and atomically
-    stores the resulting `0600` HMAC token at `token_path` (rejecting symlinks).
+    stores the resulting `0600` HMAC token at `token_path` (rejecting symlinks),
+    plus optionally pins the Host's Ed25519 C2 public key at `host_pubkey_path`.
     """
     if os.path.islink(token_path):
         raise ValueError(f"Refusing symlink token path: {token_path}")
@@ -587,6 +627,37 @@ def pair_with_hive_host(
             f.flush()
     except Exception:
         raise
+
+    pub_pem = resp.get("host_pubkey_pem")
+    if (
+        host_pubkey_path
+        and isinstance(pub_pem, str)
+        and "BEGIN PUBLIC KEY" in pub_pem
+        and not os.path.islink(host_pubkey_path)
+    ):
+        pub_parent = os.path.dirname(os.path.abspath(host_pubkey_path))
+        try:
+            if pub_parent:
+                os.makedirs(pub_parent, mode=0o750, exist_ok=True)
+            pub_tmp = f"{host_pubkey_path}.tmp.{os.getpid()}"
+            pfd = os.open(pub_tmp, flags, 0o644)
+            try:
+                try:
+                    os.fchmod(pfd, 0o644)
+                except OSError:
+                    pass
+                with os.fdopen(pfd, "w", encoding="utf-8") as pf:
+                    pf.write(pub_pem.strip() + "\n")
+                    pf.flush()
+                os.replace(pub_tmp, host_pubkey_path)
+            except Exception:
+                try:
+                    os.unlink(pub_tmp)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
     return token.strip()
 
 

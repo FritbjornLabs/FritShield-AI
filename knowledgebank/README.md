@@ -45,4 +45,4 @@ knowledgebank/
 1. Wire `sentinel_modules/triage_skill.py` to load `manifest.json` + `skills/*.json` and route by `(anomaly_code, component, domain)`.
 2. Build a lightweight evaluation/learning runner script (`scripts/eval_gemma_skills.py`) that quizzes `gemma4-fast` and `gemma4-smart` on `drills/linux_triage_drills.json` (baseline vs skill-loaded) and reports exact pass/fail scores.
 3. Optionally tighten `ollama/Modelfile.gemma4-fast` and `ollama/Modelfile.gemma4-smart` system prompts to reinforce core subsystem boundaries.
-4. Run `scripts/release.sh` and `/home/someone/.local/bin/mirror-to-github` once wired and tested.
+4. Run the test suite and recompile/verify local Ollama Modelfiles once wired and tested.

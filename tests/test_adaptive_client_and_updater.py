@@ -44,15 +44,24 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             validate_64bit_architecture("i686")
 
-        # Tier 1: 2-core 4GB -> qwen2.5:0.5b, num_threads=1, num_ctx=1024
-        t1_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
+        # Low-resource laptops (<8 GB RAM or <4 cores) default to Tier 0 (deterministic_only + Host-delegated AI)
+        t0_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
+        self.assertEqual(t0_low["tier"], 0)
+        self.assertEqual(t0_low["ai_mode"], "deterministic_only")
+        self.assertIsNone(t0_low["model"])
+
+        t0_2core = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0)
+        self.assertEqual(t0_2core["tier"], 0)
+        self.assertEqual(t0_2core["ai_mode"], "deterministic_only")
+
+        # Explicit --tier 1 override still builds Tier 1 profile
+        t1_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0, tier_override=1)
         self.assertEqual(t1_low["tier"], 1)
         self.assertEqual(t1_low["model"], "qwen2.5:0.5b")
         self.assertEqual(t1_low["num_threads"], 1)
         self.assertEqual(t1_low["num_ctx"], 1024)
 
-        # Tier 1: 2-core 8GB -> qwen2.5:1.5b
-        t1_hi = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0)
+        t1_hi = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0, tier_override=1)
         self.assertEqual(t1_hi["tier"], 1)
         self.assertEqual(t1_hi["model"], "qwen2.5:1.5b")
 
@@ -73,7 +82,9 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         write_tier_config(t1_low, config_path=cfg_path)
         self.assertEqual(stat.S_IMODE(os.stat(cfg_path).st_mode), 0o640)
         write_ollama_systemd_dropin(t1_low, dropin_path=dropin_path)
-        self.assertIn("OLLAMA_NUM_THREADS=1", Path(dropin_path).read_text(encoding="utf-8"))
+        dropin_txt = Path(dropin_path).read_text(encoding="utf-8")
+        self.assertIn("OLLAMA_NUM_THREADS=1", dropin_txt)
+        self.assertIn("MemoryMax=1536M", dropin_txt)
 
         # Downgrade 1 -> 0 (deterministic_only)
         self.assertTrue(should_auto_downgrade(2, available_ram_mb=1024.0))
@@ -86,19 +97,26 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         tok_dir = str(self.root / "tokens")
         snap_path = str(self.root / "hive_snapshot.json")
         ledger = ForensicLedger(str(self.root / "ledger.jsonl"))
-        hive = FritnetHostHive(ledger=ledger, token_dir=tok_dir, snapshot_path=snap_path)
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=tok_dir,
+            snapshot_path=snap_path,
+            knowledge_gaps_path=str(self.root / "gaps_downgrade.jsonl"),
+        )
         tok = hive.register_node("ws-2core")
 
-        t1 = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
+        t1 = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0, tier_override=1)
 
         def _timeout_ollama(*_a):
             raise socket.timeout("timed out")
 
+        runtime_tier_path = str(self.root / "runtime_tier.json")
         client = FritnetClientAI(
             node_id="ws-2core",
             token=tok,
             tier_profile=t1,
-            resource_reader=lambda: {"cpu_percent": 20.0, "ram_percent": 40.0, "gpu_available": False},
+            runtime_tier_path=runtime_tier_path,
+            resource_reader=lambda: {"cpu_percent": 20.0, "ram_percent": 40.0, "mem_available_mb": 2048.0, "gpu_available": False},
             network_reader=lambda: {
                 "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
                 "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
@@ -108,12 +126,13 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
             ollama_requester=_timeout_ollama,
         )
 
-        # Two consecutive timeouts must downgrade Tier 1 -> Tier 0 (deterministic_only)
+        # Two consecutive timeouts must downgrade Tier 1 -> Tier 0 (deterministic_only) & persist runtime_tier.json
         d1 = client.prepare_connection_handshake()
         self.assertEqual(d1["inference_mode"], "deterministic_fallback")
         d2 = client.prepare_connection_handshake()
         self.assertEqual(client.hardware_tier, 0)
         self.assertEqual(client.ai_mode, "deterministic_only")
+        self.assertTrue(os.path.isfile(runtime_tier_path))
         d3 = client.prepare_connection_handshake()
         self.assertEqual(d3["inference_mode"], "deterministic_only")
 
@@ -255,7 +274,12 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         snap_path = str(self.root / "hive_snapshot.json")
         cmd_db = str(self.root / "hive_commands.db")
         ledger = ForensicLedger(str(self.root / "cmd_ledger.jsonl"))
-        hive = FritnetHostHive(ledger=ledger, token_dir=tok_dir, snapshot_path=snap_path)
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=tok_dir,
+            snapshot_path=snap_path,
+            knowledge_gaps_path=str(self.root / "gaps_busy.jsonl"),
+        )
         tok = hive.register_node("ws-busy")
 
         client = FritnetClientAI(
@@ -335,7 +359,12 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
 
         ledger = ForensicLedger(str(self.root / "cache_ledger.jsonl"))
         ledger.append("test", "info", "unit", "CODE", "entry 1", {})
-        hive = FritnetHostHive(ledger=ledger, token_dir=str(self.root / "toks"), snapshot_path=str(self.root / "snap.json"))
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=str(self.root / "toks"),
+            snapshot_path=str(self.root / "snap.json"),
+            knowledge_gaps_path=str(self.root / "gaps_snap.jsonl"),
+        )
 
         lock_held_from_other_thread = []
         orig_tip = ledger.get_tip_checkpoint
@@ -396,6 +425,183 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         if owner != "root":
             self.assertEqual(captured_kwargs.get("user"), owner)
+
+    def test_pairing_ipc_and_pubkey_pinning_over_http(self) -> None:
+        from sentinel_modules.c2_protocol import save_ed25519_keypair
+        from sentinel_modules.fritnet_transport import pair_with_hive_host
+
+        priv_path = str(self.root / "host_privkey.ed25519")
+        pub_path = str(self.root / "host_pubkey.ed25519")
+        save_ed25519_keypair(priv_path, pub_path, overwrite=True)
+
+        tok_dir = str(self.root / "tokens")
+        snap_path = str(self.root / "hive_snapshot.json")
+        cmd_db = str(self.root / "hive_commands.db")
+        ledger = ForensicLedger(str(self.root / "ledger.jsonl"))
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=tok_dir,
+            snapshot_path=snap_path,
+            c2_privkey_path=priv_path,
+            knowledge_gaps_path=str(self.root / "gaps_pair.jsonl"),
+        )
+        enq = FritnetHostHive.enqueue_local_pairing_code(cmd_db, ttl_sec=600)
+        self.assertEqual(hive.drain_local_pairing_codes(cmd_db), 1)
+        self.assertEqual(hive.drain_local_pairing_codes(cmd_db), 0)
+
+        srv = FritnetHiveServer(hive, bind_host="127.0.0.1", port=0)
+        host, port = srv.start()
+        try:
+            client_tok = str(self.root / "client_node.token")
+            client_pub = str(self.root / "pinned_host_pubkey.ed25519")
+            tok = pair_with_hive_host(
+                f"http://{host}:{port}",
+                enq["code"],
+                "laptop-pair-ipc",
+                client_tok,
+                host_pubkey_path=client_pub,
+            )
+            self.assertGreaterEqual(len(tok), 32)
+            self.assertTrue(os.path.isfile(client_tok))
+            self.assertTrue(os.path.isfile(client_pub))
+            self.assertIn("BEGIN PUBLIC KEY", Path(client_pub).read_text(encoding="utf-8"))
+        finally:
+            srv.stop()
+
+    def test_laptop_safe_deadman_caps_at_elevated_and_recovers(self) -> None:
+        from sentinel_modules.breach_state_machine import CollectiveBreachStateMachine, NodePosture
+
+        locks = []
+        sm = CollectiveBreachStateMachine(
+            node_id="ws-laptop",
+            state_path=str(self.root / "posture.json"),
+            lock_path=str(self.root / "containment.lock"),
+            ai_lock_callback=lambda locked, reason: locks.append((locked, reason)),
+            deadman_missed_heartbeats=3,
+            deadman_contain_on_missed_heartbeat=False,
+        )
+        for _ in range(5):
+            res = sm.record_missed_heartbeat()
+        self.assertEqual(sm.posture, NodePosture.ELEVATED)
+        self.assertEqual(res["trigger_source"], "deadman_switch_elevated")
+        self.assertTrue(res.get("audit_lock"))
+        self.assertFalse(os.path.exists(str(self.root / "containment.lock")))
+        self.assertTrue(any(locked for locked, _ in locks))
+
+        # Returning to LAN with authenticated heartbeat restores NORMAL (never recovers from CONTAINMENT)
+        hb = sm.record_authenticated_heartbeat(host_ip="192.168.12.129")
+        self.assertEqual(hb["posture"], "NORMAL")
+        self.assertEqual(sm.posture, NodePosture.NORMAL)
+
+    def test_tier1_contradiction_sanitizes_summary_and_unprofiled_defaults_tier0(self) -> None:
+        # Missing client_tier.json without explicit model/requester must default to Tier 0 deterministic_only
+        unprofiled = FritnetClientAI(
+            node_id="ws-unprofiled",
+            token="b" * 64,
+            tier_config_path=str(self.root / "does_not_exist.json"),
+            runtime_tier_path=str(self.root / "no_runtime_tier.json"),
+        )
+        self.assertEqual(unprofiled.hardware_tier, 0)
+        self.assertEqual(unprofiled.ai_mode, "deterministic_only")
+
+        # Contradictory Tier-1 Ollama response must have summary/findings sanitized to deterministic baseline
+        client = FritnetClientAI(
+            node_id="ws-sanitize",
+            token="c" * 64,
+            tier_profile={"tier": 1, "ai_mode": "ollama", "model": "qwen2.5:0.5b", "num_ctx": 1024},
+            resource_reader=lambda: {"cpu_percent": 10.0, "ram_percent": 30.0, "mem_available_mb": 2048.0, "gpu_available": False},
+            network_reader=lambda: {
+                "interfaces": [{"ifname": "wlan0", "operstate": "UP", "addr_count": 1}],
+                "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                "active_sockets_summary": {"listening": 1, "established": 0, "external_established": 0},
+            },
+            service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+            ollama_requester=lambda *_a: {
+                "message": {
+                    "content": json.dumps({
+                        "attestation_score": 20,
+                        "risk_level": "high",
+                        "summary": "CRITICAL ransomware attack detected on system!",
+                        "skill_refs": ["TI-01"],
+                        "findings": [{"category": "file", "indicator": "fake", "severity": "high", "detail": "hallucinated", "recommended_action": "quarantine"}],
+                        "peer_questions": [],
+                    })
+                }
+            },
+        )
+        digest = client.prepare_connection_handshake(raw_events=[])
+        rep = digest["ai_report"]
+        self.assertTrue(rep.get("tier1_guard_override"))
+        self.assertEqual(rep["risk_level"], "low")
+        self.assertNotIn("ransomware", rep["summary"].lower())
+        self.assertEqual(rep["findings"], [])
+        self.assertGreaterEqual(digest["attestation_score"], 95.0)
+
+    def test_updater_surfaces_reconcile_error_restart_self_and_notifies(self) -> None:
+        upstream = self.root / "upstream.git"
+        work = self.root / "sentinel-stack"
+        subprocess.run(["git", "init", "--bare", str(upstream)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(upstream), str(work)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(work), "checkout", "-b", "main"], check=True, capture_output=True)
+        (work / "updater").mkdir()
+        (work / "updater" / "suite_updater.py").write_text("# v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        pusher = self.root / "pusher"
+        subprocess.run(["git", "clone", "-b", "main", str(upstream), str(pusher)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(pusher), "config", "user.name", "Test"], check=True)
+        (pusher / "updater" / "suite_updater.py").write_text("# v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(pusher), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(pusher), "commit", "-m", "v2"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
+
+        manifest = self.root / "repos.json"
+        manifest.write_text(json.dumps([{"name": "sentinel-stack", "local_path": str(work), "remote_name": "origin", "branch": "main", "service_units": []}]), encoding="utf-8")
+        conf = self.root / "updater.conf"
+        conf.write_text(json.dumps({"auto_update": True, "poll_interval_sec": 900}), encoding="utf-8")
+        status_p = self.root / "nested" / "updater_status.json"
+        notifs = []
+
+        def _fake_notify(title, body, **kw):
+            notifs.append((title, body, kw))
+            return 1
+
+        # 1. Successful self-update sets restart_self_required=True and sends desktop notification
+        res = run_update_cycle(
+            manifest_path=str(manifest),
+            conf_path=str(conf),
+            status_path=str(status_p),
+            reconciler=lambda _r: None,
+            service_restarter=lambda _u: None,
+            notifier=_fake_notify,
+        )
+        self.assertTrue(res["restart_self_required"])
+        self.assertEqual(res["repos"][0]["status"], "updated")
+        self.assertTrue(status_p.is_file())
+        self.assertTrue(any("Installed" in t for t, _, _ in notifs))
+
+        # 2. Reconciler failure surfaces reconcile_error and sends critical alert
+        (pusher / "updater" / "suite_updater.py").write_text("# v3\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(pusher), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(pusher), "commit", "-m", "v3"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
+        notifs.clear()
+        res_err = run_update_cycle(
+            manifest_path=str(manifest),
+            conf_path=str(conf),
+            status_path=str(status_p),
+            reconciler=lambda _r: (_ for _ in ()).throw(RuntimeError("boom install failed")),
+            service_restarter=lambda _u: None,
+            notifier=_fake_notify,
+        )
+        self.assertEqual(res_err["repos"][0]["status"], "reconcile_error")
+        self.assertIn("boom install failed", res_err["repos"][0]["error"])
+        self.assertTrue(any(kw.get("urgency") == "critical" for _, _, kw in notifs))
 
 
 if __name__ == "__main__":

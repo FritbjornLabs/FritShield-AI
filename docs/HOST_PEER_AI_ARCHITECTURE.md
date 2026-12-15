@@ -10,7 +10,7 @@ This architecture rests on **five pillars**:
 
 ## Pillar 1: 1:1 `knowledgebank/` Mirroring (Host <-> Workstations)
 
-- **Canonical Source of Truth**: `/home/someone/sentinel-stack/knowledgebank/`.
+- **Canonical Source of Truth**: `~/sentinel-stack/knowledgebank/`.
 - **Workstation Skill Definitions**: Compact Markdown skills with YAML-like frontmatter under `knowledgebank/workstation_skills/<skill_id>/SKILL.md` across four shared domains (`WORKSTATION_SKILL_IDS`):
   1. `telemetry_triage` (`TT-01..TT-04`): Noise filtering (`apt`, `dpkg`, `clamav`, `__pycache__`), temp-dir normalization, and `ai_report` JSON schema rules.
   2. `threat_indicators` (`TI-01..TI-05`): High-entropy ELF binaries (`>= 7.2`), unsigned temp scripts (`/tmp`, `/var/tmp`, `/dev/shm`), `memfd:` execution, suspicious hashes, anomalous outbound C2 sockets, auth failure spikes, and USB peripheral deltas.
@@ -65,7 +65,7 @@ Workstations vary from constrained 2-core laptops (`Tier 1`) to multi-core/GPU n
 
 ## Pillar 4: Cross-Peer Correlation & Host AI (`gemma4-smart`) Orchestration
 
-- **Thread-Safe State & Non-Blocking Inference**: `FritnetHostHive` protects shared state (`nodes`, `tasks`, `ai_advisories`, `peer_clam_results`, `last_advisories_by_node`, `_indicator_to_nodes`) with `self._state_lock = threading.RLock()`, and **never** holds `_state_lock` across `ai_evaluator` or loopback Ollama HTTP calls (`host_ai_timeout_sec` clamped to `1.0..6.0`s, default `5.0`s).
+- **Thread-Safe State & Non-Blocking Inference**: `FritnetHostHive` protects shared state (`nodes`, `tasks`, `ai_advisories`, `peer_clam_results`, `last_advisories_by_node`, `_indicator_to_nodes`) with `self._state_lock = threading.RLock()`, and **never** holds `_state_lock` across `ai_evaluator` or loopback Ollama HTTP calls (`host_ai_timeout_sec` clamped to `1.0..60.0`s, default `15.0`s, guarded by non-blocking `_host_ollama_lock`).
 - **Cross-Peer Correlation**: `ingest_client_digest()` correlates `sha256`, `remote_ip`, and `ai_report.findings[].indicator` (`_indicator_to_nodes` emitting `cross_node_ai_indicator_correlation` alerts), as well as high/critical risk levels and non-baseline `skill_refs` across connected peers.
 - **Red-Flag Ordering & Cooldown**: `auto_clam_on_redflag` runs **before** `evaluate_peer_ai_report()`, updating `_last_node_clam_epoch[nid]` (120s cooldown) so AI recommendations never suppress or duplicate red-flag ClamAV scans.
 - **Targeted Rejection Preservation**: `submit_task_result()` records terminal `status="rejected"` without stripping `assigned_to` or re-queuing for `clam_scan`, `containment_audit_lock`, or targeted tasks.

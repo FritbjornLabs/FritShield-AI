@@ -239,9 +239,11 @@ class TestFritnetTwoTierHive(unittest.TestCase):
         self.assertGreaterEqual(count, 3)
 
     def test_live_http_hive_server_discovery_sync_and_ufw_rules(self) -> None:
-        cmds = build_ufw_hive_commands(port=8790, subnets=["192.168.1.0/24"])
-        self.assertTrue(any("192.168.1.0/24" in c and "8790" in c for c in cmds))
-        self.assertTrue(any("100.64.0.0/10" in c and "8790" in c for c in cmds))
+        cmds = build_ufw_hive_commands(port=8790, subnets=["192.168.12.0/24"])
+        self.assertTrue(any("192.168.12.0/24" in c and "8790" in c for c in cmds))
+        self.assertFalse(any("100.64.0.0/10" in c for c in cmds))
+        vpn_cmds = build_ufw_hive_commands(port=8790, subnets=["192.168.12.0/24"], include_vpn=True)
+        self.assertTrue(any("100.64.0.0/10" in c and "8790" in c for c in vpn_cmds))
 
         hive = FritnetHostHive(ledger=self.ledger, token_dir=self.token_dir, snapshot_path=self.snapshot_path)
         tok = hive.register_node("laptop-02")

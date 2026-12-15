@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # sync-status.sh - Read-only 3-layer drift checker for Sentinel Stack:
-#   1. Local Git Repository (/home/someone/sentinel-stack)
+#   1. Local Git Repository (~/sentinel-stack)
 #   2. Live Installed System (/usr/local/bin, /opt/sentinel-healer, systemd)
 #   3. Remote Git Mirror (https://fritbjornlabs.com/repos/sentinel-stack.git)
 

@@ -29,6 +29,9 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 TIER_ARG=""
 MODEL_ARG=""
 HOST_ARG=""
+PAIR_CODE=""
+HOST_PUBKEY_FILE=""
+HOST_PUBKEY_B64=""
 TOKEN_FILE="/var/lib/fritshield/node.token"
 LEGACY_ETC_TOKEN_FILE="/etc/fritshield/node.token"
 LEGACY_TOKEN_FILE="${TARGET_HOME}/.config/fritshield-net/node.token"
@@ -38,9 +41,12 @@ while [ "$#" -gt 0 ]; do
         --tier) TIER_ARG="${2:-}"; shift 2 ;;
         --model) MODEL_ARG="${2:-}"; shift 2 ;;
         --host) HOST_ARG="${2:-}"; shift 2 ;;
+        --pair) PAIR_CODE="${2:-}"; shift 2 ;;
+        --host-pubkey-file) HOST_PUBKEY_FILE="${2:-}"; shift 2 ;;
+        --host-pubkey-b64) HOST_PUBKEY_B64="${2:-}"; shift 2 ;;
         --token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--tier 0|1|2|3] [--model MODEL] [--host HOST_URL] [--token-file PATH]"
+            echo "Usage: $0 [--tier 0|1|2|3] [--model MODEL] [--host HOST_URL] [--pair CODE] [--host-pubkey-file PATH | --host-pubkey-b64 B64] [--token-file PATH]"
             exit 0
             ;;
         *)
@@ -67,10 +73,17 @@ chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
 chown fritshield:fritshield /run/fritshield
 chmod 755 /run/fritshield
 
-# Ensure Python crypto + schema dependencies for system /usr/bin/python3
+# Ensure Python crypto + schema + desktop notification dependencies for system /usr/bin/python3
+NEED_PKGS=()
 if ! python3 -c "import cryptography, pydantic" >/dev/null 2>&1; then
-    echo "[install-client] Installing python3-cryptography & python3-pydantic..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-cryptography python3-pydantic || echo "[WARN] Could not install python3-cryptography/python3-pydantic automatically."
+    NEED_PKGS+=(python3-cryptography python3-pydantic)
+fi
+if ! command -v notify-send >/dev/null 2>&1; then
+    NEED_PKGS+=(libnotify-bin)
+fi
+if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
+    echo "[install-client] Installing ${NEED_PKGS[*]}..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${NEED_PKGS[@]}" || echo "[WARN] Could not install ${NEED_PKGS[*]} automatically."
 fi
 
 # Install root-owned C2 privilege-separated helpers and scoped sudoers policy
@@ -91,7 +104,7 @@ cp "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
 chmod 755 /opt/sentinel-healer/fritnet_hive.py
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
-for dir_name in sentinel_modules client updater knowledgebank; do
+for dir_name in sentinel_modules client updater knowledgebank ollama; do
     if [ -d "${SCRIPT_DIR}/${dir_name}" ]; then
         rm -rf "/opt/sentinel-healer/${dir_name}"
         cp -R "${SCRIPT_DIR}/${dir_name}" "/opt/sentinel-healer/${dir_name}"
@@ -115,22 +128,56 @@ if [ -f /etc/fritnet/client_tier.json ]; then
 fi
 
 AI_MODE="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
-TIER_NUM="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("tier", 1))')"
+TIER_NUM="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("tier", 0))')"
 MODEL_NAME="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("model") or "")')"
-CPU_QUOTA="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("cpu_quota", "50%"))')"
+CPU_QUOTA="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("cpu_quota", "25%"))')"
 NICE_VAL="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("nice", 10))')"
+if [ "${TIER_NUM:-0}" -le 1 ] 2>/dev/null; then
+    MEM_HIGH="128M"
+    MEM_MAX="192M"
+    CLIENT_INTERVAL="60"
+else
+    MEM_HIGH="256M"
+    MEM_MAX="384M"
+    CLIENT_INTERVAL="30"
+fi
 
 # Ensure ClamAV CLI + freshclam signatures are installed on every workstation,
-# while keeping clamav-daemon disabled/idle (0 MB RAM) on low-RAM Tier 0/1 nodes
+# while keeping clamav-daemon disabled/idle (0 MB RAM) on Tier 0/1/2 laptops
 # until the Host pushes an on-demand or idle-scheduled scan.
 if ! command -v clamscan >/dev/null 2>&1; then
     echo "[install-client] Installing clamav & clamav-freshclam..."
     DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clamav clamav-freshclam || echo "[WARN] Could not install clamav automatically."
 fi
 systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
-if [ "${TIER_NUM:-1}" -le 1 ] 2>/dev/null; then
+if [ "${TIER_NUM:-0}" -le 2 ] 2>/dev/null; then
     systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
     echo "[install-client] Tier ${TIER_NUM}: clamav-daemon kept idle (0 MB RAM); Host-pushed scans will use one-shot clamscan."
+fi
+
+# Optional explicit Host C2 Ed25519 public key pinning during onboarding
+if [ -n "$HOST_PUBKEY_FILE" ] && [ -f "$HOST_PUBKEY_FILE" ] && [ ! -L "$HOST_PUBKEY_FILE" ]; then
+    install -m 644 -o root -g fritshield "$HOST_PUBKEY_FILE" /etc/fritshield/host_pubkey.ed25519
+elif [ -n "$HOST_PUBKEY_B64" ]; then
+    python3 - "$HOST_PUBKEY_B64" << 'PY'
+import base64, sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives import serialization
+raw = base64.b64decode(sys.argv[1].strip())
+pub = Ed25519PublicKey.from_public_bytes(raw)
+pem = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+with open("/etc/fritshield/host_pubkey.ed25519", "wb") as f:
+    f.write(pem)
+PY
+    chown root:fritshield /etc/fritshield/host_pubkey.ed25519
+    chmod 644 /etc/fritshield/host_pubkey.ed25519
+fi
+
+# Optional single-use pairing during install (writes /var/lib/fritshield/node.token + pins host_pubkey.ed25519)
+if [ -n "$PAIR_CODE" ]; then
+    PAIR_CMD=(/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --once --pair "$PAIR_CODE" --token-path "$TOKEN_FILE" --host-pubkey /etc/fritshield/host_pubkey.ed25519)
+    [ -n "$HOST_ARG" ] && PAIR_CMD+=(--host "$HOST_ARG")
+    "${PAIR_CMD[@]}" || echo "[WARN] Initial pairing failed; run pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair <CODE> --token-path ${TOKEN_FILE} later."
 fi
 
 # Migrate legacy node token if needed and enforce 0600 fritshield:fritshield on token file
@@ -160,11 +207,19 @@ if [ "$AI_MODE" = "ollama" ]; then
     systemctl enable ollama.service >/dev/null 2>&1 || true
     systemctl restart ollama.service || true
     if [ -n "$MODEL_NAME" ]; then
-        echo "[install-client] Pulling tier-matched model: ${MODEL_NAME}"
-        ollama pull "$MODEL_NAME" || echo "[WARN] Failed to pull ${MODEL_NAME}; client will auto-fallback to deterministic_only if needed."
+        if [ "$MODEL_NAME" = "gemma4-fast" ] && [ -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast ]; then
+            echo "[install-client] Building custom model gemma4-fast from gemma4:e2b..."
+            (ollama pull gemma4:e2b && ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast) || echo "[WARN] Failed to build gemma4-fast; client will auto-fallback to deterministic_only if needed."
+        elif [ "$MODEL_NAME" = "gemma4-smart" ] && [ -f /opt/sentinel-healer/ollama/Modelfile.gemma4-smart ]; then
+            echo "[install-client] Building custom model gemma4-smart from gemma4:e4b..."
+            (ollama pull gemma4:e4b && ollama create gemma4-smart -f /opt/sentinel-healer/ollama/Modelfile.gemma4-smart) || echo "[WARN] Failed to build gemma4-smart; client will auto-fallback to deterministic_only if needed."
+        else
+            echo "[install-client] Pulling tier-matched model: ${MODEL_NAME}"
+            ollama pull "$MODEL_NAME" || echo "[WARN] Failed to pull ${MODEL_NAME}; client will auto-fallback to deterministic_only if needed."
+        fi
     fi
 else
-    echo "[install-client] Tier 0 (deterministic_only): skipping Ollama install/pull."
+    echo "[install-client] Tier 0 (deterministic_only + Host-delegated AI): skipping Ollama install/pull."
 fi
 
 # Install hardened tier-matched fritnet-client-ai.service (system unit running as fritshield)
@@ -172,19 +227,23 @@ HOST_FLAG=""
 [ -n "$HOST_ARG" ] && HOST_FLAG="--host ${HOST_ARG} "
 cat > /etc/systemd/system/fritnet-client-ai.service <<EOF
 [Unit]
-Description=Fritnet Tier-1 Adaptive Client Edge Sentinel & C2 Agent
+Description=Fritnet Adaptive Client Edge Sentinel & C2 Agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
 User=fritshield
 Group=fritshield
-ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client ${HOST_FLAG}--interval 30 --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client ${HOST_FLAG}--interval ${CLIENT_INTERVAL} --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
 Restart=always
 RestartSec=10
 Nice=${NICE_VAL}
 CPUQuota=${CPU_QUOTA}
+MemoryHigh=${MEM_HIGH}
+MemoryMax=${MEM_MAX}
 RuntimeDirectory=fritshield
 RuntimeDirectoryMode=0755
 StateDirectory=fritshield
@@ -194,7 +253,7 @@ RestrictSUIDSGID=no
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-ReadWritePaths=/var/lib/fritshield /run/fritshield
+ReadWritePaths=/var/lib/fritshield /run/fritshield /etc/fritshield
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
@@ -222,9 +281,11 @@ python3 - "$TARGET_HOME" << 'PY'
 import json, os, sys
 home = sys.argv[1]
 repos = []
+console_unit = os.path.join(home, ".config", "systemd", "user", "sentinel-console.service")
+console_units = ["sentinel-console.service"] if os.path.isfile(console_unit) else []
 specs = [
     ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["fritnet-client-ai.service"]),
-    ("sentinel-console", os.path.join(home, "sentinel-console"), ["sentinel-console.service"]),
+    ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
     ("fritshield-net", os.path.join(home, "fritshield-net"), []),
 ]
 for name, path, units in specs:
@@ -259,7 +320,9 @@ systemctl enable fritnet-client-ai.service
 systemctl restart fritnet-client-ai.service
 if [ -f /etc/systemd/system/fritshield-updater.service ]; then
     systemctl enable fritshield-updater.service
-    systemctl restart fritshield-updater.service
+    if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
+        systemctl restart fritshield-updater.service
+    fi
 fi
 
 echo "[OK] Fritnet 64-bit workstation client installed (mode=${AI_MODE}, model=${MODEL_NAME:-none}, CPUQuota=${CPU_QUOTA})."

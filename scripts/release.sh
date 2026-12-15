@@ -94,8 +94,8 @@ check_privacy_hygiene() {
     # 2. Scan tracked files for private keys, real API keys/passwords, or internal webhost paths
     local secret_hits
     secret_hits="$(git -C "$REPO_DIR" grep -nI -E \
-        'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY|AIza[0-9A-Za-z_-]{20,}|AQ\.[A-Za-z0-9_-]{20,}|HOST_PASSWORD=[^[:space:]"'"'"']+|TELEGRAM_BOT_TOKEN=[0-9]+:[A-Za-z0-9_-]+|webspace-host\.com|clickandbuilds' \
-        -- ':!scripts/release.sh' || true)"
+        'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY|AIza[0-9A-Za-z_-]{20,}|AQ\.[A-Za-z0-9_-]{20,}|HOST_PASSWORD=[^[:space:]"'"'"']+|TELEGRAM_BOT_TOKEN=[0-9]+:[A-Za-z0-9_-]+|webspace-host\.com|clickandbuilds|/home/someone/' \
+        -- ':!scripts/release.sh' ':!AGENTS.md' ':!tests/test_hardening.py' ':!docs/SECURITY_AUDIT_SUMMARY.md' || true)"
     if [ -n "$secret_hits" ]; then
         echo "[BLOCKED] Potential secret or private host detail found in tracked files:" >&2
         printf "%s\n" "$secret_hits" | sed 's/^/          /' >&2

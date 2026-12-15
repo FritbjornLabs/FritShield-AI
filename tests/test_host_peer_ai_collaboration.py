@@ -117,7 +117,7 @@ class TestKnowledgebankWorkstationSkillsAndMirroring(unittest.TestCase):
     def test_installers_and_suite_updater_sync_knowledgebank_1_to_1(self) -> None:
         install_client_sh = (REPO_ROOT / "install-client.sh").read_text(encoding="utf-8")
         install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
-        self.assertIn("for dir_name in sentinel_modules client updater knowledgebank; do", install_client_sh)
+        self.assertIn("for dir_name in sentinel_modules client updater knowledgebank ollama; do", install_client_sh)
         self.assertIn("find /opt/sentinel-healer/knowledgebank -type d -exec chmod 755 {} +", install_client_sh)
         self.assertIn("find /opt/sentinel-healer/knowledgebank -type f -exec chmod 644 {} +", install_client_sh)
         self.assertIn('cp -R "${SCRIPT_DIR}/knowledgebank" /opt/sentinel-healer/knowledgebank', install_sh)

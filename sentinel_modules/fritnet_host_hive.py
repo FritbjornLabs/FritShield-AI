@@ -17,6 +17,7 @@ Higher-context native AI orchestrator integrated with `sentinel-stack`:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import json
 import math
@@ -310,11 +311,105 @@ class FritnetHostHive:
         """Creates a single-use, time-limited pairing code for zero-scp node enrollment."""
         raw = secrets.token_hex(6).upper()
         code = f"FRIT-{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
-        self._pairing_codes[code] = {
-            "node_id": sanitize_node_id(node_id) if node_id else None,
-            "expires_at": time.time() + max(30, min(3600, int(ttl_sec))),
-        }
+        with self._state_lock:
+            self._pairing_codes[code] = {
+                "node_id": sanitize_node_id(node_id) if node_id else None,
+                "expires_at": time.time() + max(30, min(3600, int(ttl_sec))),
+            }
         return code
+
+    @staticmethod
+    def enqueue_local_pairing_code(
+        db_path: str,
+        code: Optional[str] = None,
+        node_id: Optional[str] = None,
+        ttl_sec: int = 600,
+    ) -> Dict[str, Any]:
+        """Enqueues a single-use pairing code into the local SQLite IPC DB for an active Host Hive service."""
+        norm_code = str(code or "").strip().upper()
+        if not norm_code:
+            raw = secrets.token_hex(6).upper()
+            norm_code = f"FRIT-{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
+        norm_nid = sanitize_node_id(node_id) if node_id else None
+        ttl = max(30, min(3600, int(ttl_sec)))
+        now = time.time()
+        expires_at = now + ttl
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pairing_codes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    node_id TEXT,
+                    created_epoch REAL NOT NULL,
+                    expires_epoch REAL NOT NULL,
+                    processed INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO pairing_codes (code, node_id, created_epoch, expires_epoch, processed) VALUES (?, ?, ?, ?, 0)",
+                (norm_code, norm_nid, now, expires_at),
+            )
+            conn.commit()
+        return {"code": norm_code, "node_id": norm_nid, "ttl_sec": ttl, "expires_at": expires_at}
+
+    def drain_local_pairing_codes(self, db_path: str) -> int:
+        """Drains pending local CLI/HUD pairing codes from `db_path` into the active Host Hive."""
+        if not os.path.isfile(db_path):
+            return 0
+        count = 0
+        now = time.time()
+        try:
+            with contextlib.closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
+                conn.row_factory = sqlite3.Row
+                has_tbl = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='pairing_codes'"
+                ).fetchone()
+                if not has_tbl:
+                    return 0
+                rows = conn.execute(
+                    "SELECT id, code, node_id, expires_epoch FROM pairing_codes WHERE processed = 0 ORDER BY id ASC"
+                ).fetchall()
+                with self._state_lock:
+                    for row in rows:
+                        code = str(row["code"]).strip().upper()
+                        exp = float(row["expires_epoch"])
+                        if code and exp > now:
+                            self._pairing_codes[code] = {
+                                "node_id": sanitize_node_id(row["node_id"]) if row["node_id"] else None,
+                                "expires_at": exp,
+                            }
+                            count += 1
+                        conn.execute("UPDATE pairing_codes SET processed = 1 WHERE id = ?", (row["id"],))
+                conn.commit()
+        except sqlite3.OperationalError:
+            return 0
+        return count
+
+    def get_c2_pubkey_info(self) -> Dict[str, str]:
+        """Returns PEM + SHA-256 fingerprint of the Host's Ed25519 C2 public key if configured."""
+        candidates: List[str] = []
+        if self.c2_privkey_path:
+            priv_dir = os.path.dirname(os.path.abspath(self.c2_privkey_path))
+            candidates.append(os.path.join(priv_dir, "host_pubkey.ed25519"))
+        candidates.append("/etc/fritshield/host_pubkey.ed25519")
+        for pub_path in candidates:
+            try:
+                if os.path.isfile(pub_path) and not os.path.islink(pub_path):
+                    with open(pub_path, "rb") as pf:
+                        raw = pf.read()
+                    if b"BEGIN PUBLIC KEY" in raw:
+                        return {
+                            "host_pubkey_pem": raw.decode("utf-8"),
+                            "host_pubkey_fingerprint": hashlib.sha256(raw).hexdigest()[:16],
+                        }
+            except OSError:
+                continue
+        return {}
 
     def redeem_pairing_code(self, pair_code: str, node_id: str) -> Tuple[bool, str, Optional[str]]:
         """
@@ -325,15 +420,16 @@ class FritnetHostHive:
         if not submitted:
             return False, "Missing pairing code", None
 
-        matched_key: Optional[str] = None
-        for key in list(self._pairing_codes.keys()):
-            if hmac.compare_digest(submitted, key):
-                matched_key = key
-                break
-        if matched_key is None:
-            return False, "Invalid or already-used pairing code", None
+        with self._state_lock:
+            matched_key: Optional[str] = None
+            for key in list(self._pairing_codes.keys()):
+                if hmac.compare_digest(submitted, key):
+                    matched_key = key
+                    break
+            if matched_key is None:
+                return False, "Invalid or already-used pairing code", None
 
-        entry = self._pairing_codes.pop(matched_key)
+            entry = self._pairing_codes.pop(matched_key)
         if time.time() > float(entry["expires_at"]):
             return False, "Pairing code expired", None
 
@@ -1233,7 +1329,11 @@ class FritnetHostHive:
         provider = "host_deterministic_fallback"
         verdict = "benign"
         out_risk = risk_level
-        summary = ai_report.get("summary") or f"Routine healthy posture from {nid}; no threats detected."
+        has_client_contradiction = bool(ai_report.get("tier1_guard_override") or ai_report.get("model_contradictions"))
+        if has_client_contradiction and risk_level == "low":
+            summary = f"Routine healthy posture from {nid}; deterministic baseline verified (client model contradiction suppressed)."
+        else:
+            summary = ai_report.get("summary") or f"Routine healthy posture from {nid}; no threats detected."
         answers: List[Dict[str, Any]] = []
         skill_refs: List[str] = list(ai_report.get("skill_refs") or ["telemetry_triage"])
         recommended_tasks: List[str] = []
@@ -1881,7 +1981,23 @@ class FritnetHostHive:
         if advisor_fn is not None:
             verdict = dict(advisor_fn(request_payload))
         else:
-            verdict = self._query_host_ollama_escalation(request_payload)
+            now_mono = time.monotonic()
+            if now_mono < self._host_ollama_backoff_until or not self._host_ollama_lock.acquire(blocking=False):
+                verdict = {
+                    "verdict": "suspicious" if request_payload.get("severity") in ("high", "critical") else "review",
+                    "recommended_action": "quarantine_or_review_on_host",
+                    "confidence": 0.6,
+                    "provider": "host_deterministic_fallback",
+                }
+            else:
+                try:
+                    verdict = self._query_host_ollama_escalation(request_payload)
+                    if verdict.get("provider") == "host_deterministic_fallback":
+                        self._host_ollama_backoff_until = time.monotonic() + self._host_ollama_backoff_sec
+                    else:
+                        self._host_ollama_backoff_until = 0.0
+                finally:
+                    self._host_ollama_lock.release()
 
         record = redact_secrets_in_obj({
             "request_id": request_payload["request_id"],
@@ -1905,7 +2021,10 @@ class FritnetHostHive:
         return True, "ok", record
 
     @staticmethod
-    def _query_host_ollama_escalation(request_payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _query_host_ollama_escalation(
+        request_payload: Dict[str, Any],
+        timeout_sec: float = 15.0,
+    ) -> Dict[str, Any]:
         """Evaluates a client escalation using the Host's local `gemma4-smart` Ollama endpoint."""
         framed = wrap_untrusted_logs(
             json.dumps({
@@ -1939,7 +2058,7 @@ class FritnetHostHive:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else ""
             parsed = parse_strict_json_object(content) if isinstance(content, str) else None

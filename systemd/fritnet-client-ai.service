@@ -1,15 +1,21 @@
 [Unit]
-Description=Fritnet Tier-1 Adaptive Client Edge Sentinel & C2 Agent
+Description=Fritnet Adaptive Client Edge Sentinel & C2 Agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
 User=fritshield
 Group=fritshield
-ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --interval 30 --token-path /var/lib/fritshield/node.token --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --interval 60 --token-path /var/lib/fritshield/node.token --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
 Restart=always
 RestartSec=10
+Nice=10
+CPUQuota=50%
+MemoryHigh=128M
+MemoryMax=192M
 RuntimeDirectory=fritshield
 RuntimeDirectoryMode=0755
 StateDirectory=fritshield
@@ -19,7 +25,7 @@ RestrictSUIDSGID=no
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
-ReadWritePaths=/var/lib/fritshield /run/fritshield
+ReadWritePaths=/var/lib/fritshield /run/fritshield /etc/fritshield
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes

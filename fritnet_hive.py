@@ -15,10 +15,12 @@ Allows modular deployment on both Host PC and Client Laptops:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -102,7 +104,16 @@ def main() -> int:
     p_client.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
     p_client.add_argument("--ollama-model", default="gemma4-fast")
     p_client.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
-    p_client.add_argument("--interval", type=int, default=30)
+    p_client.add_argument("--interval", type=int, default=60)
+    p_client.add_argument("--deadman-contain", action="store_true", help="Escalate missed Host heartbeats to nftables drop-all CONTAINMENT (stationary servers only; laptops default to ELEVATED audit_lock)")
+    p_client.add_argument("--host-cache-path", default="", help="Optional path to persist last discovered Host URL")
+
+    p_pair = sub.add_parser("pair", help="Generate a single-use pairing code for the active Fritnet Host Hive service")
+    p_pair.add_argument("--ttl", type=int, default=600, help="Pairing code TTL in seconds (default: 600)")
+    p_pair.add_argument("--node-id", default="", help="Optional node_id restriction for this pairing code")
+    p_pair.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
+    p_pair.add_argument("--c2-pubkey", default=DEFAULT_HOST_PUBKEY_PATH)
+    p_pair.add_argument("--start-if-inactive", action="store_true", help="Start fritnet-host-hive.service if not already active (requires root)")
 
     p_disc = sub.add_parser("discover", help="Discover Fritnet Host Hive on LAN/Tailscale")
     p_disc.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
@@ -196,12 +207,56 @@ def main() -> int:
         }))
         return 0
 
+    if args.mode == "pair":
+        if args.start_if_inactive and os.geteuid() == 0:
+            st = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "fritnet-host-hive.service"],
+                capture_output=True,
+                timeout=10,
+            )
+            if st.returncode != 0:
+                subprocess.run(["systemctl", "start", "fritnet-host-hive.service"], check=False, timeout=20)
+        enq = FritnetHostHive.enqueue_local_pairing_code(
+            args.command_db,
+            node_id=args.node_id.strip() or None,
+            ttl_sec=args.ttl,
+        )
+        code = enq["code"]
+        fp = ""
+        if args.c2_pubkey and os.path.isfile(args.c2_pubkey) and not os.path.islink(args.c2_pubkey):
+            try:
+                with open(args.c2_pubkey, "rb") as pf:
+                    fp = hashlib.sha256(pf.read()).hexdigest()[:16]
+            except OSError:
+                fp = ""
+        print(f"[hive] Single-use pairing code (valid {enq['ttl_sec']}s): {code}")
+        if fp:
+            print(f"[hive] Host Ed25519 C2 pubkey fingerprint: {fp}")
+        print(f"[hive] On your laptop, run: pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair {code} --token-path /var/lib/fritshield/node.token --host-pubkey /etc/fritshield/host_pubkey.ed25519")
+        print(f"[hive] Or during fresh install: pkexec ~/sentinel-stack/install-client.sh --pair {code}")
+        return 0
+
     if args.mode == "discover":
         found = discover_hive_host(port=args.port, candidates=args.candidate)
         print(json.dumps(found or {"found": False}, indent=2))
         return 0 if found else 1
 
     if args.mode == "host":
+        # Guard against port collision / clobbering snapshot when fritnet-host-hive.service already owns the port
+        if int(args.port) > 0:
+            probe_host = "127.0.0.1" if args.bind in ("0.0.0.0", "::", "") else args.bind
+            try:
+                with socket.create_connection((probe_host, int(args.port)), timeout=0.5):
+                    print(
+                        f"[fritnet-host-hive] Port {args.port} is already in use (fritnet-host-hive.service is likely already running).\n"
+                        f"[fritnet-host-hive] To generate a pairing code for the active service, run:\n"
+                        f"  pkexec /usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py pair --ttl {args.pair_ttl}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
+            except OSError:
+                pass
         if args.configure_network:
             net_res = configure_local_hive_network(port=args.port, apply=True)
             print(json.dumps({"network": net_res}, indent=2))
@@ -220,10 +275,10 @@ def main() -> int:
         if args.pair:
             code = hive.create_pairing_code(ttl_sec=args.pair_ttl)
             print(f"[hive] Single-use pairing code (valid {args.pair_ttl}s): {code}")
-            print(f"[hive] On your laptop, run: python3 ~/sentinel-stack/fritnet_hive.py client --pair {code}")
-        hive.export_hud_snapshot()
+            print(f"[hive] On your laptop, run: pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair {code} --token-path /var/lib/fritshield/node.token --host-pubkey /etc/fritshield/host_pubkey.ed25519")
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
         host, port = srv.start()
+        hive.export_hud_snapshot()
         print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})", flush=True)
         stop = False
 
@@ -237,9 +292,10 @@ def main() -> int:
         last_host_clam = 0.0
         while not stop:
             now = time.time()
+            drained_pair = hive.drain_local_pairing_codes(args.command_db)
             drained_cmd = hive.drain_local_commands(args.command_db)
             drained_c2 = hive.drain_local_c2_directives(args.command_db)
-            if drained_cmd > 0 or drained_c2 > 0:
+            if drained_cmd > 0 or drained_c2 > 0 or drained_pair > 0:
                 hive.export_hud_snapshot()
             if now - last_maint >= 600.0:
                 last_maint = now
@@ -303,6 +359,12 @@ def main() -> int:
                     file=sys.stderr,
                     flush=True,
                 )
+            elif args.host_pubkey and not args.pair:
+                print(
+                    f"[fritnet-client-ai] WARNING: Host Ed25519 C2 pubkey missing at {args.host_pubkey}; C2 polling disabled until paired/pinned.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             if pubkey_valid:
                 verifier = WorkstationC2Verifier(
@@ -318,6 +380,7 @@ def main() -> int:
                 nft_manager=nft_mgr,
                 outbox=outbox,
                 verifier=verifier,
+                deadman_contain_on_missed_heartbeat=bool(args.deadman_contain),
                 default_ssh_port=args.ssh_port,
                 default_hive_port=args.hive_port,
             )
@@ -337,24 +400,92 @@ def main() -> int:
                     host_pubkey_path=args.host_pubkey,
                 )
 
+        host_cache_path = args.host_cache_path.strip()
+        if not host_cache_path:
+            if os.path.isdir("/var/lib/fritshield") and os.access("/var/lib/fritshield", os.W_OK):
+                host_cache_path = "/var/lib/fritshield/last_host.json"
+            else:
+                host_cache_path = os.path.expanduser("~/.local/state/fritnet-client/last_host.json")
+
+        def _load_cached_host() -> str:
+            try:
+                if os.path.isfile(host_cache_path) and not os.path.islink(host_cache_path):
+                    with open(host_cache_path, "r", encoding="utf-8") as cf:
+                        data = json.load(cf)
+                    val = str(data.get("url") or "").strip()
+                    if val.startswith(("http://", "https://")):
+                        return val
+            except Exception:
+                pass
+            return ""
+
+        def _save_cached_host(url: str) -> None:
+            try:
+                parent = os.path.dirname(os.path.abspath(host_cache_path))
+                if parent:
+                    os.makedirs(parent, mode=0o700, exist_ok=True)
+                with open(host_cache_path, "w", encoding="utf-8") as cf:
+                    json.dump({"url": url, "updated_epoch": round(time.time(), 3)}, cf)
+            except Exception:
+                pass
+
         host_url = args.host.strip()
         if host_url and not host_url.startswith("http"):
             host_url = f"http://{host_url}:{args.port}"
         if not host_url:
-            found = discover_hive_host(port=args.port, candidates=[f"{socket.gethostname()}.local"])
-            if not found:
-                print("[fritnet-client-ai] Could not auto-discover Fritnet Host on LAN/Tailscale.", file=sys.stderr)
+            cached = _load_cached_host()
+            found = discover_hive_host(port=args.port, candidates=[cached.replace("http://", "").split(":")[0]] if cached else [])
+            if found:
+                host_url = found["url"]
+                _save_cached_host(host_url)
+                print(f"[fritnet-client-ai] Auto-discovered Host at {host_url}", flush=True)
+            elif cached:
+                host_url = cached
+                print(f"[fritnet-client-ai] Host offline at startup; using cached Host URL {host_url} (outbox queuing active)", flush=True)
+            elif args.once or args.pair:
+                print("[fritnet-client-ai] Could not auto-discover Fritnet Host on LAN.", file=sys.stderr)
                 return 1
-            host_url = found["url"]
-            print(f"[fritnet-client-ai] Auto-discovered Host at {host_url}")
+            else:
+                print("[fritnet-client-ai] Host not yet reachable on LAN; entering offline outbox & backoff discovery mode.", file=sys.stderr, flush=True)
 
         if args.pair:
-            pair_with_hive_host(host_url, args.pair, args.node_id, args.token_path)
-            print(f"[fritnet-client-ai] Paired node '{args.node_id}' and saved 0600 token to {args.token_path}")
+            pair_with_hive_host(
+                host_url,
+                args.pair,
+                args.node_id,
+                args.token_path,
+                host_pubkey_path=args.host_pubkey,
+            )
+            print(f"[fritnet-client-ai] Paired node '{args.node_id}' and saved 0600 token to {args.token_path}", flush=True)
+            if args.host_pubkey and os.path.isfile(args.host_pubkey):
+                print(f"[fritnet-client-ai] Host Ed25519 C2 pubkey pinned at {args.host_pubkey}", flush=True)
+            if c2_active and verifier is None and args.host_pubkey and os.path.isfile(args.host_pubkey) and not os.path.islink(args.host_pubkey):
+                try:
+                    load_pinned_host_pubkey(args.host_pubkey)
+                    verifier = WorkstationC2Verifier(
+                        node_id=args.node_id,
+                        host_pubkey_path=args.host_pubkey,
+                        nonce_db_path=args.nonce_db,
+                    )
+                    if state_machine is not None:
+                        state_machine.verifier = verifier
+                        c2_dispatcher = C2CommandDispatcher(
+                            verifier=verifier,
+                            state_machine=state_machine,
+                            nft_manager=NftablesContainmentManager(),
+                            outbox=outbox,
+                            token_path=args.token_path,
+                            host_pubkey_path=args.host_pubkey,
+                        )
+                except Exception:
+                    pass
 
+        # Prevent system daemon from generating an unregistered random token into /var/lib/fritshield/node.token before pairing
+        auto_create_tok = bool(args.pair or os.path.abspath(args.token_path) != "/var/lib/fritshield/node.token")
         client = FritnetClientAI(
             node_id=args.node_id,
             token_path=args.token_path,
+            auto_create_token=auto_create_tok,
             ollama_url=args.ollama_url,
             ollama_model=args.ollama_model if args.ollama_model != "gemma4-fast" else None,
             quarantine_dir=args.quarantine_dir,
@@ -366,6 +497,13 @@ def main() -> int:
             containment_lock_path=args.containment_lock,
             outbox_store=outbox,
         )
+        if not client.token and not args.pair:
+            print(
+                f"[fritnet-client-ai] Node is not yet paired ({args.token_path} missing). "
+                "Local telemetry will queue in outbox until paired via Host HUD or install-client.sh --pair <CODE>.",
+                file=sys.stderr,
+                flush=True,
+            )
         if state_machine is not None and verifier is not None:
             state_machine.quorum_checker = lambda **kw: client.perform_quorum_check(
                 host_url,
@@ -375,10 +513,50 @@ def main() -> int:
                 request_id=kw.get("request_id"),
             )
 
+        discovery_backoff = 30
+        next_discovery_at = 0.0
         while True:
+            # Reload token if paired externally after startup
+            if not client.token and args.token_path and os.path.isfile(args.token_path):
+                try:
+                    with open(args.token_path, "r", encoding="utf-8") as tf:
+                        loaded_tok = tf.read().strip()
+                    if len(loaded_tok) >= 32:
+                        client.token = loaded_tok
+                except OSError:
+                    pass
+
+            if not host_url:
+                now_t = time.time()
+                if now_t >= next_discovery_at:
+                    found = discover_hive_host(port=args.port)
+                    if found:
+                        host_url = found["url"]
+                        _save_cached_host(host_url)
+                        discovery_backoff = 30
+                        print(f"[fritnet-client-ai] Discovered Host at {host_url}", flush=True)
+                    else:
+                        next_discovery_at = now_t + discovery_backoff
+                        discovery_backoff = min(300, discovery_backoff * 2)
+
             live_events = client.collect_live_events()
-            res = run_client_sync_cycle(client, host_url, raw_events=live_events, outbox=outbox)
-            print(json.dumps(res), flush=True)
+            if host_url and client.token:
+                res = run_client_sync_cycle(client, host_url, raw_events=live_events, outbox=outbox)
+                print(json.dumps(res), flush=True)
+            else:
+                # Offline or unpaired: still run local triage & queue digest in SQLite outbox
+                digest = client.prepare_connection_handshake(raw_events=live_events)
+                if outbox is not None and client.token:
+                    outbox.enqueue(digest)
+                print(
+                    json.dumps({
+                        "ok": False,
+                        "status": "unpaired" if not client.token else "host_offline",
+                        "outbox_queued": outbox.stats()["queued"] if outbox is not None else 0,
+                        "risk_level": (digest.get("ai_report") or {}).get("risk_level", "low"),
+                    }),
+                    flush=True,
+                )
             if args.once:
                 break
             time.sleep(max(5, args.interval))
