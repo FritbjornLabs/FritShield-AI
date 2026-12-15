@@ -59,17 +59,24 @@ Maintain our own narrowly focused, security-hardened local language model family
 
 ---
 
-## 4. Unified All-in-One Host Packaging (Bundled SSH, USBGuard & Local AI)
+## 4. FritShield Unity — Unified Self-Ordering All-in-One Installation
 **Status:** Future Exploration (Packaging & Turnkey Architecture — Not Active Yet)  
-**Builds on:** `install.sh`, `bootstrap.sh`, `fritshield-net`, `sentinel-console`, and Section 3 (Custom Local LM).
+**Builds on:** `install.sh`, `bootstrap.sh`, `scripts/post-install-check.sh`, `fritshield-net`, `sentinel-console`, and Section 3 (Custom Local LM).
 
 ### Vision
-Eliminate fragmented, modular multi-step installations in favor of a **single, turnkey FritShield Host package/installer** so a fresh Linux machine (or disaster recovery rebuild) comes up completely armed in one predictable pass—without missing-service drift or manual glue work.
+Create **FritShield Unity**—a single, unified orchestrator and package that eliminates fragmented modular multi-step installations so a fresh Linux machine (or disaster-recovery rebuild) **unfolds the entire FritShield suite automatically in the exact proper dependency order** on its own, ending with a clean self-verified baseline.
 
-### Key Components to Package Together
-1. **Managed SSH Service (`openssh-server` Bastion)**
-   - Package and configure hardened SSH directly as a first-class Host component (key-only authentication, LAN/VPN-scoped UFW rules, golden-master vaulting of `/etc/ssh/sshd_config`, and peer hive key/tunnel management).
-2. **Safe Turnkey USBGuard Service (`usbguard`)**
-   - Package USBGuard with a mandatory **lockout-safe bootstrap flow**: automatically snapshot and allow currently connected keyboard, mouse, and internal motherboard hubs (`generate-policy` without brittle `via-port` drift) before enabling enforcement, synchronized with `sentinel_config.json` (`allowed_usb_ids`).
-3. **Unified Suite + Local AI Bundle**
-   - Coordinate Host daemon (`sentinel-healer`), FritNet Hive (`fritnet-host-hive`), Website Sentinel timer, FritShield HUD + root bridge, ClamAV, Tailscale/overlay networking, and our packaged local AI runtime/model into a single cohesive release and recovery workflow.
+### Ordered Self-Unfolding Deployment Pipeline
+1. **Stage 1 — Network, IPv4/DNS & Pre-Flight Hygiene**
+   - Validate connectivity, guard against broken ISP IPv6 routes / link-local IPv6 DNS stalls, verify repository ownership, and resolve target user/home context cleanly whether invoked interactively or via `pkexec`.
+2. **Stage 2 — Managed SSH Bastion & Lockout-Safe USBGuard**
+   - Install and harden `openssh-server` (key-only auth, LAN-scoped UFW rules, golden-master vaulting of `/etc/ssh/sshd_config`).
+   - Install `usbguard` with mandatory **lockout-safe bootstrap** (snapshot currently attached keyboard, mouse, and internal hubs without brittle `via-port` rules before enabling enforcement, synced with `sentinel_config.json`).
+3. **Stage 3 — Local AI Runtime & Custom Security LM (Section 3)**
+   - Provision the local AI runtime (Ollama + GPU driver awareness) and deploy our vetted, security-specialized local models (`gemma4-fast` / `gemma4-smart` or custom fine-tuned GGUF checkpoints).
+4. **Stage 4 — Core FritShield Host Suite & Defenses**
+   - Install and wire up `sentinel-healer.service`, Kernel EDR (`auditd` + `inotify`), ClamAV (`clamav-daemon` + `freshclam`), FritNet Host Hive (`:8790` + Ed25519 C2 keys + peer tokens), `fritshield-updater.service`, and `website-sentinel.timer`.
+5. **Stage 5 — FritShield HUD & Read-Only Root Bridge**
+   - Install `sentinel-console.service` (`127.0.0.1:8787`, `NoNewPrivileges=false` so `pkexec` Command Deck controls work out of the box) and `sentinel-console-bridge.timer`.
+6. **Stage 6 — Automated Post-Install Verification Gate & Baseline Seal**
+   - Automatically run `scripts/post-install-check.sh` as the final stage (batching any remaining fixes into a single `pkexec` prompt if needed), lock in the Golden-Master Vault SHA-256 baseline, and verify `ALL IN SYNC` across Local, Live System, Website Mirror, and GitHub.
