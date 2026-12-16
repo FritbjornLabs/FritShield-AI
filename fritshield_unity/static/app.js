@@ -42,6 +42,11 @@
       },
       body: method === "DELETE" ? undefined : JSON.stringify(body),
     });
+    if (res.status === 401) {
+      // Service restarted with a new ephemeral session token — reload cleanly to pick it up
+      window.location.reload();
+      return { ok: false, error: "Session token refreshed; reloading HUD..." };
+    }
     return res.json();
   }
 
@@ -55,11 +60,6 @@
       if (cur == null) return "";
       if (p === "length" && Array.isArray(cur)) {
         cur = cur.length;
-      } else if (comp.source === "telemetry.journal_events") {
-        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
-          left: `[${ev.unit}] ${ev.message}`,
-          right: String(ev.severity || "info").toUpperCase(),
-        }));
       } else {
         cur = cur[p];
       }

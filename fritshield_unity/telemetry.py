@@ -279,6 +279,37 @@ def _read_systemd_services(units: List[str]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _read_failed_units(limit: int = 12) -> List[Dict[str, str]]:
+    """Return failed systemd units (system + user) so oneshot failures like audit-rules.service stay visible."""
+    if not shutil.which("systemctl"):
+        return []
+    failed: List[Dict[str, str]] = []
+    for scope, base_cmd in (
+        ("system", ["systemctl", "list-units", "--state=failed", "--no-legend", "--plain", "--no-pager"]),
+        ("user", ["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--plain", "--no-pager"]),
+    ):
+        rc, out = _run_quick(base_cmd, timeout=2.0)
+        if rc != 0 or not out:
+            continue
+        for line in out.splitlines():
+            parts = line.strip().split(None, 4)
+            if len(parts) < 4:
+                continue
+            failed.append(
+                {
+                    "scope": scope,
+                    "unit": parts[0],
+                    "load_state": parts[1],
+                    "active_state": parts[2],
+                    "sub_state": parts[3],
+                    "description": parts[4] if len(parts) > 4 else "",
+                }
+            )
+            if len(failed) >= limit:
+                return failed
+    return failed
+
+
 def _probe_ollama_loopback(base_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
     if not base_url.startswith(("http://127.0.0.1:", "http://localhost:")):
         return {"reachable": False, "models": [], "running": []}
@@ -392,7 +423,9 @@ class UnityTelemetryCollector:
         self._history: Deque[Dict[str, Any]] = deque(maxlen=max(10, history_size))
         self._latest: Dict[str, Any] = {}
         self._slow_cache_ts: float = 0.0
+        self._ollama_cache_ts: float = 0.0
         self._cached_services: List[Dict[str, Any]] = []
+        self._cached_failed_units: List[Dict[str, str]] = []
         self._cached_procs: List[Dict[str, Any]] = []
         self._cached_ollama: Dict[str, Any] = {"reachable": False, "models": [], "running": []}
         self._cached_journal: List[Dict[str, Any]] = []
@@ -476,10 +509,14 @@ class UnityTelemetryCollector:
         if include_slow or (now - self._slow_cache_ts) >= 7.5:
             units = self._role_units()
             self._cached_services = _read_systemd_services(units)
+            self._cached_failed_units = _read_failed_units()
             self._cached_procs = _read_top_processes(8)
-            self._cached_ollama = _probe_ollama_loopback(self.ollama_base_url)
             self._cached_journal = read_recent_journal_events(units, limit=25)
             self._slow_cache_ts = now
+
+        if include_slow or (now - self._ollama_cache_ts) >= 30.0:
+            self._cached_ollama = _probe_ollama_loopback(self.ollama_base_url)
+            self._ollama_cache_ts = now
 
         point = {
             "ts": round(now, 1),
@@ -509,6 +546,7 @@ class UnityTelemetryCollector:
                 "network": {"rx_kbs": net_rx_kbs, "tx_kbs": net_tx_kbs},
                 "gpu": gpu,
                 "services": list(self._cached_services),
+                "failed_units": list(self._cached_failed_units),
                 "top_processes": list(self._cached_procs),
                 "ollama": dict(self._cached_ollama),
                 "journal_events": list(self._cached_journal),

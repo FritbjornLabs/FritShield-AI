@@ -409,6 +409,23 @@ class TestFritnetTwoTierHive(unittest.TestCase):
             self.assertEqual(partial_calls, ["clamdscan"])
             self.assertEqual(partial_res["status"], "clean")
 
+            # clamdscan printing non-regular-file IPC skips (e.g. USBGuard libqb /dev/shm) to stdout
+            # with empty stderr must NOT fall back to slow clamscan or report error.
+            shm_calls = []
+
+            def shm_runner(cmd):
+                shm_calls.append(cmd[0])
+                return (
+                    2,
+                    "/dev/shm/qb-2519-2509-14-Xh1D2V/qb-request-usbguard-header: Not a regular file ERROR\n",
+                    "",
+                )
+
+            shm_res = FritnetClientAI.run_clam_scan([td], runner=shm_runner, auto_quarantine=False)
+            self.assertEqual(shm_calls, ["clamdscan"])
+            self.assertEqual(shm_res["status"], "clean")
+            self.assertEqual(shm_res["scanner"], "clamdscan")
+
         hive = FritnetHostHive()
         hive.auto_clam_on_redflag = True
         tok_idle = hive.register_node("ws-idle", token="tok-idle-0123456789abcdef")

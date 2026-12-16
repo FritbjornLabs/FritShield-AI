@@ -97,12 +97,12 @@ _DEFAULT_WORKSTATION_SKILLS: Dict[str, Dict[str, Any]] = {
         "version": "1.0",
         "title": "Core Security Service & Resolver Health",
         "tier1_digest": (
-            "[service_health] SH-01:Check ufw,auditd,ollama,tailscaled,freshclam,updater active. "
+            "[service_health] SH-01:Check ufw,auditd,ollama,freshclam,updater active. "
             "SH-02:Check DNS resolver integrity. SH-03:Flag version drift or stale ClamAV DB."
         ),
         "full_rules": (
             "# Core Security Service & Resolver Health (SH)\n\n"
-            "- **SH-01 Critical Daemon Continuity**: Verify ufw, auditd, ollama, tailscaled, clamav-freshclam, fritshield-updater active.\n"
+            "- **SH-01 Critical Daemon Continuity**: Verify ufw, auditd, ollama, clamav-freshclam, fritshield-updater active.\n"
             "- **SH-02 DNS Resolver Integrity**: Verify trusted DNS resolvers (has_resolver=true, suspicious_dns=false).\n"
             "- **SH-03 Software Version Drift & ClamAV Readiness**: Report software_version and last_clam_status; flag stale ClamAV DB."
         ),
