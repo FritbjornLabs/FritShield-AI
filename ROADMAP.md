@@ -80,3 +80,8 @@ Create **FritShield Unity**—a single, unified orchestrator and package that el
    - Install `sentinel-console.service` (`127.0.0.1:8787`, `NoNewPrivileges=false` so `pkexec` Command Deck controls work out of the box) and `sentinel-console-bridge.timer`.
 6. **Stage 6 — Automated Post-Install Verification Gate & Baseline Seal**
    - Automatically run `scripts/post-install-check.sh` as the final stage (batching any remaining fixes into a single `pkexec` prompt if needed), lock in the Golden-Master Vault SHA-256 baseline, and verify `ALL IN SYNC` across Local, Live System, Website Mirror, and GitHub.
+
+---
+
+## 5. Retired / Archived Projects
+- **`fritshield-vpn` (`FritbjornLabs/FritShield-VPN`):** **Retired / Archived (Read-Only on GitHub as of December 15, 2026).** No longer actively maintained or bundled in the FritShield suite; LAN/mDNS auto-discovery and `fritshield-net` handle local network security without requiring a separate VPN package.
