@@ -135,9 +135,15 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertIn("fritshield-unity-hud.service", updated_repos[0]["service_units"])
         self.assertTrue(updated_repos[0].get("_force_reconcile_unity"))
 
-        # Isolated-HOME test of scripts/install-unity-hud.sh
+        # Isolated-HOME test of scripts/install-unity-hud.sh (including Desktop shortcut + legacy replacement)
+        fake_desktop = fake_home / "Desktop"
+        fake_desktop.mkdir()
+        legacy_shortcut = fake_desktop / "sentinel-console.desktop"
+        legacy_shortcut.write_text("[Desktop Entry]\nName=Old HUD\n", encoding="utf-8")
+
         env = dict(os.environ)
         env["HOME"] = str(fake_home)
+        env["UNITY_DESKTOP_DIR"] = str(fake_desktop)
         env["XDG_RUNTIME_DIR"] = str(self.root / "no_runtime_dir")
         proc = subprocess.run(
             ["bash", str(repo_root / "scripts" / "install-unity-hud.sh"), "--role", "node"],
@@ -148,6 +154,10 @@ class TestUnityMonorepo(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue((fake_home / ".local/bin/fritshield-unity-hud").is_file())
+        self.assertTrue((fake_home / ".local/bin/fritshield-unity-ui").is_file())
+        self.assertTrue((fake_desktop / "fritshield-unity.desktop").is_file())
+        self.assertFalse(legacy_shortcut.exists())
+        self.assertTrue((fake_home / ".local/share/icons/hicolor/512x512/apps/fritshield-unity.png").is_file())
         unit_text = (fake_home / ".config/systemd/user/fritshield-unity-hud.service").read_text(encoding="utf-8")
         self.assertIn("--role node", unit_text)
         self.assertIn("--host 127.0.0.1 --port 8797 --live", unit_text)
