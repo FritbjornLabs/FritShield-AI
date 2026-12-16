@@ -1,0 +1,1692 @@
+(() => {
+  const token = document.querySelector('meta[name="unity-token"]')?.content || "";
+  let currentState = null;
+  let genuiMode = "generate"; // "generate" | "refine"
+  let cliOpen = false;
+  let cliEntries = [];
+  let cliCmdHistory = [];
+  let cliHistoryCursor = -1;
+  let cliSuggestions = [];
+  let cliSuggestIdx = -1;
+  let suggestDebounce = null;
+  let skillSearchQuery = "";
+
+  const TONE_COLORS = {
+    emerald: "#34d399",
+    cyan: "#22d3ee",
+    gold: "#fbbf24",
+    red: "#f87171",
+    primary: "#38bdf8",
+    muted: "#94a3b8",
+  };
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, { cache: "no-store" });
+    return res.json();
+  }
+
+  async function apiMutate(method, path, body = {}) {
+    const res = await fetch(path, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        "X-Unity-Token": token,
+      },
+      body: method === "DELETE" ? undefined : JSON.stringify(body),
+    });
+    return res.json();
+  }
+
+  const apiPost = (path, body = {}) => apiMutate("POST", path, body);
+
+  function resolveBind(state, bindPath) {
+    if (!bindPath || !state) return "";
+    const parts = String(bindPath).split(".");
+    let cur = state;
+    for (const p of parts) {
+      if (cur == null) return "";
+      if (p === "length" && Array.isArray(cur)) {
+        cur = cur.length;
+      } else if (comp.source === "telemetry.journal_events") {
+        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
+          left: `[${ev.unit}] ${ev.message}`,
+          right: String(ev.severity || "info").toUpperCase(),
+        }));
+      } else {
+        cur = cur[p];
+      }
+    }
+    if (typeof cur === "boolean") return cur ? "YES" : "NO";
+    if (cur == null) return "--";
+    return String(cur);
+  }
+
+  // =========================================================================
+  // Full-Fledged Program-Aware CLI Dropdown Console
+  // =========================================================================
+  function setCliOpen(open) {
+    cliOpen = Boolean(open);
+    const panel = document.getElementById("cli-dropdown");
+    const btn = document.getElementById("btn-cli-dropdown");
+    const caret = document.getElementById("cli-caret");
+    panel.classList.toggle("hidden", !cliOpen);
+    btn.classList.toggle("open", cliOpen);
+    btn.setAttribute("aria-expanded", String(cliOpen));
+    caret.innerHTML = cliOpen ? "&#9652;" : "&#9662;";
+    if (cliOpen) {
+      if (cliEntries.length === 0) {
+        cliEntries.push({
+          prompt: currentState?.cli_prompt || "fritshield $",
+          command: "welcome",
+          ok: true,
+          reply: "Program-Aware FritShield Unity CLI ready. Type `help`, `topics`, `man c2`, `ask which nodes are online?`, `skills | grep -i host`, or `ui build service manager`. Press Tab for live autocomplete.",
+          output: "",
+          suggested_commands: ["help", "whoami", "topics", "runbook list", "ui build all-in-one tabbed admin cockpit"],
+        });
+        renderCliOutput();
+      }
+      setTimeout(() => document.getElementById("cli-input")?.focus(), 20);
+    } else {
+      hideCliSuggest();
+    }
+  }
+
+  function hideCliSuggest() {
+    cliSuggestions = [];
+    cliSuggestIdx = -1;
+    const box = document.getElementById("cli-suggest");
+    box.classList.add("hidden");
+    box.innerHTML = "";
+  }
+
+  function renderCliSuggest() {
+    const box = document.getElementById("cli-suggest");
+    if (!cliSuggestions.length) {
+      hideCliSuggest();
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = cliSuggestions
+      .map(
+        (s, idx) => `
+      <div class="cli-suggest-item ${idx === cliSuggestIdx ? "active" : ""}" data-sug-idx="${idx}">
+        <span class="cli-suggest-val">${esc(s.value)}</span>
+        <span class="pill pill-cyan">${esc(s.kind)}</span>
+        <span class="cli-suggest-desc">${esc(s.desc)}</span>
+      </div>`
+      )
+      .join("");
+    box.querySelectorAll("[data-sug-idx]").forEach((el) => {
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        applyCliSuggestion(Number(el.dataset.sugIdx));
+      });
+    });
+  }
+
+  function applyCliSuggestion(idx) {
+    const sug = cliSuggestions[idx];
+    if (!sug) return;
+    const input = document.getElementById("cli-input");
+    const raw = input.value;
+    if (!raw.trim() || raw.endsWith(" ")) {
+      input.value = raw + sug.value + " ";
+    } else {
+      const parts = raw.split(/\s+/);
+      parts[parts.length - 1] = sug.value;
+      input.value = parts.join(" ") + " ";
+    }
+    hideCliSuggest();
+    input.focus();
+  }
+
+  async function fetchCliSuggestions(val) {
+    const res = await apiPost("/api/v1/cli/complete", { input: val });
+    cliSuggestions = res.suggestions || [];
+    cliSuggestIdx = cliSuggestions.length ? 0 : -1;
+    renderCliSuggest();
+  }
+
+  function renderCliOutput() {
+    const box = document.getElementById("cli-output");
+    if (!cliEntries.length) {
+      box.innerHTML = '<div class="muted">CLI cleared. Type `help` or press Tab for completions.</div>';
+      return;
+    }
+    box.innerHTML = cliEntries
+      .map((entry, i) => {
+        const apr = entry.approval;
+        const aprBtns = apr
+          ? `<div class="cli-inline-actions">
+               <button class="btn btn-emerald btn-xs" data-cli-approve="${esc(apr.approval_id)}" type="button">Approve &amp; Run (${esc(apr.approval_id)})</button>
+               <button class="btn btn-danger btn-xs" data-cli-reject="${esc(apr.approval_id)}" type="button">Reject</button>
+             </div>`
+          : "";
+        const uiBtn = entry.blueprint
+          ? `<div class="cli-inline-actions">
+               <button class="btn btn-primary btn-xs" data-cli-view-ui="${i}" type="button">View Generated Workspace: ${esc(entry.blueprint.name)}</button>
+             </div>`
+          : "";
+        const sugChips =
+          entry.suggested_commands && entry.suggested_commands.length
+            ? `<div class="cli-inline-actions">${entry.suggested_commands
+                .map((c) => `<button class="cli-pill" data-cli-run-inline="${esc(c)}" type="button">${esc(c)}</button>`)
+                .join("")}</div>`
+            : "";
+        return `
+        <div class="cli-entry ${entry.ok === false ? "err" : ""}">
+          <div class="cli-entry-cmd">
+            <span>${esc(entry.prompt)} ${esc(entry.command)}</span>
+            <span class="pill ${entry.ok === false ? "pill-red" : "pill-cyan"}">${esc(entry.intent || "cli")}</span>
+          </div>
+          ${entry.reply ? `<div class="cli-entry-reply">${esc(entry.reply)}</div>` : ""}
+          ${entry.output ? `<pre>${esc(entry.output)}</pre>` : ""}
+          ${aprBtns}
+          ${uiBtn}
+          ${sugChips}
+        </div>`;
+      })
+      .join("");
+
+    box.querySelectorAll("[data-cli-approve]").forEach((btn) => {
+      btn.addEventListener("click", () => execCliCommand(`approve ${btn.dataset.cliApprove}`));
+    });
+    box.querySelectorAll("[data-cli-reject]").forEach((btn) => {
+      btn.addEventListener("click", () => execCliCommand(`reject ${btn.dataset.cliReject}`));
+    });
+    box.querySelectorAll("[data-cli-run-inline]").forEach((btn) => {
+      btn.addEventListener("click", () => execCliCommand(btn.dataset.cliRunInline));
+    });
+    box.querySelectorAll("[data-cli-view-ui]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setCliOpen(false);
+        document.getElementById("genui-grid")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    });
+
+    box.scrollTop = box.scrollHeight;
+  }
+
+  async function execCliCommand(commandLine, { openDrawer = false } = {}) {
+    const clean = String(commandLine || "").trim();
+    if (!clean) return;
+    if (openDrawer && !cliOpen) setCliOpen(true);
+    cliCmdHistory.push(clean);
+    if (cliCmdHistory.length > 80) cliCmdHistory = cliCmdHistory.slice(-80);
+    cliHistoryCursor = cliCmdHistory.length;
+    hideCliSuggest();
+
+    const promptBefore = currentState?.cli_prompt || "fritshield $";
+    const res = await apiPost("/api/v1/cli/exec", { command: clean });
+    if (res.intent === "clear_cli") {
+      cliEntries = [];
+    } else {
+      cliEntries.push({
+        prompt: promptBefore,
+        command: clean,
+        ok: res.ok !== false,
+        intent: res.intent || "cli",
+        reply: res.reply || res.error || "",
+        output: res.output || "",
+        approval: res.approval || null,
+        blueprint: res.blueprint || null,
+        suggested_commands: res.suggested_commands || [],
+      });
+      if (cliEntries.length > 60) cliEntries = cliEntries.slice(-60);
+    }
+    renderCliOutput();
+    await refreshState();
+  }
+
+  // =========================================================================
+  // Composable GenUI v2 Primitives Renderer (Zero Raw HTML / Zero XSS)
+  // =========================================================================
+  function getDynamicOptions(source, state) {
+    if (source === "$fleet_nodes") {
+      return (state.fleet?.nodes || []).map((n) => ({ value: n.node_id, label: `${n.node_id} (Tier ${n.hardware_tier})` }));
+    }
+    if (source === "$fleet_nodes_with_all") {
+      return [{ value: "*", label: "ALL NODES (BROADCAST)" }].concat(
+        (state.fleet?.nodes || []).map((n) => ({ value: n.node_id, label: `${n.node_id} (${n.posture})` }))
+      );
+    }
+    if (source === "$allowed_services") {
+      return (state.allowed_services || []).map((s) => ({ value: s, label: s }));
+    }
+    if (source === "$allowed_scan_roots") {
+      return (state.allowed_scan_roots || ["/tmp", "/var/tmp", "/home"]).map((p) => ({ value: p, label: `${p} (allowlisted)` }));
+    }
+    if (source === "$postures") {
+      return (state.allowed_postures || ["NORMAL", "ELEVATED", "CONTAINMENT"]).map((p) => ({ value: p, label: p }));
+    }
+    if (source === "$c2_actions") {
+      return (state.allowed_c2_actions || ["clam_scan", "endpoint_check", "suite_update", "reapply_tier"]).map((c) => ({ value: c, label: c }));
+    }
+    if (source === "$role_skills") {
+      return (state.skills || []).map((s) => ({ value: s.id, label: `${s.id} (${s.risk})` }));
+    }
+    if (source === "$ai_providers") {
+      return (state.ai_engine?.available_providers || []).map((p) => ({ value: p, label: p }));
+    }
+    return [];
+  }
+
+  function resolveChartSeries(comp, state) {
+    if (comp.source === "fleet_attestation") {
+      return (state.fleet?.nodes || []).map((n) => ({
+        label: n.node_id,
+        value: Number(n.attestation_score || 0),
+        tone: Number(n.attestation_score || 0) >= 95 ? "emerald" : "gold",
+      }));
+    }
+    if (comp.source === "skills_by_risk") {
+      const counts = { read_only: 0, mutating: 0, privileged: 0 };
+      for (const s of state.skills || []) {
+        if (counts[s.risk] != null) counts[s.risk] += 1;
+      }
+      return [
+        { label: "Read-Only", value: counts.read_only, tone: "cyan" },
+        { label: "Mutating", value: counts.mutating, tone: "emerald" },
+        { label: "Privileged", value: counts.privileged, tone: "gold" },
+      ];
+    }
+    if (comp.source === "skills_by_category") {
+      const counts = {};
+      for (const s of state.skills || []) {
+        counts[s.category] = (counts[s.category] || 0) + 1;
+      }
+      const tones = ["cyan", "emerald", "gold", "primary", "red"];
+      return Object.entries(counts)
+        .slice(0, 7)
+        .map(([k, v], i) => ({ label: k, value: v, tone: tones[i % tones.length] }));
+    }
+    if (comp.source === "cpu_history") {
+      return (state.telemetry?.history || []).map((pt, i) => ({
+        label: String(i),
+        value: Number(pt.cpu_pct || 0),
+        tone: "cyan",
+      }));
+    }
+    if (comp.source === "mem_history") {
+      return (state.telemetry?.history || []).map((pt, i) => ({
+        label: String(i),
+        value: Number(pt.mem_pct || 0),
+        tone: "emerald",
+      }));
+    }
+    if (comp.source === "gpu_history") {
+      return (state.telemetry?.history || [])
+        .filter((pt) => pt.gpu_pct != null)
+        .map((pt, i) => ({
+          label: String(i),
+          value: Number(pt.gpu_pct || 0),
+          tone: "gold",
+        }));
+    }
+    return comp.series || [];
+  }
+
+  function renderSvgChart(comp, state) {
+    const series = resolveChartSeries(comp, state);
+    if (!series.length) return '<div class="muted">Collecting live samples...</div>';
+    const maxVal = Math.max(1, ...series.map((s) => Number(s.value) || 0));
+
+    if (comp.chart_type === "sparkline") {
+      const w = 320;
+      const h = 76;
+      const pad = 6;
+      const ceiling = Math.max(100, maxVal);
+      const pts = series.map((s, idx) => {
+        const x = series.length === 1 ? w / 2 : pad + (idx / (series.length - 1)) * (w - pad * 2);
+        const y = h - pad - (Math.max(0, Number(s.value || 0)) / ceiling) * (h - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+      const color = TONE_COLORS[series[series.length - 1]?.tone] || TONE_COLORS.cyan;
+      const latest = series[series.length - 1]?.value ?? 0;
+      const areaPts = `${pad},${h - pad} ${pts.join(" ")} ${w - pad},${h - pad}`;
+      return `
+        <div class="g-chart-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+            <span class="g-chart-title" style="margin:0;">${esc(comp.title || "Live Trend")}</span>
+            <strong style="color:${color};font-family:var(--mono);font-size:0.84rem;">${esc(latest)}%</strong>
+          </div>
+          <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:76px;" aria-label="${esc(comp.title || "Sparkline")}">
+            <polygon points="${areaPts}" fill="${color}" fill-opacity="0.14" />
+            <polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.join(" ")}" />
+          </svg>
+        </div>`;
+    }
+
+    if (comp.chart_type === "donut") {
+      const total = Math.max(1, series.reduce((acc, s) => acc + Math.max(0, Number(s.value) || 0), 0));
+      const r = 42;
+      const circ = 2 * Math.PI * r;
+      let offset = 0;
+      const segs = series
+        .map((s) => {
+          const v = Math.max(0, Number(s.value) || 0);
+          const len = (v / total) * circ;
+          const color = TONE_COLORS[s.tone] || TONE_COLORS.cyan;
+          const seg = `<circle cx="58" cy="58" r="${r}" fill="transparent" stroke="${color}" stroke-width="14" stroke-dasharray="${len.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 58 58)" />`;
+          offset += len;
+          return seg;
+        })
+        .join("");
+      const legend = series
+        .map((s) => `<span class="g-legend-item"><span class="g-legend-dot" style="background:${TONE_COLORS[s.tone] || TONE_COLORS.cyan};"></span>${esc(s.label)}: <strong>${esc(s.value)}</strong></span>`)
+        .join("");
+      return `
+        <div class="g-chart-box">
+          ${comp.title ? `<div class="g-chart-title">${esc(comp.title)}</div>` : ""}
+          <div style="display:flex;align-items:center;gap:0.9rem;flex-wrap:wrap;">
+            <svg width="116" height="116" viewBox="0 0 116 116" aria-label="${esc(comp.title || "Donut chart")}">
+              <circle cx="58" cy="58" r="${r}" fill="transparent" stroke="#132036" stroke-width="14" />
+              ${segs}
+              <text x="58" y="62" text-anchor="middle" fill="#e2e8f0" font-size="14" font-weight="700">${esc(total)}</text>
+            </svg>
+            <div class="g-chart-legend" style="flex-direction:column;margin-top:0;">${legend}</div>
+          </div>
+        </div>`;
+    }
+
+    if (comp.chart_type === "horizontal_bar") {
+      const rows = series
+        .map((s) => {
+          const pct = Math.max(4, Math.min(100, (Number(s.value || 0) / maxVal) * 100));
+          const color = TONE_COLORS[s.tone] || TONE_COLORS.emerald;
+          return `
+            <div class="g-meter-row">
+              <div class="g-meter-meta"><span>${esc(s.label)}</span><strong>${esc(s.value)}</strong></div>
+              <div class="g-meter-track"><div class="g-meter-fill" style="width:${pct.toFixed(1)}%;background:${color};"></div></div>
+            </div>`;
+        })
+        .join("");
+      return `<div class="g-chart-box">${comp.title ? `<div class="g-chart-title">${esc(comp.title)}</div>` : ""}${rows}</div>`;
+    }
+
+    // Vertical SVG Bar Chart
+    const w = 320;
+    const h = 110;
+    const barW = Math.max(16, Math.floor((w - 20) / series.length) - 8);
+    const bars = series
+      .map((s, idx) => {
+        const bh = Math.max(6, Math.round((Number(s.value || 0) / maxVal) * (h - 28)));
+        const x = 12 + idx * (barW + 8);
+        const y = h - 18 - bh;
+        const color = TONE_COLORS[s.tone] || TONE_COLORS.cyan;
+        return `
+          <rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="3" fill="${color}" />
+          <text x="${x + barW / 2}" y="${y - 3}" text-anchor="middle" fill="#cbd5e1" font-size="9">${esc(s.value)}</text>
+          <text x="${x + barW / 2}" y="${h - 4}" text-anchor="middle" fill="#94a3b8" font-size="8.5">${esc(String(s.label).slice(0, 9))}</text>`;
+      })
+      .join("");
+    return `
+      <div class="g-chart-box">
+        ${comp.title ? `<div class="g-chart-title">${esc(comp.title)}</div>` : ""}
+        <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:118px;" aria-label="${esc(comp.title || "Bar chart")}">${bars}</svg>
+      </div>`;
+  }
+
+  function resolveTableRows(comp, state) {
+    let rows = [];
+    if (comp.source === "fleet.nodes") rows = state.fleet?.nodes || [];
+    else if (comp.source === "skills") rows = state.skills || [];
+    else if (comp.source === "audit_recent") rows = state.audit_recent || [];
+    else if (comp.source === "approvals") rows = state.approvals || [];
+    else if (comp.source === "pipeline.stages") rows = state.pipeline?.stages || [];
+    else if (comp.source === "fleet.recent_messages") rows = state.fleet?.recent_messages || [];
+    else if (comp.source === "telemetry.top_processes") rows = state.telemetry?.top_processes || [];
+    else if (comp.source === "telemetry.services") rows = state.telemetry?.services || [];
+    else if (comp.source === "telemetry.journal_events") rows = state.telemetry?.journal_events || [];
+    else if (comp.source === "telemetry.live_advice") rows = state.telemetry?.live_advice || [];
+    else rows = comp.rows || [];
+
+    if (comp.filter_key && comp.filter_value) {
+      const fv = String(comp.filter_value).toLowerCase();
+      rows = rows.filter((r) => String(r[comp.filter_key] ?? "").toLowerCase().includes(fv));
+    }
+    return rows.slice(0, comp.limit || 12);
+  }
+
+  function renderActionButton(act, extraAttrs = "") {
+    const toneClass = act.tone ? `btn-${act.tone}` : "btn-cyan";
+    const payload = esc(JSON.stringify(act));
+    return `<button class="btn ${toneClass} btn-sm" data-gen-action="${payload}" ${extraAttrs} type="button">${esc(act.label)}</button>`;
+  }
+
+  function renderComponent(comp, state, uidPrefix) {
+    if (!comp || !comp.kind) return "";
+
+    if (comp.kind === "callout") {
+      return `
+        <div class="g-callout tone-${esc(comp.tone || "cyan")}">
+          ${comp.title ? `<strong>${esc(comp.title)}</strong>` : ""}
+          <div>${esc(comp.text)}</div>
+        </div>`;
+    }
+
+    if (comp.kind === "kpi_strip") {
+      return `
+        <div class="g-kpi-strip">
+          ${(comp.items || [])
+            .map((it) => {
+              const rawVal = it.bind ? resolveBind(state, it.bind) : it.value ?? "--";
+              return `
+                <div class="g-kpi">
+                  <div class="g-kpi-label">${esc(it.label)}</div>
+                  <div class="g-kpi-val tone-${esc(it.tone || "cyan")}">${esc(rawVal)}${esc(it.suffix || "")}</div>
+                </div>`;
+            })
+            .join("")}
+        </div>`;
+    }
+
+    if (comp.kind === "bar_meter") {
+      return `
+        <div>
+          ${(comp.meters || [])
+            .map((m) => {
+              const rawVal = m.bind ? Number(resolveBind(state, m.bind)) || 0 : Number(m.value ?? 0);
+              const pct = Math.max(0, Math.min(100, (rawVal / (m.max || 100)) * 100));
+              return `
+                <div class="g-meter-row">
+                  <div class="g-meter-meta"><span>${esc(m.label)}</span><strong>${esc(rawVal)}${esc(m.unit || "%")}</strong></div>
+                  <div class="g-meter-track"><div class="g-meter-fill tone-${esc(m.tone || "emerald")}" style="width:${pct.toFixed(1)}%"></div></div>
+                </div>`;
+            })
+            .join("")}
+        </div>`;
+    }
+
+    if (comp.kind === "mini_chart") {
+      return renderSvgChart(comp, state);
+    }
+
+    if (comp.kind === "kv_list") {
+      return `
+        <div>
+          ${(comp.rows || [])
+            .map((r) => {
+              const val = r.bind ? resolveBind(state, r.bind) : r.value ?? "--";
+              return `
+                <div class="node-row">
+                  <span>${esc(r.key)}</span>
+                  ${r.badge ? `<span class="pill pill-${esc(r.tone || "cyan")}">${esc(val)}</span>` : `<code>${esc(val)}</code>`}
+                </div>`;
+            })
+            .join("")}
+        </div>`;
+    }
+
+    if (comp.kind === "action_bar") {
+      return `<div class="btn-row">${(comp.actions || []).map((a) => renderActionButton(a)).join("")}</div>`;
+    }
+
+    if (comp.kind === "action_form") {
+      const formMeta = esc(JSON.stringify({ skill_id: comp.skill_id, cli_template: comp.cli_template }));
+      const fieldsHtml = (comp.fields || [])
+        .map((f) => {
+          const fid = `${uidPrefix}-${f.name}`;
+          if (f.type === "select") {
+            const opts = f.options_source ? getDynamicOptions(f.options_source, state) : f.options || [];
+            return `
+              <label class="g-field">
+                <span>${esc(f.label)}</span>
+                <select name="${esc(f.name)}" id="${esc(fid)}">
+                  ${opts
+                    .map((o) => `<option value="${esc(o.value)}" ${String(f.default ?? "") === String(o.value) ? "selected" : ""}>${esc(o.label)}</option>`)
+                    .join("")}
+                </select>
+              </label>`;
+          }
+          if (f.type === "checkbox") {
+            return `
+              <label class="g-field" style="flex-direction:row;align-items:center;gap:0.45rem;">
+                <input type="checkbox" name="${esc(f.name)}" ${f.default ? "checked" : ""}>
+                <span>${esc(f.label)}</span>
+              </label>`;
+          }
+          return `
+            <label class="g-field">
+              <span>${esc(f.label)}</span>
+              <input type="${f.type === "number" ? "number" : "text"}" name="${esc(f.name)}" value="${esc(f.default ?? "")}" placeholder="${esc(f.placeholder || "")}" ${f.required ? "required" : ""}>
+            </label>`;
+        })
+        .join("");
+
+      return `
+        <form class="g-form" data-gen-form="${formMeta}">
+          ${comp.title ? `<div class="g-form-title">${esc(comp.title)}</div>` : ""}
+          ${comp.description ? `<div class="muted">${esc(comp.description)}</div>` : ""}
+          <div class="g-form-fields">${fieldsHtml}</div>
+          <div class="btn-row">
+            <button class="btn btn-${esc(comp.submit_tone || "emerald")} btn-sm" type="submit">${esc(comp.submit_label || "Execute")}</button>
+          </div>
+        </form>`;
+    }
+
+    if (comp.kind === "data_table") {
+      const rows = resolveTableRows(comp, state);
+      const cols = comp.columns && comp.columns.length ? comp.columns : rows.length ? Object.keys(rows[0]).slice(0, 4).map((k) => ({ key: k, label: k })) : [];
+      const hasActions = (comp.row_actions || []).length > 0;
+      const tableId = `${uidPrefix}-tbl`;
+      return `
+        <div class="g-table-wrap" data-table-id="${esc(tableId)}">
+          ${comp.searchable ? `<input class="g-table-search" data-table-search="${esc(tableId)}" type="search" placeholder="Filter ${rows.length} row(s)...">` : ""}
+          <table class="g-table" id="${esc(tableId)}">
+            <thead>
+              <tr>
+                ${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
+                ${hasActions ? "<th>Actions</th>" : ""}
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                rows
+                  .map((r) => {
+                    const cells = cols
+                      .map((c) => {
+                        let v = r[c.key];
+                        if (c.key === "entry_hash" && typeof v === "string") v = v.slice(0, 14);
+                        return `<td>${c.badge ? `<span class="pill pill-cyan">${esc(v)}</span>` : esc(v)}</td>`;
+                      })
+                      .join("");
+                    const actCell = hasActions
+                      ? `<td><div class="btn-row">${(comp.row_actions || [])
+                          .map((ra) => {
+                            const bound = JSON.parse(JSON.stringify(ra));
+                            if (bound.type === "skill" && bound.param_map) {
+                              bound.params = bound.params || {};
+                              for (const [pk, colKey] of Object.entries(bound.param_map)) {
+                                bound.params[pk] = r[colKey];
+                              }
+                            }
+                            if (bound.type === "cli" && bound.command) {
+                              bound.command = bound.command.replace(/\{([A-Za-z0-9_]+)\}/g, (_, k) => String(r[k] ?? ""));
+                            }
+                            return renderActionButton(bound);
+                          })
+                          .join("")}</div></td>`
+                      : "";
+                    return `<tr>${cells}${actCell}</tr>`;
+                  })
+                  .join("") || `<tr><td colspan="${cols.length + (hasActions ? 1 : 0)}" class="muted">No records available.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    if (comp.kind === "stepper") {
+      return `
+        <div class="g-stepper">
+          ${(comp.steps || [])
+            .map(
+              (st) => `
+            <div class="g-step">
+              <div>
+                <div class="g-step-title">${esc(st.title)}</div>
+                <div class="muted">${esc(st.detail)}</div>
+              </div>
+              ${st.action ? renderActionButton(st.action) : ""}
+            </div>`
+            )
+            .join("")}
+        </div>`;
+    }
+
+    if (comp.kind === "tabs") {
+      const tabs = comp.tabs || [];
+      if (!tabs.length) return "";
+      const groupId = `${uidPrefix}-tabs`;
+      return `
+        <div data-tab-group="${esc(groupId)}">
+          <div class="g-tabs-bar">
+            ${tabs
+              .map((t, i) => `<button class="g-tab-btn ${i === 0 ? "active" : ""}" data-tab-btn="${esc(groupId)}" data-tab-idx="${i}" type="button">${esc(t.label)}</button>`)
+              .join("")}
+          </div>
+          ${tabs
+            .map(
+              (t, i) => `
+            <div class="g-tab-pane ${i === 0 ? "" : "hidden"}" data-tab-pane="${esc(groupId)}" data-tab-idx="${i}">
+              ${(t.components || []).map((ch, ci) => renderComponent(ch, state, `${groupId}-${i}-${ci}`)).join("")}
+            </div>`
+            )
+            .join("")}
+        </div>`;
+    }
+
+    if (comp.kind === "log_stream") {
+      let entries = [];
+      if (comp.source === "audit_recent") {
+        entries = (state.audit_recent || []).slice(0, comp.limit || 8).map((e) => ({
+          left: `#${e.seq} ${e.event_type}`,
+          right: String(e.entry_hash || "").slice(0, 12),
+        }));
+      } else if (comp.source === "fleet.recent_messages") {
+        entries = (state.fleet?.recent_messages || []).slice(0, comp.limit || 8).map((m) => ({
+          left: `[${m.from} -> ${m.to}] ${m.summary}`,
+          right: m.kind,
+        }));
+      } else if (comp.source === "cli_history") {
+        entries = (state.cli_history || []).slice(-(comp.limit || 8)).reverse().map((c) => ({
+          left: `$ ${c.command}`,
+          right: c.ok ? "OK" : "ERR",
+        }));
+      } else if (comp.source === "telemetry.journal_events") {
+        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
+          left: `[${ev.unit}] ${ev.message}`,
+          right: String(ev.severity || "info").toUpperCase(),
+        }));
+      } else {
+        entries = (state.stage_transcript || []).slice(0, comp.limit || 8).map((t) => ({
+          left: `${t.input} -> ${t.reply}`,
+          right: t.intent,
+        }));
+      }
+      return `
+        <div>
+          ${comp.title ? `<div class="muted" style="margin-bottom:0.35rem;">${esc(comp.title)}</div>` : ""}
+          <div class="g-log-box">
+            ${entries.map((r) => `<div class="g-log-row"><span>${esc(r.left)}</span><code class="muted">${esc(r.right)}</code></div>`).join("") || '<div class="muted">No log events yet.</div>'}
+          </div>
+        </div>`;
+    }
+
+    if (comp.kind === "cli_snippet") {
+      return `
+        <div class="g-cli-snippet">
+          ${comp.title ? `<div class="muted">${esc(comp.title)}</div>` : ""}
+          <div class="btn-row">
+            ${(comp.commands || [])
+              .map((c) => `<button class="cli-pill" data-widget-cli="${esc(c.command)}" type="button">$ ${esc(c.label)}</button>`)
+              .join("")}
+          </div>
+          <form class="g-cli-inline-form" data-widget-cli-form="1">
+            <input type="text" placeholder="${esc(comp.placeholder || "Run governed CLI command...")}" autocomplete="off">
+            <button class="btn btn-emerald btn-xs" type="submit">Run</button>
+          </form>
+        </div>`;
+    }
+
+    return "";
+  }
+
+  async function executeGenAction(act) {
+    if (!act || !act.type) return;
+    if (act.type === "skill") {
+      await runSkill(act.skill_id, act.params || {});
+    } else if (act.type === "cli") {
+      await execCliCommand(act.command, { openDrawer: true });
+    } else if (act.type === "preset") {
+      await apiPost("/api/v1/genui/preset", { preset: act.preset });
+      await refreshState();
+    } else if (act.type === "genui") {
+      await composeGenUI(act.prompt, "generate");
+    }
+  }
+
+  // =========================================================================
+  // Legacy Domain Widget Renderer (100% preserved)
+  // =========================================================================
+  function renderLegacyWidgetContent(w, state) {
+    const isHost = state.role === "host";
+    const eng = state.ai_engine || {};
+    const ckey = eng.cloud_key || {};
+
+    if (w.type === "security_posture") {
+      return `
+        <div>
+          <div class="node-row"><span>Posture</span><span class="pill pill-emerald">${esc(state.fleet.host_posture)}</span></div>
+          <div class="node-row"><span>Package</span><code>${esc(state.package_name)}</code></div>
+          <div class="node-row"><span>Topology</span><span>Hub-and-Spoke (Ed25519)</span></div>
+          <div class="node-row"><span>Update Boundary</span><span class="pill pill-cyan">Pull-Only Enforced</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="${isHost ? "sentinel_status" : "system_health"}" type="button">Check Status</button>
+          <button class="btn btn-ghost btn-sm" data-switch-preset="incident_response" type="button">Incident Layout</button>
+        </div>`;
+    }
+    if (w.type === "system_gauges") {
+      const tel = state.telemetry || {};
+      const mem = tel.memory || {};
+      const disk = tel.disk || {};
+      const gpu = tel.gpu;
+      return `
+        <div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>CPU Load</span><strong>${esc(tel.cpu_pct ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-cyan" style="width:${Math.min(100, Number(tel.cpu_pct || 0))}%"></div></div>
+          </div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>Memory (${esc(Math.round(mem.used_mb || 0))}/${esc(Math.round(mem.total_mb || 0))} MB)</span><strong>${esc(mem.percent ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-emerald" style="width:${Math.min(100, Number(mem.percent || 0))}%"></div></div>
+          </div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>Disk / (${esc(disk.used_gb ?? 0)}/${esc(disk.total_gb ?? 0)} GB)</span><strong>${esc(disk.percent ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-gold" style="width:${Math.min(100, Number(disk.percent || 0))}%"></div></div>
+          </div>
+          ${
+            gpu
+              ? `<div class="g-meter-row">
+                  <div class="g-meter-meta"><span>GPU (${esc(gpu.temp_c)}&deg;C)</span><strong>${esc(gpu.utilization_pct)}%</strong></div>
+                  <div class="g-meter-track"><div class="g-meter-fill tone-cyan" style="width:${Math.min(100, Number(gpu.utilization_pct || 0))}%"></div></div>
+                </div>`
+              : ""
+          }
+          <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(eng.provider)}</span></div>
+          <div class="node-row"><span>Pending Approvals / Paired Nodes</span><strong>${state.approvals.length} / ${state.fleet.node_count}</strong></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="disk_usage" type="button">Disk Usage</button>
+          <button class="btn btn-sm" data-quick-skill="network_interfaces" type="button">LAN Ports</button>
+        </div>`;
+    }
+    if (w.type === "policy_control_center") {
+      return `
+        <div>
+          <div class="node-row"><span>Cloud AI Key (BYOK)</span><span class="pill ${ckey.configured ? "pill-emerald" : "pill-gold"}">${ckey.configured ? `SET (${esc(ckey.fingerprint)})` : "NOT SET"}</span></div>
+          <div class="node-row"><span>Cloud Model</span><code>${esc(eng.cloud_model || "gemini-3.1-flash-lite")}</code></div>
+          <div class="inline-form">
+            <input id="inp-cloud-key" type="password" placeholder="Optional Gemini API key (0600 local)">
+            <button class="btn btn-emerald btn-sm" id="btn-save-cloud-key" type="button">Save Key</button>
+            ${ckey.configured ? '<button class="btn btn-danger btn-sm" id="btn-clear-cloud-key" type="button">Clear</button>' : ""}
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-gold btn-sm" data-quick-skill="pause_monitoring" type="button">Pause (Game Mode)</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="resume_monitoring" type="button">Resume</button>
+          ${isHost ? '<button class="btn btn-sm" data-quick-skill="test_alert" type="button">Test Alert</button>' : ""}
+        </div>`;
+    }
+    if (w.type === "advice_queue") {
+      if (!isHost) return '<div class="muted">AI Advice Triage is Host-only. Nodes forward ambiguous anomalies to the Host Hub.</div>';
+      const liveItems = state.telemetry?.live_advice || [];
+      if (!state.sandbox_mode) {
+        if (!liveItems.length) {
+          return `
+            <div class="muted">No pending Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
+            <div class="btn-row" style="margin-top:0.45rem;">
+              <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
+            </div>`;
+        }
+        const first = liveItems[0];
+        const idx = first.index ?? 0;
+        return `
+          <div>
+            ${liveItems
+              .slice(0, 3)
+              .map(
+                (it, i) => `
+              <div class="node-row">
+                <span>#${esc(it.index ?? i)} ${esc(it.anomaly || it.title || it.code || "Pending Advice")}</span>
+                <span class="pill pill-gold">${esc(it.risk || "review")}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="btn-row" style="margin-top:0.45rem;">
+            <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
+            <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
+            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>
+          </div>`;
+      }
+      return `
+        <div>
+          <div class="node-row"><span>#0 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
+          <div class="muted" style="margin:0.35rem 0;">Routine desktop modprobe event awaiting review, Cloud escalation, or safe remediation.</div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='{"index":0}' type="button">Escalate #0 &rarr; Cloud</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='{"index":0}' type="button">Apply #0</button>
+        </div>`;
+    }
+    if (w.type === "c2_command_panel") {
+      if (!isHost) return '<div class="muted">Ed25519 C2 Console is Host-only and never exposed on Node packages.</div>';
+      const opts = ['<option value="*">ALL NODES (BROADCAST)</option>']
+        .concat((state.fleet.nodes || []).map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)}</option>`))
+        .join("");
+      return `
+        <div class="inline-form"><select id="sel-c2-node">${opts}</select></div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" id="btn-c2-attest" type="button">Attest</button>
+          <button class="btn btn-gold btn-sm" id="btn-c2-elevated" type="button">ELEVATED</button>
+          <button class="btn btn-danger btn-sm" id="btn-c2-contain" type="button">CONTAINMENT</button>
+          <button class="btn btn-emerald btn-sm" id="btn-c2-normal" type="button">Restore NORMAL</button>
+          <button class="btn btn-sm" id="btn-c2-purge" type="button">Purge AI Context</button>
+        </div>`;
+    }
+    if (w.type === "doctor_workbench") {
+      return `
+        <div>
+          <div class="node-row"><span>IPv4/DNS + UFW + Auditd</span><span class="pill pill-emerald">VERIFIED</span></div>
+          <div class="node-row"><span>Ed25519 Pinning + Pull-Only Gate</span><span class="pill pill-emerald">VERIFIED</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="doctor_check" type="button">Run Doctor Check</button>
+          ${isHost ? '<button class="btn btn-emerald btn-sm" data-quick-skill="post_install_doctor_fix" type="button">Auto-Fix All (1 pkexec)</button>' : ""}
+        </div>`;
+    }
+    if (w.type === "usbguard_matrix") {
+      return `
+        <div>
+          <div class="node-row"><span>Lockout-Safe Keyboard/Mouse Policy</span><span class="pill pill-emerald">PROTECTED</span></div>
+          <div class="muted" style="margin-top:0.35rem;">Inspect attached USB hardware or allow/block devices without terminal commands.</div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="usb_devices" type="button">List USB Devices</button>
+          ${isHost ? '<button class="btn btn-emerald btn-sm" data-quick-skill="usbguard_allow_device" data-params=\'{"device_id":1}\' type="button">Allow #1</button>' : ""}
+          ${isHost ? '<button class="btn btn-danger btn-sm" data-quick-skill="usbguard_block_device" data-params=\'{"device_id":1}\' type="button">Block #1</button>' : ""}
+        </div>`;
+    }
+    if (w.type === "vault_fim_explorer") {
+      return `
+        <div>
+          <div class="node-row"><span>Golden-Master Vault</span><span class="pill pill-emerald">15 Files Sealed</span></div>
+          <div class="node-row"><span>SHA-256 Audit Ledger</span><span class="pill pill-cyan">${state.audit_verify.valid ? "INTACT" : "CHECK"} (${state.audit_verify.entries})</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          ${isHost ? '<button class="btn btn-sm" data-quick-skill="verify_ledger" type="button">Verify Ledger</button>' : '<button class="btn btn-sm" data-quick-skill="auditd_status" type="button">Check Auditd</button>'}
+        </div>`;
+    }
+    if (w.type === "quarantine_manager") {
+      return `
+        <div class="inline-form">
+          <select id="sel-clam-path">
+            <option value="/tmp">/tmp (allowlisted)</option>
+            <option value="/var/tmp">/var/tmp (allowlisted)</option>
+            <option value="/home">/home (allowlisted)</option>
+          </select>
+          <button class="btn btn-emerald btn-sm" id="btn-clam-scan" type="button">Request Scan</button>
+        </div>`;
+    }
+    if (w.type === "webshield_panel") {
+      if (!isHost) return '<div class="muted">WebShield SFTP Monitor is a Host-only capability.</div>';
+      return `
+        <div>
+          <div class="node-row"><span>/var/www/site-primary</span><span class="pill pill-emerald">20 CLEAN</span></div>
+          <div class="node-row"><span>/var/www/site-support</span><span class="pill pill-emerald">20 CLEAN</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="webshield_scan" type="button">Scan Webroots</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="webshield_baseline" type="button">Accept Baseline</button>
+        </div>`;
+    }
+    if (w.type === "knowledge_trainer_studio") {
+      if (!isHost) return '<div class="muted">Knowledgebank training &amp; 24-drill harness run on the Host.</div>';
+      return `
+        <div>
+          <div class="node-row"><span>Knowledgebank v2.1</span><span class="pill pill-emerald">24/24 Drills</span></div>
+          <div class="node-row"><span>Fleet Agreement Rate</span><span class="pill pill-cyan">96%</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="inspect_knowledge_gaps" type="button">Inspect Gaps</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="run_gemma_drills" type="button">Run 24 Drills</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="rebuild_gemma_models" type="button">Rebuild Gemma</button>
+        </div>`;
+    }
+    if (w.type === "updater_card") {
+      const u = state.updater || {};
+      return `
+        <div>
+          <div class="node-row"><span>Auto-Update (15m)</span><span class="pill pill-emerald">${u.auto_update ? "ACTIVE" : "PAUSED"}</span></div>
+          <div class="node-row"><span>Boundary</span><span>Pull-Only (End-User Safe)</span></div>
+        </div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <button class="btn btn-sm" data-quick-skill="updater_status" type="button">Status</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="pull_suite_updates" type="button">Pull Updates</button>
+        </div>`;
+    }
+    if (w.type === "fleet_map") {
+      const nodes = state.fleet.nodes || [];
+      const rows = nodes
+        .map(
+          (n) => `
+          <div class="node-row">
+            <div><strong>${esc(n.node_id)}</strong><div class="muted">Tier ${esc(n.hardware_tier)} &bull; ${esc(n.ai_mode)}</div></div>
+            <div class="btn-row">
+              <span class="pill pill-emerald">${esc(n.posture)} &bull; ${esc(n.attestation_score)}</span>
+              <button class="btn btn-ghost btn-xs" data-warroom-node="${esc(n.node_id)}" type="button">War Room</button>
+            </div>
+          </div>`
+        )
+        .join("");
+      const pairControl = isHost
+        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
+        : `<div class="inline-form"><input id="node-pair-input" placeholder="FRIT-XXXX-XXXX-XXXX"><button class="btn btn-emerald btn-sm" id="btn-node-pair" type="button">Pair With Host</button></div>`;
+      return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
+    }
+    if (w.type === "service_matrix") {
+      const svcs = state.telemetry?.services || [];
+      if (svcs.length) {
+        return `<div>${svcs
+          .map((s) => {
+            const st = String(s.active_state || "unknown");
+            const pill = st === "active" ? "pill-emerald" : st === "failed" ? "pill-red" : "pill-muted";
+            return `<div class="node-row"><code>${esc(s.unit)}</code><span class="pill ${pill}">${esc(st)}${s.pid ? ` (${esc(s.pid)})` : ""}</span></div>`;
+          })
+          .join("")}</div>`;
+      }
+      const units = state.allowed_services || [];
+      return `<div>${units.map((u) => `<div class="node-row"><code>${esc(u)}</code><span class="pill pill-emerald">managed</span></div>`).join("")}</div>`;
+    }
+    if (w.type === "skill_audit_log") {
+      const items = (state.audit_recent || []).slice(0, 6);
+      return `<div>${items.map((e) => `<div class="audit-row"><span>#${esc(e.seq)} <strong>${esc(e.event_type)}</strong></span><code class="muted">${esc(String(e.entry_hash || "").slice(0, 12))}</code></div>`).join("") || '<div class="muted">No audit events yet.</div>'}</div>`;
+    }
+    return '<div class="muted">Live widget ready.</div>';
+  }
+
+  function renderGenUI(state) {
+    const bp = state.blueprint;
+    document.getElementById("genui-title").textContent = bp.name;
+    document.getElementById("genui-desc").textContent = bp.description;
+    document.getElementById("btn-genui-undo").disabled = !state.can_undo;
+    document.getElementById("btn-genui-redo").disabled = !state.can_redo;
+
+    // Saved workspaces dropdown
+    const wsSel = document.getElementById("sel-saved-workspaces");
+    const prevWs = wsSel.value;
+    const saved = state.saved_workspaces || [];
+    wsSel.innerHTML =
+      `<option value="">Saved Views (${saved.length})</option>` +
+      saved.map((w) => `<option value="${esc(w.id)}">${esc(w.name)} [${esc(w.role.toUpperCase())}]</option>`).join("");
+    if (saved.some((w) => w.id === prevWs)) wsSel.value = prevWs;
+    document.getElementById("btn-delete-workspace").classList.toggle("hidden", !wsSel.value);
+
+    // Rationale & suggested followups bar
+    const ratBar = document.getElementById("genui-rationale-bar");
+    if (bp.rationale || (bp.suggested_followups && bp.suggested_followups.length)) {
+      ratBar.classList.remove("hidden");
+      document.getElementById("genui-rationale-text").textContent = bp.rationale || "Custom generative workspace active.";
+      const fBox = document.getElementById("genui-followups");
+      fBox.innerHTML = (bp.suggested_followups || [])
+        .map((f) => `<button class="chip" data-followup-refine="${esc(f)}" type="button">+ ${esc(f)}</button>`)
+        .join("");
+      fBox.querySelectorAll("[data-followup-refine]").forEach((btn) => {
+        btn.addEventListener("click", () => composeGenUI(btn.dataset.followupRefine, "refine"));
+      });
+    } else {
+      ratBar.classList.add("hidden");
+    }
+
+    // Generative idea chips
+    const ideaChips = state.role === "host"
+      ? [
+          "build a live system monitor with CPU, RAM sparklines & journal",
+          "build an all-in-one tabbed admin cockpit",
+          "build a containment war room for laptop-tier0-sandbox",
+          "build a service manager with restart form",
+          "build an interactive workstation onboarding wizard",
+          "build a USB & malware triage station with charts and audit table",
+        ]
+      : [
+          "build a live system monitor with CPU, RAM sparklines & journal",
+          "build an all-in-one tabbed admin cockpit",
+          "build a service manager with restart form",
+          "build an interactive workstation onboarding wizard",
+          "build a network & malware triage station with charts",
+        ];
+    const ideaBox = document.getElementById("genui-idea-chips");
+    ideaBox.innerHTML =
+      '<span class="muted" style="align-self:center;">Generate:</span>' +
+      ideaChips.map((idea) => `<button class="chip" data-gen-idea="${esc(idea)}" type="button">${esc(idea)}</button>`).join("");
+    ideaBox.querySelectorAll("[data-gen-idea]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.getElementById("genui-prompt-input").value = btn.dataset.genIdea;
+        composeGenUI(btn.dataset.genIdea, "generate");
+      });
+    });
+
+    const grid = document.getElementById("genui-grid");
+    grid.innerHTML = (bp.widgets || [])
+      .map((w, idx) => {
+        const isComposed = w.type === "composed";
+        const bodyHtml = isComposed
+          ? (w.components || []).map((c, ci) => renderComponent(c, state, `w${idx}-c${ci}`)).join("")
+          : renderLegacyWidgetContent(w, state);
+        return `
+        <div class="widget ${isComposed ? "widget-composed" : ""}" style="grid-column: span ${Number(w.col_span || 6)};">
+          <div class="widget-head">
+            <div>
+              <h3>${esc(w.title)}</h3>
+              ${w.subtitle ? `<div class="muted">${esc(w.subtitle)}</div>` : ""}
+            </div>
+            <div class="widget-controls">
+              <span class="pill ${isComposed ? "pill-primary" : "pill-muted"}">${isComposed ? "GENUI" : esc(w.type)}</span>
+              <button class="btn btn-ghost btn-xs" data-resize-widget="${idx}" data-span="4" type="button" title="1/3 width">4</button>
+              <button class="btn btn-ghost btn-xs" data-resize-widget="${idx}" data-span="6" type="button" title="Half width">6</button>
+              <button class="btn btn-ghost btn-xs" data-resize-widget="${idx}" data-span="12" type="button" title="Full width">12</button>
+              ${(bp.widgets || []).length > 1 ? `<button class="btn btn-danger btn-xs" data-remove-widget="${idx}" type="button" title="Remove panel">&times;</button>` : ""}
+            </div>
+          </div>
+          <div class="widget-body">${bodyHtml}</div>
+        </div>`;
+      })
+      .join("");
+
+    // Bind GenUI v2 interactive events
+    grid.querySelectorAll("[data-gen-action]").forEach((btn) => {
+      btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
+    });
+    grid.querySelectorAll("[data-gen-form]").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const meta = JSON.parse(form.dataset.genForm);
+        const fd = new FormData(form);
+        const params = {};
+        for (const [k, v] of fd.entries()) {
+          params[k] = v;
+        }
+        form.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+          params[cb.name] = cb.checked;
+        });
+        if (meta.skill_id) {
+          await runSkill(meta.skill_id, params);
+        } else if (meta.cli_template) {
+          const cmd = meta.cli_template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, k) => String(params[k] ?? ""));
+          await execCliCommand(cmd, { openDrawer: true });
+        }
+      });
+    });
+    grid.querySelectorAll("[data-table-search]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const q = inp.value.trim().toLowerCase();
+        const tbl = document.getElementById(inp.dataset.tableSearch);
+        if (!tbl) return;
+        tbl.querySelectorAll("tbody tr").forEach((tr) => {
+          tr.classList.toggle("hidden", Boolean(q) && !tr.textContent.toLowerCase().includes(q));
+        });
+      });
+    });
+    grid.querySelectorAll("[data-tab-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const gid = btn.dataset.tabBtn;
+        const idx = btn.dataset.tabIdx;
+        grid.querySelectorAll(`[data-tab-btn="${gid}"]`).forEach((b) => b.classList.toggle("active", b.dataset.tabIdx === idx));
+        grid.querySelectorAll(`[data-tab-pane="${gid}"]`).forEach((p) => p.classList.toggle("hidden", p.dataset.tabIdx !== idx));
+      });
+    });
+    grid.querySelectorAll("[data-widget-cli]").forEach((btn) => {
+      btn.addEventListener("click", () => execCliCommand(btn.dataset.widgetCli, { openDrawer: true }));
+    });
+    grid.querySelectorAll("[data-widget-cli-form]").forEach((form) => {
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const inp = form.querySelector("input");
+        const val = inp?.value.trim();
+        if (val) {
+          execCliCommand(val, { openDrawer: true });
+          inp.value = "";
+        }
+      });
+    });
+
+    // Per-widget live resize & remove
+    grid.querySelectorAll("[data-resize-widget]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextBp = JSON.parse(JSON.stringify(currentState.blueprint));
+        nextBp.widgets[Number(btn.dataset.resizeWidget)].col_span = Number(btn.dataset.span);
+        await apiPost("/api/v1/genui/blueprint", { blueprint: nextBp });
+        await refreshState();
+      });
+    });
+    grid.querySelectorAll("[data-remove-widget]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextBp = JSON.parse(JSON.stringify(currentState.blueprint));
+        if (nextBp.widgets.length <= 1) return;
+        nextBp.widgets.splice(Number(btn.dataset.removeWidget), 1);
+        await apiPost("/api/v1/genui/blueprint", { blueprint: nextBp });
+        await refreshState();
+      });
+    });
+
+    // Legacy widget bindings
+    grid.querySelectorAll("[data-quick-skill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const params = btn.dataset.params ? JSON.parse(btn.dataset.params) : {};
+        runSkill(btn.dataset.quickSkill, params);
+      });
+    });
+    grid.querySelectorAll("[data-switch-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiPost("/api/v1/genui/preset", { preset: btn.dataset.switchPreset });
+        await refreshState();
+      });
+    });
+    grid.querySelectorAll("[data-warroom-node]").forEach((btn) => {
+      btn.addEventListener("click", () => composeGenUI(`build a containment war room for ${btn.dataset.warroomNode}`, "generate"));
+    });
+
+    document.getElementById("btn-save-cloud-key")?.addEventListener("click", async () => {
+      const key = document.getElementById("inp-cloud-key")?.value || "";
+      const res = await apiPost("/api/v1/ai/cloud-key", { api_key: key });
+      if (!res.ok) window.alert(res.error || "Could not save key");
+      await refreshState();
+    });
+    document.getElementById("btn-clear-cloud-key")?.addEventListener("click", async () => {
+      await apiMutate("DELETE", "/api/v1/ai/cloud-key");
+      await refreshState();
+    });
+    document.getElementById("btn-clam-scan")?.addEventListener("click", () => {
+      const p = document.getElementById("sel-clam-path")?.value || "/tmp";
+      runSkill("clam_scan_path", { path: p });
+    });
+    document.getElementById("btn-node-pair")?.addEventListener("click", () => {
+      const code = document.getElementById("node-pair-input")?.value || "";
+      runSkill("pair_with_host", { pair_code: code });
+    });
+
+    const getC2Node = () => document.getElementById("sel-c2-node")?.value || "*";
+    document.getElementById("btn-c2-attest")?.addEventListener("click", () => runSkill("c2_attest_node", { node_id: getC2Node() }));
+    document.getElementById("btn-c2-elevated")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "ELEVATED" }));
+    document.getElementById("btn-c2-contain")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "CONTAINMENT" }));
+    document.getElementById("btn-c2-normal")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "NORMAL" }));
+    document.getElementById("btn-c2-purge")?.addEventListener("click", () => runSkill("c2_purge_context", { node_id: getC2Node() }));
+  }
+
+  // =========================================================================
+  // Stage, Approvals, Pipeline & Skills
+  // =========================================================================
+  function renderChips(role) {
+    const hostChips = [
+      "/help",
+      "/doctor",
+      "/advice",
+      "/fleet",
+      "/scan /tmp",
+      "/c2 attest *",
+      "add a chart of fleet attestation",
+      "generate pairing key",
+    ];
+    const nodeChips = ["/help", "/doctor", "/auditd", "/fleet", "/scan /tmp", "pull latest updates", "add audit table"];
+    const container = document.getElementById("quick-chips");
+    container.innerHTML = "";
+    for (const label of role === "host" ? hostChips : nodeChips) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip";
+      btn.textContent = label;
+      btn.addEventListener("click", () => {
+        document.getElementById("ai-prompt").value = label;
+        submitPrompt(label);
+      });
+      container.appendChild(btn);
+    }
+  }
+
+  function renderTranscript(items) {
+    const box = document.getElementById("stage-transcript");
+    if (!items || !items.length) {
+      box.innerHTML = '<div class="muted">Stage cleared. Enter a request or open the CLI Console dropdown above.</div>';
+      return;
+    }
+    box.innerHTML = items
+      .map(
+        (it) => `
+      <div class="stage-entry ${it.ok === false ? "err" : ""}">
+        <div class="stage-meta">
+          <span><code>${esc(it.input)}</code></span>
+          <span class="pill pill-cyan">${esc(it.provider)} &bull; ${esc(it.intent)}</span>
+        </div>
+        <div>${esc(it.reply)}</div>
+        ${it.output ? `<pre>${esc(it.output)}</pre>` : ""}
+      </div>`
+      )
+      .join("");
+  }
+
+  function renderApprovals(approvals) {
+    const sec = document.getElementById("approvals-section");
+    const list = document.getElementById("approvals-list");
+    if (!approvals || approvals.length === 0) {
+      sec.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    sec.classList.remove("hidden");
+    list.innerHTML = approvals
+      .map(
+        (a) => `
+      <div class="approval-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <strong>${esc(a.title)}</strong>
+          <span class="pill pill-gold">${esc(a.risk.toUpperCase())}${a.requires_root ? " &bull; PKEXEC" : ""}</span>
+        </div>
+        <div class="muted" style="margin-top:0.25rem;">Requested by ${esc(a.requested_by)} &mdash; ${esc(a.reason)}</div>
+        <code>${esc(a.command_preview)}</code>
+        <div class="btn-row">
+          <button class="btn btn-emerald btn-sm" data-approve="${esc(a.approval_id)}" type="button">Approve &amp; Run</button>
+          <button class="btn btn-danger btn-sm" data-reject="${esc(a.approval_id)}" type="button">Reject</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    list.querySelectorAll("[data-approve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiPost(`/api/v1/approvals/${btn.dataset.approve}/approve`);
+        await refreshState();
+      });
+    });
+    list.querySelectorAll("[data-reject]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiPost(`/api/v1/approvals/${btn.dataset.reject}/reject`);
+        await refreshState();
+      });
+    });
+  }
+
+  function renderPipeline(pipeline) {
+    document.getElementById("pipeline-title").textContent = `Self-Ordering Deployment Pipeline (${pipeline.package_name})`;
+    document.getElementById("pipeline-subtitle").textContent = `${pipeline.completed_stages}/${pipeline.total_stages} stages verified (${pipeline.percent}%)`;
+    document.getElementById("pipeline-fill").style.width = `${pipeline.percent}%`;
+    document.getElementById("pipeline-stages").innerHTML = pipeline.stages
+      .map(
+        (s) => `
+      <div class="stage-card ${s.status === "completed" ? "completed" : ""}">
+        <span class="pill ${s.status === "completed" ? "pill-emerald" : "pill-cyan"}">Stage ${s.stage} &bull; ${esc(s.status)}</span>
+        <h4>${esc(s.title)}</h4>
+        <div class="muted">${esc(s.detail || s.description)}</div>
+      </div>`
+      )
+      .join("");
+  }
+
+  function renderSkills(skills) {
+    const q = skillSearchQuery.trim().toLowerCase();
+    const visible = q
+      ? skills.filter((s) => `${s.id} ${s.title} ${s.category} ${s.risk} ${s.description}`.toLowerCase().includes(q))
+      : skills;
+    document.getElementById("skill-count").textContent = String(visible.length);
+    const grid = document.getElementById("skills-grid");
+    grid.innerHTML = visible
+      .map(
+        (s) => `
+      <div class="skill-card">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;margin-bottom:0.35rem;">
+            <span class="pill ${s.risk === "read_only" ? "pill-cyan" : "pill-gold"}">${s.risk === "read_only" ? "AUTO READ-ONLY" : "1-CLICK APPROVAL"}</span>
+            <span class="muted">${esc(s.category)}</span>
+          </div>
+          <h4>${esc(s.title)}</h4>
+          <p>${esc(s.description)}</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-sm" data-run-skill="${esc(s.id)}" type="button">${s.risk === "read_only" ? "Run on Stage" : "Request Approval"}</button>
+          <button class="btn btn-ghost btn-xs" data-man-skill="${esc(s.id)}" type="button">man</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    grid.querySelectorAll("[data-man-skill]").forEach((btn) => {
+      btn.addEventListener("click", () => execCliCommand(`man ${btn.dataset.manSkill}`, { openDrawer: true }));
+    });
+    grid.querySelectorAll("[data-run-skill]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sid = btn.dataset.runSkill;
+        const defaults = {};
+        if (sid === "clam_scan_path") defaults.path = "/tmp";
+        if (sid === "restart_sentinel_service") defaults.service = currentState.role === "host" ? "auditd.service" : "fritnet-client-ai.service";
+        if (sid === "dispatch_node_command") { defaults.node_id = "*"; defaults.cmd = "endpoint_check"; }
+        if (sid === "c2_set_posture") { defaults.node_id = "*"; defaults.posture = "ELEVATED"; }
+        if (sid === "c2_attest_node" || sid === "c2_purge_context") defaults.node_id = "*";
+        if (sid === "c2_rotate_keys" || sid === "node_query_status") {
+          const first = (currentState.fleet.nodes || [])[0];
+          defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
+        }
+        if (sid === "escalate_advice" || sid === "apply_advice") defaults.index = 0;
+        if (sid === "usbguard_allow_device" || sid === "usbguard_block_device") defaults.device_id = 1;
+        if (sid === "pair_with_host") {
+          const code = window.prompt("Enter Host pairing key (FRIT-XXXX-XXXX-XXXX):", "");
+          if (!code) return;
+          defaults.pair_code = code;
+        }
+        runSkill(sid, defaults);
+      });
+    });
+  }
+
+  async function runSkill(skillId, params = {}) {
+    await apiPost("/api/v1/skills/run", { skill_id: skillId, params });
+    await refreshState();
+  }
+
+  async function submitPrompt(promptText) {
+    const provider = document.getElementById("sel-ai-provider").value;
+    await apiPost("/api/v1/ai/ask", { prompt: promptText, provider });
+    await refreshState();
+  }
+
+  async function composeGenUI(promptText, mode = genuiMode) {
+    const provider = document.getElementById("sel-ai-provider").value;
+    const res = await apiPost("/api/v1/genui/compose", { prompt: promptText, mode, provider });
+    if (!res.ok) window.alert(res.error || "Could not synthesize UI");
+    await refreshState();
+  }
+
+  function renderVitalsBar(tel) {
+    if (!tel) return;
+    const mem = tel.memory || {};
+    const disk = tel.disk || {};
+    const net = tel.network || {};
+    const gpu = tel.gpu;
+    const oll = tel.ollama || {};
+    const elCpu = document.getElementById("v-cpu");
+    if (elCpu) elCpu.textContent = `${tel.cpu_pct ?? 0}%${tel.cpu_temp_c != null ? ` (${tel.cpu_temp_c}°C)` : ""}`;
+    const elRam = document.getElementById("v-ram");
+    if (elRam) elRam.textContent = `${mem.percent ?? 0}% (${Math.round(mem.used_mb || 0)}M)`;
+    const elDisk = document.getElementById("v-disk");
+    if (elDisk) elDisk.textContent = `${disk.percent ?? 0}%`;
+    const elNet = document.getElementById("v-net");
+    if (elNet) elNet.textContent = `↓${net.rx_kbs ?? 0} ↑${net.tx_kbs ?? 0} KB/s`;
+    const gpuWrap = document.getElementById("v-gpu-wrap");
+    if (gpuWrap) {
+      gpuWrap.classList.toggle("hidden", !gpu);
+      if (gpu) {
+        document.getElementById("v-gpu").textContent = `${gpu.utilization_pct}% (${gpu.temp_c}°C)`;
+      }
+    }
+    const elOll = document.getElementById("v-ollama");
+    if (elOll) {
+      elOll.textContent = oll.reachable ? `ONLINE (${(oll.models || []).length})` : "OFFLINE";
+      elOll.className = `pill ${oll.reachable ? "pill-emerald" : "pill-muted"}`;
+    }
+    const elBr = document.getElementById("v-bridge");
+    if (elBr) {
+      elBr.textContent = tel.bridge_connected ? "LIVE" : "STANDALONE";
+      elBr.className = `pill ${tel.bridge_connected ? "pill-emerald" : "pill-cyan"}`;
+    }
+  }
+
+  async function pollTelemetryQuietly() {
+    try {
+      const res = await apiGet("/api/v1/telemetry");
+      if (res && res.ok && res.telemetry) {
+        renderVitalsBar(res.telemetry);
+        if (currentState) {
+          currentState.telemetry = res.telemetry;
+          // Refresh GenUI grid cleanly only when user isn't typing inside a widget form/search
+          const activeTag = document.activeElement?.tagName?.toLowerCase() || "";
+          const insideGrid = Boolean(document.activeElement?.closest?.("#genui-grid"));
+          if (!insideGrid || (activeTag !== "input" && activeTag !== "select" && activeTag !== "textarea")) {
+            renderGenUI(currentState);
+          }
+        }
+      }
+    } catch (_e) {
+      // Ignore transient poll errors
+    }
+  }
+
+  async function refreshState() {
+    currentState = await apiGet("/api/v1/state");
+    renderVitalsBar(currentState.telemetry);
+    const rolePill = document.getElementById("role-pill");
+    rolePill.textContent = currentState.role === "host" ? "HOST EDITION" : "NODE EDITION";
+    rolePill.className = `pill ${currentState.role === "host" ? "pill-emerald" : "pill-cyan"}`;
+    const sandboxPill = document.getElementById("sandbox-pill");
+    if (sandboxPill) {
+      sandboxPill.textContent = currentState.sandbox_mode ? "SANDBOX MODE" : "LIVE MODE";
+    }
+    const roleSwitcher = document.getElementById("role-switcher");
+    if (roleSwitcher) {
+      roleSwitcher.classList.toggle("hidden", !currentState.sandbox_mode);
+    }
+    document.getElementById("btn-role-host").classList.toggle("active", currentState.role === "host");
+    document.getElementById("btn-role-node").classList.toggle("active", currentState.role === "node");
+    document.getElementById("sel-ai-provider").value = currentState.ai_engine?.provider || "deterministic";
+    document.getElementById("ledger-pill").textContent = `Ledger: ${currentState.audit_verify.valid ? "INTACT" : "TAMPERED"} (${currentState.audit_verify.entries})`;
+    document.getElementById("cli-prompt-label").textContent = currentState.cli_prompt || "fritshield $";
+    renderChips(currentState.role);
+    renderTranscript(currentState.stage_transcript);
+    renderApprovals(currentState.approvals);
+    renderGenUI(currentState);
+    renderPipeline(currentState.pipeline);
+    renderSkills(currentState.skills);
+  }
+
+  // =========================================================================
+  // Event Wiring
+  // =========================================================================
+  document.getElementById("btn-cli-dropdown").addEventListener("click", () => setCliOpen(!cliOpen));
+  document.getElementById("btn-stage-open-cli").addEventListener("click", () => setCliOpen(true));
+  document.getElementById("btn-cli-close").addEventListener("click", () => setCliOpen(false));
+  document.getElementById("btn-cli-clear").addEventListener("click", () => execCliCommand("clear"));
+
+  document.querySelectorAll("[data-cli-size]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const panel = document.getElementById("cli-dropdown");
+      panel.classList.remove("size-tall", "size-full");
+      if (btn.dataset.cliSize === "tall") panel.classList.add("size-tall");
+      if (btn.dataset.cliSize === "full") panel.classList.add("size-full");
+      document.querySelectorAll("[data-cli-size]").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  document.querySelectorAll("[data-cli-run]").forEach((btn) => {
+    btn.addEventListener("click", () => execCliCommand(btn.dataset.cliRun));
+  });
+
+  const cliInput = document.getElementById("cli-input");
+  document.getElementById("cli-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const val = cliInput.value.trim();
+    if (!val) return;
+    cliInput.value = "";
+    await execCliCommand(val);
+  });
+
+  cliInput.addEventListener("input", () => {
+    clearTimeout(suggestDebounce);
+    const val = cliInput.value;
+    if (!val.trim()) {
+      hideCliSuggest();
+      return;
+    }
+    suggestDebounce = setTimeout(() => fetchCliSuggestions(val), 90);
+  });
+
+  cliInput.addEventListener("keydown", async (e) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      if (!cliSuggestions.length) {
+        await fetchCliSuggestions(cliInput.value);
+      }
+      if (cliSuggestions.length) {
+        applyCliSuggestion(cliSuggestIdx >= 0 ? cliSuggestIdx : 0);
+      }
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      if (cliSuggestions.length) {
+        e.preventDefault();
+        cliSuggestIdx = (cliSuggestIdx + 1) % cliSuggestions.length;
+        renderCliSuggest();
+        return;
+      }
+      if (cliCmdHistory.length && cliHistoryCursor < cliCmdHistory.length - 1) {
+        e.preventDefault();
+        cliHistoryCursor += 1;
+        cliInput.value = cliCmdHistory[cliHistoryCursor];
+      }
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      if (cliSuggestions.length) {
+        e.preventDefault();
+        cliSuggestIdx = (cliSuggestIdx - 1 + cliSuggestions.length) % cliSuggestions.length;
+        renderCliSuggest();
+        return;
+      }
+      if (cliCmdHistory.length && cliHistoryCursor > 0) {
+        e.preventDefault();
+        cliHistoryCursor -= 1;
+        cliInput.value = cliCmdHistory[cliHistoryCursor];
+      }
+      return;
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      execCliCommand("clear");
+      return;
+    }
+    if (e.key === "Escape") {
+      if (cliSuggestions.length) hideCliSuggest();
+      else setCliOpen(false);
+    }
+  });
+
+  // Global keyboard shortcut: Ctrl+` toggles CLI dropdown
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.key === "`") {
+      e.preventDefault();
+      setCliOpen(!cliOpen);
+    }
+  });
+
+  // GenUI Studio controls
+  document.getElementById("btn-genui-mode-new").addEventListener("click", () => {
+    genuiMode = "generate";
+    document.getElementById("btn-genui-mode-new").classList.add("active");
+    document.getElementById("btn-genui-mode-refine").classList.remove("active");
+  });
+  document.getElementById("btn-genui-mode-refine").addEventListener("click", () => {
+    genuiMode = "refine";
+    document.getElementById("btn-genui-mode-refine").classList.add("active");
+    document.getElementById("btn-genui-mode-new").classList.remove("active");
+  });
+  document.getElementById("genui-compose-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("genui-prompt-input");
+    const val = inp.value.trim();
+    if (!val) return;
+    await composeGenUI(val, genuiMode);
+    inp.value = "";
+  });
+
+  document.getElementById("btn-genui-undo").addEventListener("click", async () => {
+    await apiPost("/api/v1/genui/undo");
+    await refreshState();
+  });
+  document.getElementById("btn-genui-redo").addEventListener("click", async () => {
+    await apiPost("/api/v1/genui/redo");
+    await refreshState();
+  });
+  document.getElementById("btn-genui-save").addEventListener("click", async () => {
+    const name = window.prompt("Save current generated workspace as:", currentState?.blueprint?.name || "Custom View");
+    if (!name || !name.trim()) return;
+    const res = await apiPost("/api/v1/genui/workspaces/save", { name: name.trim() });
+    if (!res.ok) window.alert(res.error || "Could not save workspace");
+    await refreshState();
+  });
+  document.getElementById("sel-saved-workspaces").addEventListener("change", async (e) => {
+    const wid = e.target.value;
+    document.getElementById("btn-delete-workspace").classList.toggle("hidden", !wid);
+    if (!wid) return;
+    await apiPost("/api/v1/genui/workspaces/load", { id: wid });
+    await refreshState();
+  });
+  document.getElementById("btn-delete-workspace").addEventListener("click", async () => {
+    const wid = document.getElementById("sel-saved-workspaces").value;
+    if (!wid) return;
+    await apiMutate("DELETE", `/api/v1/genui/workspaces/${encodeURIComponent(wid)}`);
+    document.getElementById("sel-saved-workspaces").value = "";
+    await refreshState();
+  });
+
+  // Blueprint JSON Inspector Modal
+  const modal = document.getElementById("inspector-modal");
+  const inspText = document.getElementById("inspector-textarea");
+  const inspErr = document.getElementById("inspector-error");
+  document.getElementById("btn-open-inspector").addEventListener("click", () => {
+    inspErr.textContent = "";
+    inspText.value = JSON.stringify(currentState?.blueprint || {}, null, 2);
+    modal.classList.remove("hidden");
+  });
+  document.getElementById("btn-close-inspector").addEventListener("click", () => modal.classList.add("hidden"));
+  document.getElementById("btn-inspector-format").addEventListener("click", () => {
+    try {
+      inspText.value = JSON.stringify(JSON.parse(inspText.value), null, 2);
+      inspErr.textContent = "";
+    } catch (err) {
+      inspErr.textContent = `JSON syntax error: ${err.message}`;
+    }
+  });
+  document.getElementById("btn-inspector-apply").addEventListener("click", async () => {
+    try {
+      const parsed = JSON.parse(inspText.value);
+      const res = await apiPost("/api/v1/genui/blueprint", { blueprint: parsed });
+      if (!res.ok) {
+        inspErr.textContent = res.error || "Blueprint validation failed.";
+        return;
+      }
+      modal.classList.add("hidden");
+      await refreshState();
+    } catch (err) {
+      inspErr.textContent = `JSON error: ${err.message}`;
+    }
+  });
+
+  // Stage, Engine, Role, Pipeline & Presets
+  document.getElementById("ai-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("ai-prompt");
+    const val = input.value.trim();
+    if (!val) return;
+    await submitPrompt(val);
+    input.value = "";
+  });
+  document.getElementById("sel-ai-provider").addEventListener("change", async (e) => {
+    await apiPost("/api/v1/ai/engine", { provider: e.target.value });
+    await refreshState();
+  });
+  document.getElementById("btn-clear-stage").addEventListener("click", async () => {
+    await apiPost("/api/v1/stage/clear");
+    await refreshState();
+  });
+  document.getElementById("btn-role-host").addEventListener("click", async () => {
+    await apiPost("/api/v1/sandbox/role", { role: "host" });
+    await refreshState();
+  });
+  document.getElementById("btn-role-node").addEventListener("click", async () => {
+    await apiPost("/api/v1/sandbox/role", { role: "node" });
+    await refreshState();
+  });
+  document.getElementById("btn-stage-next").addEventListener("click", async () => {
+    await apiPost("/api/v1/pipeline/next");
+    await refreshState();
+  });
+  document.getElementById("btn-stage-reset").addEventListener("click", async () => {
+    await apiPost("/api/v1/pipeline/reset");
+    await refreshState();
+  });
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await apiPost("/api/v1/genui/preset", { preset: btn.dataset.preset });
+      await refreshState();
+    });
+  });
+  document.getElementById("skill-filter-input").addEventListener("input", (e) => {
+    skillSearchQuery = e.target.value || "";
+    if (currentState) renderSkills(currentState.skills);
+  });
+
+  document.getElementById("btn-spawn-monitor")?.addEventListener("click", () => {
+    composeGenUI("build a live system monitor with CPU, RAM sparklines & journal", "generate");
+  });
+
+  refreshState();
+  setInterval(pollTelemetryQuietly, 2500);
+})();

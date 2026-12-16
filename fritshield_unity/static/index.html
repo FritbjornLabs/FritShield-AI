@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="unity-token" content="__UNITY_TOKEN__">
+  <title>FritShield Unity (Experimental) — Zero-CLI Stage, Program CLI &amp; Generative UI</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="dot"></div>
+      <div>
+        <h1>FritShield Unity <span class="pill pill-gold">EXPERIMENTAL</span> <span id="role-pill" class="pill pill-emerald">HOST EDITION</span></h1>
+        <div class="sub">Zero-CLI Control Center &bull; Program-Aware CLI Dropdown &bull; True Composable GenUI v2 &bull; <span id="sandbox-pill">SANDBOX MODE</span></div>
+      </div>
+    </div>
+    <div class="top-controls">
+      <button id="btn-cli-dropdown" class="btn btn-cli-toggle" type="button" aria-expanded="false" title="Open full-fledged Program-Aware Unity CLI dropdown (Ctrl+`)">
+        <span class="cli-glyph">&gt;_</span> CLI Console <span class="kbd">Ctrl+`</span> <span id="cli-caret">&#9662;</span>
+      </button>
+      <div id="role-switcher" class="role-switch">
+        <button id="btn-role-host" class="btn btn-sm active" type="button">Host Package</button>
+        <button id="btn-role-node" class="btn btn-sm" type="button">Node Package</button>
+      </div>
+      <label class="engine-picker" title="Select AI planning &amp; GenUI synthesis engine (all engines obey the exact same allowlist and 1-click approval guardrails)">
+        <span>AI Engine:</span>
+        <select id="sel-ai-provider">
+          <option value="deterministic">Deterministic ($0 / 0MB)</option>
+          <option value="local_ollama">Local Ollama (Private $0)</option>
+          <option value="cloud_gemini">Cloud AI (BYOK Gemini)</option>
+          <option value="hybrid_auto">Hybrid Auto (Local &rarr; Cloud)</option>
+        </select>
+      </label>
+      <button id="btn-open-inspector" class="btn btn-ghost btn-sm" type="button" title="Inspect or live-edit the active GenUI v2 Blueprint JSON">{ } Blueprint JSON</button>
+      <span id="ledger-pill" class="pill pill-cyan">Ledger: --</span>
+    </div>
+  </header>
+
+  <!-- Full-Fledged Slide-Down Program-Aware CLI Dropdown Console -->
+  <section id="cli-dropdown" class="cli-dropdown hidden" aria-label="Program-Aware Unity CLI Console">
+    <div class="cli-dropdown-inner">
+      <div class="cli-header">
+        <div class="cli-title-group">
+          <span class="pill pill-emerald">PROGRAM-AWARE CLI</span>
+          <strong>Unity Governed Shell &amp; Knowledge Console</strong>
+          <span class="muted">Tab-complete &bull; <code>man &lt;topic|skill&gt;</code> &bull; <code>ask &lt;question&gt;</code> &bull; pipes (<code>| grep</code>, <code>| head</code>, <code>| count</code>) &bull; <code>ui build ...</code></span>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-ghost btn-sm cli-size-btn active" data-cli-size="normal" type="button">Normal</button>
+          <button class="btn btn-ghost btn-sm cli-size-btn" data-cli-size="tall" type="button">Tall</button>
+          <button class="btn btn-ghost btn-sm cli-size-btn" data-cli-size="full" type="button">Full Stage</button>
+          <button id="btn-cli-clear" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          <button id="btn-cli-close" class="btn btn-danger btn-sm" type="button">Close (Esc)</button>
+        </div>
+      </div>
+
+      <div class="cli-quickbar">
+        <div class="cli-quick-group">
+          <span class="muted">Quick CLI:</span>
+          <button class="cli-pill" data-cli-run="help" type="button">help</button>
+          <button class="cli-pill" data-cli-run="whoami" type="button">whoami</button>
+          <button class="cli-pill" data-cli-run="skills" type="button">skills</button>
+          <button class="cli-pill" data-cli-run="approvals" type="button">approvals</button>
+          <button class="cli-pill" data-cli-run="doctor" type="button">doctor</button>
+          <button class="cli-pill" data-cli-run="vitals" type="button">vitals</button>
+          <button class="cli-pill" data-cli-run="logs 15" type="button">logs 15</button>
+          <button class="cli-pill" data-cli-run="fleet status" type="button">fleet status</button>
+          <button class="cli-pill" data-cli-run="audit tail 10" type="button">audit tail 10</button>
+        </div>
+        <div class="cli-quick-group">
+          <span class="muted">Knowledge:</span>
+          <button class="cli-pill cli-pill-know" data-cli-run="topics" type="button">topics</button>
+          <button class="cli-pill cli-pill-know" data-cli-run="explain architecture" type="button">architecture</button>
+          <button class="cli-pill cli-pill-know" data-cli-run="explain guardrails" type="button">guardrails</button>
+          <button class="cli-pill cli-pill-know" data-cli-run="explain genui" type="button">genui</button>
+          <button class="cli-pill cli-pill-know" data-cli-run="explain c2" type="button">c2</button>
+          <button class="cli-pill cli-pill-know" data-cli-run="runbook list" type="button">runbooks</button>
+        </div>
+      </div>
+
+      <div id="cli-output" class="cli-output" role="log" aria-live="polite"></div>
+
+      <div class="cli-input-wrap">
+        <div id="cli-suggest" class="cli-suggest hidden" role="listbox"></div>
+        <form id="cli-form" class="cli-form">
+          <span id="cli-prompt-label" class="cli-prompt-label">fritshield [HOST|SANDBOX] $</span>
+          <input id="cli-input" type="text" placeholder="Type any command (e.g. 'man c2', 'ask which services can I restart?', 'skills | grep -i host', 'ui build service manager') — press Tab to autocomplete" autocomplete="off" spellcheck="false">
+          <button class="btn btn-emerald btn-sm" type="submit">Run</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <main class="shell">
+    <!-- Live 2.5s Telemetry Vitals Bar (CPU, RAM, Disk, GPU, Net, Ollama, Bridge) -->
+    <section id="live-vitals-bar" class="vitals-bar" aria-label="Live System Telemetry">
+      <div class="vital-item"><span class="muted">CPU</span><strong id="v-cpu">--%</strong></div>
+      <div class="vital-item"><span class="muted">RAM</span><strong id="v-ram">--%</strong></div>
+      <div class="vital-item"><span class="muted">DISK</span><strong id="v-disk">--%</strong></div>
+      <div class="vital-item hidden" id="v-gpu-wrap"><span class="muted">GPU</span><strong id="v-gpu">--%</strong></div>
+      <div class="vital-item"><span class="muted">NET</span><strong id="v-net">--</strong></div>
+      <div class="vital-item"><span class="muted">OLLAMA</span><span id="v-ollama" class="pill pill-muted">--</span></div>
+      <div class="vital-item"><span class="muted">BRIDGE</span><span id="v-bridge" class="pill pill-muted">--</span></div>
+      <button id="btn-spawn-monitor" class="btn btn-ghost btn-xs" type="button" title="Generate Live System Monitor Workspace">Live Monitor UI</button>
+    </section>
+
+    <!-- 1-Click Approval Cards (Always surfaces at top when pending) -->
+    <section id="approvals-section" class="panel approval-panel hidden">
+      <div class="panel-head">
+        <h2>Operator Approval Required</h2>
+        <span class="pill pill-gold">Tiered Guardrail &bull; Zero-Shell Allowlist</span>
+      </div>
+      <div id="approvals-list" class="approvals-grid"></div>
+    </section>
+
+    <!-- True Composable Generative UI (GenUI v2) Studio & Dynamic 12-Column Workspace -->
+    <section class="panel genui-studio-panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="genui-title">Unity Command Center</h2>
+          <span id="genui-desc" class="muted">True Composable GenUI v2 — synthesize forms, searchable tables, SVG charts, tabs, steppers &amp; live controls</span>
+        </div>
+        <div class="btn-row">
+          <button id="btn-genui-undo" class="btn btn-ghost btn-sm" type="button" disabled title="Undo layout change">&larr; Undo</button>
+          <button id="btn-genui-redo" class="btn btn-ghost btn-sm" type="button" disabled title="Redo layout change">Redo &rarr;</button>
+          <button id="btn-genui-save" class="btn btn-emerald btn-sm" type="button">Save View</button>
+          <select id="sel-saved-workspaces" class="compact-select" aria-label="Saved custom workspaces">
+            <option value="">Saved Views (0)</option>
+          </select>
+          <button id="btn-delete-workspace" class="btn btn-danger btn-sm hidden" type="button" title="Delete selected saved workspace">&times;</button>
+        </div>
+      </div>
+
+      <!-- Generative Composer Input -->
+      <form id="genui-compose-form" class="genui-compose-row">
+        <div class="mode-switch" role="group" aria-label="GenUI compose mode">
+          <button id="btn-genui-mode-new" class="btn btn-sm active" type="button">Generate New UI</button>
+          <button id="btn-genui-mode-refine" class="btn btn-sm" type="button">Refine Current</button>
+        </div>
+        <input id="genui-prompt-input" type="text" placeholder="Describe any custom UI to generate (e.g. 'build a containment war room for laptop-tier0-sandbox', 'build an all-in-one tabbed admin cockpit', 'build a service manager with restart form')..." autocomplete="off">
+        <button class="btn btn-primary" type="submit">Synthesize UI</button>
+      </form>
+
+      <!-- Generative Inspiration Chips & Presets -->
+      <div class="genui-bars">
+        <div id="genui-idea-chips" class="chips"></div>
+        <div class="btn-row" style="margin-top:0.45rem;">
+          <span class="muted" style="align-self:center;">Presets:</span>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="command_center" type="button">Command Center</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="incident_response" type="button">Incident Response</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="fleet_c2" type="button">Fleet &amp; C2</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="ai_lab" type="button">AI &amp; WebShield</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="minimal_tier0" type="button">Minimal Tier-0</button>
+        </div>
+      </div>
+
+      <div id="genui-rationale-bar" class="genui-rationale-bar hidden">
+        <span id="genui-rationale-text"></span>
+        <div id="genui-followups" class="chips" style="margin-top:0;"></div>
+      </div>
+
+      <div id="genui-grid" class="genui-grid"></div>
+    </section>
+
+    <!-- Embedded Command Stage & Unified AI Bar -->
+    <section class="panel stage-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Unity Command Stage &amp; Live Activity Transcript</h2>
+          <span class="muted">Natural language requests, GenUI compositions, and CLI outputs all log here — or pop open the full <code>&gt;_ CLI Console</code> above</span>
+        </div>
+        <div class="btn-row">
+          <button id="btn-stage-open-cli" class="btn btn-sm" type="button">&gt;_ Open CLI Dropdown</button>
+          <button id="btn-clear-stage" class="btn btn-ghost btn-sm" type="button">Clear Stage</button>
+        </div>
+      </div>
+      <form id="ai-form" class="ai-input-row">
+        <input id="ai-prompt" type="text" placeholder="Ask Unity AI or type /command (e.g. '/doctor', 'scan /tmp', 'build a USB & malware triage station with charts', 'enforce ELEVATED posture on laptop-tier0-sandbox')..." autocomplete="off">
+        <button class="btn btn-primary" type="submit">Execute on Stage</button>
+      </form>
+      <div id="quick-chips" class="chips"></div>
+      <div id="stage-transcript" class="stage-transcript"></div>
+    </section>
+
+    <!-- Self-Ordering Dual-Package Setup Pipeline -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="pipeline-title">Self-Ordering Setup Pipeline</h2>
+          <span class="muted" id="pipeline-subtitle">Zero-CLI visual deployment stages</span>
+        </div>
+        <div class="btn-row">
+          <button id="btn-stage-next" class="btn btn-emerald btn-sm" type="button">Run Next Stage</button>
+          <button id="btn-stage-reset" class="btn btn-ghost btn-sm" type="button">Reset Sandbox Pipeline</button>
+        </div>
+      </div>
+      <div class="progress-bar"><div id="pipeline-fill" class="progress-fill" style="width:0%"></div></div>
+      <div id="pipeline-stages" class="stage-grid"></div>
+    </section>
+
+    <!-- Full Role-Scoped Governed CLI Skillset Catalog -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Governed CLI Skillset (<span id="skill-count">0</span> Role-Scoped Skills)</h2>
+          <span class="muted">Every skill runs inside the HUD Stage or CLI Dropdown &bull; Host-only skills never appear on Node packages</span>
+        </div>
+        <input id="skill-filter-input" class="compact-input" type="search" placeholder="Filter skills by name, category, or risk...">
+      </div>
+      <div id="skills-grid" class="skills-grid"></div>
+    </section>
+  </main>
+
+  <!-- Live GenUI v2 Blueprint JSON Inspector & Editor Modal -->
+  <div id="inspector-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
+    <div class="modal-card">
+      <div class="panel-head">
+        <div>
+          <h2 id="inspector-title">GenUI v2 Blueprint JSON Inspector &amp; Live Editor</h2>
+          <span class="muted">Edit any panel, primitive, binding, or action and apply through the strict zero-XSS GenUI validator.</span>
+        </div>
+        <button id="btn-close-inspector" class="btn btn-danger btn-sm" type="button">Close</button>
+      </div>
+      <textarea id="inspector-textarea" class="inspector-textarea" spellcheck="false"></textarea>
+      <div id="inspector-error" class="muted" style="color:var(--red);margin-top:0.4rem;"></div>
+      <div class="btn-row" style="margin-top:0.65rem;justify-content:flex-end;">
+        <button id="btn-inspector-format" class="btn btn-ghost btn-sm" type="button">Format JSON</button>
+        <button id="btn-inspector-apply" class="btn btn-emerald btn-sm" type="button">Validate &amp; Apply Blueprint</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

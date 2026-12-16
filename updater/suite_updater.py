@@ -426,11 +426,11 @@ def update_single_repo(
                     "behind": 0,
                     "restart_self": _is_self_restart_needed(name, drift_changed),
                 }
-        if auto_update and name == UNITY_REPO_NAME and repo.get("_force_reconcile_unity"):
+        if auto_update and repo.get("_force_reconcile_unity") and name in (UNITY_REPO_NAME, "sentinel-stack"):
             reconcile_err = ""
             if reconciler is not None:
                 repo_ctx = dict(repo)
-                repo_ctx["_changed_files"] = ["install.sh"]
+                repo_ctx["_changed_files"] = ["fritshield_unity/hud_server.py", "scripts/install-unity-hud.sh", "install.sh"]
                 try:
                     reconciler(repo_ctx)
                 except Exception as exc:
@@ -464,7 +464,7 @@ def update_single_repo(
                 "old_commit": "uninstalled",
                 "commit": old_sha,
                 "behind": 0,
-                "changed_files": ["install.sh"],
+                "changed_files": ["fritshield_unity/hud_server.py"],
                 "restart_self": False,
             }
         return {"name": name, "path": path, "status": "up_to_date", "commit": old_sha, "behind": 0}
@@ -649,16 +649,36 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             cf == t or cf.startswith(t) for cf in changed_files for t in installer_triggers
         )
 
-        # Stage-copy core Python packages + Modelfiles
+        # Stage-copy core Python packages + Modelfiles + integrated Unity HUD
         hive_src = os.path.join(repo_path, "fritnet_hive.py")
         if os.path.isfile(hive_src):
             shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
             os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
-        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank", "ollama"):
+        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank", "ollama", "fritshield_unity"):
             src_dir = os.path.join(repo_path, sub_pkg)
             dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
             if os.path.isdir(src_dir):
                 _stage_copy_tree(src_dir, dst_dir)
+
+        unity_monorepo_inst = os.path.join(repo_path, "scripts", "install-unity-hud.sh")
+        if os.path.isfile(unity_monorepo_inst):
+            owner = _repo_owner_name(repo_path)
+            owner_home = ""
+            if owner:
+                try:
+                    import pwd
+                    owner_home = pwd.getpwnam(owner).pw_dir
+                except Exception:
+                    owner_home = ""
+            unity_changed = any(
+                cf == "scripts/install-unity-hud.sh" or cf.startswith("fritshield_unity/")
+                for cf in changed_files
+            )
+            if unity_changed or repo.get("_force_reconcile_unity") or (owner_home and not _is_unity_hud_installed(owner_home)):
+                role = detect_unity_role()
+                res = _run_as_repo_owner(repo_path, ["bash", unity_monorepo_inst, "--role", role], cwd=repo_path, timeout=120)
+                if res.returncode != 0:
+                    raise RuntimeError(f"scripts/install-unity-hud.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
 
         if is_host and not needs_installer:
             # Sync Host CLI binaries & scripts cleanly so normal code pulls update live Host daemons
@@ -947,6 +967,18 @@ def ensure_unity_coinstall_upgrade(
     """
     out_repos = [dict(r) for r in repos]
     target_home, owner = _resolve_target_home_and_owner(out_repos, home_dir=home_dir)
+
+    # Monorepo-first path: if sentinel-stack already contains fritshield_unity/, reconcile directly from sentinel-stack!
+    stack_entry = next((r for r in out_repos if r.get("name") == "sentinel-stack"), None)
+    if stack_entry and os.path.isfile(os.path.join(str(stack_entry.get("local_path") or ""), "fritshield_unity", "hud_server.py")):
+        units = list(stack_entry.get("service_units") or [])
+        if UNITY_USER_UNIT not in units:
+            units.append(UNITY_USER_UNIT)
+            stack_entry["service_units"] = units
+        if not _is_unity_hud_installed(target_home):
+            stack_entry["_force_reconcile_unity"] = True
+        return out_repos, None
+
     unity_entry = next((r for r in out_repos if r.get("name") == UNITY_REPO_NAME), None)
     unity_path = str(unity_entry["local_path"]) if unity_entry and unity_entry.get("local_path") else os.path.join(target_home, UNITY_REPO_NAME)
     bootstrapped = False

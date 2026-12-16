@@ -421,6 +421,16 @@ fi
 
 # Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
 install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
+if [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
+    rm -rf /opt/sentinel-healer/fritshield_unity
+    cp -r "${SCRIPT_DIR}/fritshield_unity" /opt/sentinel-healer/fritshield_unity
+    find /opt/sentinel-healer/fritshield_unity -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    chmod -R a+rX /opt/sentinel-healer/fritshield_unity
+fi
+if [ -f "${SCRIPT_DIR}/scripts/install-unity-hud.sh" ]; then
+    mkdir -p /opt/sentinel-healer/scripts
+    install -m 755 "${SCRIPT_DIR}/scripts/install-unity-hud.sh" /opt/sentinel-healer/scripts/install-unity-hud.sh
+fi
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield
@@ -447,10 +457,9 @@ repos = []
 console_unit = os.path.join(home, ".config", "systemd", "user", "sentinel-console.service")
 console_units = ["sentinel-console.service"] if os.path.isfile(console_unit) else []
 specs = [
-    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["sentinel-healer.service", "fritnet-host-hive.service"]),
+    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["sentinel-healer.service", "fritnet-host-hive.service", "fritshield-unity-hud.service"]),
     ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
     ("fritshield-net", os.path.join(home, "fritshield-net"), []),
-    ("fritshield-unity", os.path.join(home, "fritshield-unity"), ["fritshield-unity-hud.service"]),
 ]
 for name, path, units in specs:
     if os.path.isdir(os.path.join(path, ".git")):
@@ -489,6 +498,12 @@ systemctl restart fritnet-host-hive.service
 systemctl enable fritshield-updater.service
 if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
     systemctl restart fritshield-updater.service
+fi
+if [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
+    TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
+    if [ -n "${TARGET_UID}" ]; then
+        su - "${TARGET_USER}" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus bash /opt/sentinel-healer/scripts/install-unity-hud.sh --role host" || true
+    fi
 fi
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."
 echo "Configure off-box alerts (Telegram/Webhook/ntfy/Syslog) or GEMINI_API_KEY in /etc/sentinel-healer/.env, then test with: sudo sentinel-healer test-alert"
