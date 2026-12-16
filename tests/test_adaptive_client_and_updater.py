@@ -686,6 +686,146 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertIn("systemctl enable auditd.service", inst_text)
         self.assertIn("systemctl start auditd.service", inst_text)
 
+    def test_forced_unity_coinstall_upgrade_bootstrap_idempotency_and_fault_isolation(self) -> None:
+        fake_home = self.root / "user_home"
+        fake_home.mkdir()
+
+        # Create local bare remotes for sentinel-stack and fritshield-unity
+        stack_bare = self.root / "stack_remote.git"
+        stack_seed = self.root / "stack_seed"
+        unity_bare = self.root / "unity_remote.git"
+        unity_seed = self.root / "unity_seed"
+
+        for bare, seed, fname in (
+            (stack_bare, stack_seed, "README.md"),
+            (unity_bare, unity_seed, "install.sh"),
+        ):
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+            (seed / fname).write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", fname], check=True)
+            subprocess.run(["git", "-C", str(seed), "commit", "-m", "v1"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+        local_stack = fake_home / "sentinel-stack"
+        subprocess.run(["git", "clone", str(stack_bare), str(local_stack)], check=True, capture_output=True)
+
+        manifest_path = str(self.root / "update_repos.json")
+        conf_path = str(self.root / "updater.conf")
+        status_path = str(self.root / "updater_status.json")
+        ledger = ForensicLedger(str(self.root / "unity_upgrade_ledger.jsonl"))
+
+        # Existing machine manifest ONLY has sentinel-stack (no fritshield-unity yet!)
+        Path(manifest_path).write_text(
+            json.dumps([
+                {
+                    "name": "sentinel-stack",
+                    "local_path": str(local_stack),
+                    "remote_name": "origin",
+                    "branch": "main",
+                    "service_units": ["sentinel-healer.service"],
+                }
+            ]),
+            encoding="utf-8",
+        )
+        Path(conf_path).write_text(json.dumps({"auto_update": True, "poll_interval_sec": 900, "unity_auto_upgrade": True}), encoding="utf-8")
+
+        reconciled: list[str] = []
+        restarted: list[str] = []
+
+        def _fake_reconcile(repo: dict) -> None:
+            reconciled.append(repo["name"])
+            if repo["name"] == "fritshield-unity":
+                (fake_home / ".local/bin").mkdir(parents=True, exist_ok=True)
+                (fake_home / ".local/bin/fritshield-unity-hud").write_text("#!/bin/sh\n", encoding="utf-8")
+                (fake_home / ".config/systemd/user").mkdir(parents=True, exist_ok=True)
+                (fake_home / ".config/systemd/user/fritshield-unity-hud.service").write_text("[Unit]\n", encoding="utf-8")
+
+        # 1. Next run bootstraps fritshield-unity, persists it to update_repos.json, reconciles & restarts user unit
+        res1 = run_update_cycle(
+            manifest_path=manifest_path,
+            conf_path=conf_path,
+            status_path=status_path,
+            ledger=ledger,
+            reconciler=_fake_reconcile,
+            service_restarter=lambda u: restarted.extend(u),
+            ensure_unity_upgrade=True,
+            unity_home_dir=str(fake_home),
+            unity_remote_urls=(str(unity_bare),),
+        )
+        by_name = {r["name"]: r for r in res1["repos"]}
+        self.assertEqual(by_name["sentinel-stack"]["status"], "up_to_date")
+        self.assertEqual(by_name["fritshield-unity"]["status"], "updated")
+        self.assertIn("fritshield-unity", reconciled)
+        self.assertIn("fritshield-unity-hud.service", restarted)
+        self.assertTrue((fake_home / "fritshield-unity/.git").is_dir())
+        persisted = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+        self.assertTrue(any(r["name"] == "fritshield-unity" for r in persisted))
+        self.assertTrue(ledger.verify()[0])
+
+        # 2. Second run is idempotent (up_to_date, no extra reconcile)
+        reconciled.clear()
+        restarted.clear()
+        res2 = run_update_cycle(
+            manifest_path=manifest_path,
+            conf_path=conf_path,
+            status_path=status_path,
+            ledger=ledger,
+            reconciler=_fake_reconcile,
+            service_restarter=lambda u: restarted.extend(u),
+            ensure_unity_upgrade=True,
+            unity_home_dir=str(fake_home),
+            unity_remote_urls=(str(unity_bare),),
+        )
+        by_name2 = {r["name"]: r for r in res2["repos"]}
+        self.assertEqual(by_name2["fritshield-unity"]["status"], "up_to_date")
+        self.assertEqual(reconciled, [])
+
+        # 3. Subsequent Unity commit pulls cleanly and reconciles
+        (unity_seed / "install.sh").write_text("#!/usr/bin/env bash\necho v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(unity_seed), "commit", "-am", "v2"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(unity_seed), "push", "origin", "main"], check=True, capture_output=True)
+        res3 = run_update_cycle(
+            manifest_path=manifest_path,
+            conf_path=conf_path,
+            status_path=status_path,
+            ledger=ledger,
+            reconciler=_fake_reconcile,
+            service_restarter=lambda u: restarted.extend(u),
+            ensure_unity_upgrade=True,
+            unity_home_dir=str(fake_home),
+            unity_remote_urls=(str(unity_bare),),
+        )
+        by_name3 = {r["name"]: r for r in res3["repos"]}
+        self.assertEqual(by_name3["fritshield-unity"]["status"], "updated")
+        self.assertEqual(reconciled, ["fritshield-unity"])
+        self.assertIn("fritshield-unity-hud.service", restarted)
+
+        # 4. Fault isolation: unreachable Unity remote never breaks sentinel-stack updates
+        bad_home = self.root / "offline_home"
+        bad_home.mkdir()
+        bad_manifest = str(self.root / "offline_repos.json")
+        Path(bad_manifest).write_text(
+            json.dumps([{"name": "sentinel-stack", "local_path": str(local_stack), "remote_name": "origin", "branch": "main", "service_units": []}]),
+            encoding="utf-8",
+        )
+        res_err = run_update_cycle(
+            manifest_path=bad_manifest,
+            conf_path=conf_path,
+            status_path=status_path,
+            ledger=ledger,
+            reconciler=lambda _r: None,
+            service_restarter=lambda _u: None,
+            ensure_unity_upgrade=True,
+            unity_home_dir=str(bad_home),
+            unity_remote_urls=(str(self.root / "nonexistent_unity_remote.git"),),
+        )
+        by_name_err = {r["name"]: r for r in res_err["repos"]}
+        self.assertEqual(by_name_err["sentinel-stack"]["status"], "up_to_date")
+        self.assertEqual(by_name_err["fritshield-unity"]["status"], "fetch_error")
+
 
 if __name__ == "__main__":
     unittest.main()

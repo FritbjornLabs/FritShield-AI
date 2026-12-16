@@ -450,6 +450,7 @@ specs = [
     ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["sentinel-healer.service", "fritnet-host-hive.service"]),
     ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
     ("fritshield-net", os.path.join(home, "fritshield-net"), []),
+    ("fritshield-unity", os.path.join(home, "fritshield-unity"), ["fritshield-unity-hud.service"]),
 ]
 for name, path, units in specs:
     if os.path.isdir(os.path.join(path, ".git")):

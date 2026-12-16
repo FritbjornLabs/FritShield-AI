@@ -39,6 +39,12 @@ DEFAULT_POLL_INTERVAL_SEC = 900
 DEFAULT_NOTIFY_COOLDOWN_SEC = 21600  # 6 hours per repo+error state
 GIT_FETCH_TIMEOUT_SEC = 30
 SELF_RESTART_TRIGGERS = ("updater/", "systemd/fritshield-updater.service")
+UNITY_REPO_NAME = "fritshield-unity"
+UNITY_USER_UNIT = "fritshield-unity-hud.service"
+UNITY_REMOTE_URLS = (
+    "https://fritbjornlabs.com/repos/fritshield-unity.git",
+    "https://github.com/FritbjornLabs/FritShield-Unity.git",
+)
 
 
 def discover_default_repos(home_dir: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -75,6 +81,13 @@ def discover_default_repos(home_dir: Optional[str] = None) -> List[Dict[str, Any
                 "branch": "main",
                 "service_units": [],
             },
+            {
+                "name": UNITY_REPO_NAME,
+                "local_path": str(base / UNITY_REPO_NAME),
+                "remote_name": "origin",
+                "branch": "main",
+                "service_units": [UNITY_USER_UNIT],
+            },
         ]
         for c in candidates:
             if c["local_path"] not in seen_paths and os.path.isdir(os.path.join(c["local_path"], ".git")):
@@ -85,7 +98,11 @@ def discover_default_repos(home_dir: Optional[str] = None) -> List[Dict[str, Any
 
 def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]:
     """Loads `/etc/fritnet/updater.conf` with safe defaults."""
-    cfg: Dict[str, Any] = {"auto_update": True, "poll_interval_sec": DEFAULT_POLL_INTERVAL_SEC}
+    cfg: Dict[str, Any] = {
+        "auto_update": True,
+        "poll_interval_sec": DEFAULT_POLL_INTERVAL_SEC,
+        "unity_auto_upgrade": True,
+    }
     if os.path.isfile(conf_path) and not os.path.islink(conf_path):
         try:
             with open(conf_path, "r", encoding="utf-8") as f:
@@ -95,6 +112,8 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
                     cfg["auto_update"] = bool(data["auto_update"])
                 if "poll_interval_sec" in data:
                     cfg["poll_interval_sec"] = max(60, int(data["poll_interval_sec"]))
+                if "unity_auto_upgrade" in data:
+                    cfg["unity_auto_upgrade"] = bool(data["unity_auto_upgrade"])
         except Exception:
             pass
     return cfg
@@ -407,6 +426,47 @@ def update_single_repo(
                     "behind": 0,
                     "restart_self": _is_self_restart_needed(name, drift_changed),
                 }
+        if auto_update and name == UNITY_REPO_NAME and repo.get("_force_reconcile_unity"):
+            reconcile_err = ""
+            if reconciler is not None:
+                repo_ctx = dict(repo)
+                repo_ctx["_changed_files"] = ["install.sh"]
+                try:
+                    reconciler(repo_ctx)
+                except Exception as exc:
+                    reconcile_err = str(exc)[:240]
+            if reconcile_err:
+                _record_ledger_event(
+                    ledger,
+                    event_type="suite_auto_update_error",
+                    severity="high",
+                    code="UNITY_RECONCILE_ERROR",
+                    description=f"FritShield Unity co-install reconciliation failed: {reconcile_err}",
+                    metadata={"repo": name, "commit": old_sha, "error": reconcile_err},
+                )
+                return {
+                    "name": name,
+                    "path": path,
+                    "status": "reconcile_error",
+                    "commit": old_sha,
+                    "error": reconcile_err,
+                    "behind": 0,
+                }
+            if service_restarter is not None and units:
+                if service_restarter is _default_service_restarter:
+                    _default_service_restarter(units, repo_path=path)
+                else:
+                    service_restarter(units)
+            return {
+                "name": name,
+                "path": path,
+                "status": "updated",
+                "old_commit": "uninstalled",
+                "commit": old_sha,
+                "behind": 0,
+                "changed_files": ["install.sh"],
+                "restart_self": False,
+            }
         return {"name": name, "path": path, "status": "up_to_date", "commit": old_sha, "behind": 0}
 
     if not auto_update:
@@ -748,6 +808,14 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             if res.returncode != 0:
                 raise RuntimeError(f"fritshield-net/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
 
+    elif repo_name == UNITY_REPO_NAME and os.path.isdir(repo_path):
+        unity_inst = os.path.join(repo_path, "install.sh")
+        if os.path.isfile(unity_inst):
+            role = detect_unity_role()
+            res = _run_as_repo_owner(repo_path, ["bash", unity_inst, "--role", role], cwd=repo_path, timeout=120)
+            if res.returncode != 0:
+                raise RuntimeError(f"fritshield-unity/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
         prof_res = subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, text=True, timeout=15)
@@ -796,12 +864,152 @@ def _restart_user_unit(owner: str, unit: str) -> None:
         pass
 
 
+def detect_unity_role() -> str:
+    """Detect whether this machine should co-install FritShield Unity Host or Node Edition."""
+    if os.path.exists("/usr/local/bin/sentinel-healer") or os.path.isfile("/etc/systemd/system/sentinel-healer.service"):
+        return "host"
+    if os.path.isfile("/etc/fritnet/client_tier.json") or os.path.isfile("/etc/systemd/system/fritnet-client-ai.service"):
+        return "node"
+    return "host"
+
+
+def _is_unity_hud_installed(owner_home: str) -> bool:
+    if not owner_home:
+        return False
+    return (
+        os.path.isfile(os.path.join(owner_home, ".local", "bin", "fritshield-unity-hud"))
+        and os.path.isfile(os.path.join(owner_home, ".config", "systemd", "user", UNITY_USER_UNIT))
+    )
+
+
+def _resolve_target_home_and_owner(repos: List[Dict[str, Any]], home_dir: Optional[str] = None) -> tuple[str, Optional[str]]:
+    if home_dir:
+        return str(home_dir), _repo_owner_name(str(home_dir))
+    for r in repos:
+        lp = str(r.get("local_path") or "")
+        if lp and os.path.isdir(lp):
+            owner = _repo_owner_name(lp)
+            if owner and owner != "root":
+                try:
+                    import pwd
+                    return pwd.getpwnam(owner).pw_dir, owner
+                except Exception:
+                    pass
+            return os.path.dirname(os.path.abspath(lp)), owner
+    return str(Path.home()), None
+
+
+def _clone_unity_repo(target_path: str, *, owner: Optional[str], remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS) -> tuple[bool, str]:
+    """Pull-only clone of fritshield-unity as the target desktop user (never creates root-owned files in $HOME)."""
+    run_kwargs: Dict[str, Any] = {"capture_output": True, "text": True, "timeout": 90}
+    if os.geteuid() == 0 and owner and owner != "root":
+        try:
+            import pwd
+            pw = pwd.getpwnam(owner)
+            if pw.pw_uid != os.getuid():
+                run_kwargs["user"] = owner
+                run_kwargs["group"] = pw.pw_gid
+                env = dict(os.environ)
+                env["HOME"] = pw.pw_dir
+                env["USER"] = owner
+                env["LOGNAME"] = owner
+                run_kwargs["env"] = env
+        except Exception:
+            pass
+
+    last_err = "no remote URLs configured"
+    for url in remote_urls:
+        try:
+            res = subprocess.run(
+                ["git", "clone", "--branch", "main", "--single-branch", url, target_path],
+                **run_kwargs,
+            )
+            if res.returncode == 0 and os.path.isdir(os.path.join(target_path, ".git")):
+                return True, url
+            last_err = (res.stderr or res.stdout or f"rc={res.returncode}").strip()[:200]
+        except Exception as exc:
+            last_err = str(exc)[:200]
+    return False, last_err
+
+
+def ensure_unity_coinstall_upgrade(
+    repos: List[Dict[str, Any]],
+    *,
+    manifest_path: str = DEFAULT_REPOS_MANIFEST,
+    ledger: Optional[ForensicLedger] = None,
+    home_dir: Optional[str] = None,
+    unity_remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS,
+) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Ensures every Host and Node automatically pulls and co-installs FritShield Unity HUD
+    on the next updater run without disrupting existing sentinel-stack / sentinel-console daemons.
+    Returns `(updated_repos_list, optional_error_result)`.
+    """
+    out_repos = [dict(r) for r in repos]
+    target_home, owner = _resolve_target_home_and_owner(out_repos, home_dir=home_dir)
+    unity_entry = next((r for r in out_repos if r.get("name") == UNITY_REPO_NAME), None)
+    unity_path = str(unity_entry["local_path"]) if unity_entry and unity_entry.get("local_path") else os.path.join(target_home, UNITY_REPO_NAME)
+    bootstrapped = False
+
+    if not os.path.isdir(os.path.join(unity_path, ".git")):
+        ok, info = _clone_unity_repo(unity_path, owner=owner, remote_urls=unity_remote_urls)
+        if not ok:
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update_error",
+                severity="medium",
+                code="UNITY_UPGRADE_CLONE_ERROR",
+                description=f"FritShield Unity auto-upgrade clone failed (existing daemons untouched): {info}",
+                metadata={"repo": UNITY_REPO_NAME, "path": unity_path, "error": info},
+            )
+            return out_repos, {
+                "name": UNITY_REPO_NAME,
+                "path": unity_path,
+                "status": "fetch_error",
+                "error": f"unity_bootstrap_clone_failed: {info}",
+            }
+        bootstrapped = True
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update",
+            severity="info",
+            code="UNITY_UPGRADE_BOOTSTRAPPED",
+            description=f"Bootstrapped {UNITY_REPO_NAME} from {info} into {unity_path} for safe co-install.",
+            metadata={"repo": UNITY_REPO_NAME, "path": unity_path, "remote_url": info},
+        )
+
+    if unity_entry is None:
+        unity_entry = {
+            "name": UNITY_REPO_NAME,
+            "local_path": unity_path,
+            "remote_name": "origin",
+            "branch": "main",
+            "service_units": [UNITY_USER_UNIT],
+        }
+        out_repos.append(unity_entry)
+        # Persist into existing manifest so future cycles track fritshield-unity natively
+        if manifest_path and os.path.isfile(manifest_path) and not os.path.islink(manifest_path):
+            try:
+                clean_manifest = [
+                    {k: v for k, v in r.items() if not str(k).startswith("_")}
+                    for r in out_repos
+                ]
+                atomic_write_json(manifest_path, clean_manifest, mode=0o644)
+            except OSError:
+                pass
+
+    if bootstrapped or not _is_unity_hud_installed(target_home):
+        unity_entry["_force_reconcile_unity"] = True
+
+    return out_repos, None
+
+
 def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
     if os.geteuid() != 0:
         return
     owner = _repo_owner_name(repo_path)
     for unit in units:
-        if unit == "sentinel-console.service" and owner:
+        if unit in ("sentinel-console.service", UNITY_USER_UNIT) and owner:
             _restart_user_unit(owner, unit)
             continue
         # Only try-restart system units that actually exist on this host
@@ -835,11 +1043,30 @@ def run_update_cycle(
     reconciler: Optional[Callable[[Dict[str, Any]], None]] = _default_reconciler,
     service_restarter: Optional[Callable[[List[str]], None]] = _default_service_restarter,
     notifier: Optional[Callable[..., int]] = None,
+    ensure_unity_upgrade: Optional[bool] = None,
+    unity_home_dir: Optional[str] = None,
+    unity_remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS,
 ) -> Dict[str, Any]:
     """Runs one update check cycle across all configured repos, writes status JSON, and notifies active desktops."""
     cfg = load_updater_config(conf_path)
     repos = load_repos_manifest(manifest_path)
-    results = [
+    pre_results: List[Dict[str, Any]] = []
+    should_upgrade_unity = (
+        bool(ensure_unity_upgrade)
+        if ensure_unity_upgrade is not None
+        else (bool(cfg.get("unity_auto_upgrade", True)) and manifest_path == DEFAULT_REPOS_MANIFEST)
+    )
+    if cfg["auto_update"] and should_upgrade_unity:
+        repos, unity_err = ensure_unity_coinstall_upgrade(
+            repos,
+            manifest_path=manifest_path,
+            ledger=ledger,
+            home_dir=unity_home_dir,
+            unity_remote_urls=unity_remote_urls,
+        )
+        if unity_err is not None:
+            pre_results.append(unity_err)
+    results = pre_results + [
         update_single_repo(
             r,
             auto_update=cfg["auto_update"],
