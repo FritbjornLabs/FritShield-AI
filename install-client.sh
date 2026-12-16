@@ -73,13 +73,16 @@ chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
 chown fritshield:fritshield /run/fritshield
 chmod 755 /run/fritshield
 
-# Ensure Python crypto + schema + desktop notification dependencies for system /usr/bin/python3
+# Ensure Python crypto + schema + desktop notification + auditd dependencies for system /usr/bin/python3
 NEED_PKGS=()
 if ! python3 -c "import cryptography, pydantic" >/dev/null 2>&1; then
     NEED_PKGS+=(python3-cryptography python3-pydantic)
 fi
 if ! command -v notify-send >/dev/null 2>&1; then
     NEED_PKGS+=(libnotify-bin)
+fi
+if ! command -v auditd >/dev/null 2>&1; then
+    NEED_PKGS+=(auditd)
 fi
 if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
     echo "[install-client] Installing ${NEED_PKGS[*]}..."
@@ -115,6 +118,28 @@ done
 if [ -d /opt/sentinel-healer/knowledgebank ]; then
     find /opt/sentinel-healer/knowledgebank -type d -exec chmod 755 {} +
     find /opt/sentinel-healer/knowledgebank -type f -exec chmod 644 {} +
+fi
+
+# Deploy lightweight workstation auditd watch rules and ensure auditd.service is active
+if [ -d /etc/audit/rules.d ]; then
+    cat > /etc/audit/rules.d/99-fritshield-client.rules <<'EOF'
+# FritShield Workstation Kernel Audit Rules (low-overhead watch rules)
+-b 4096
+-w /etc/passwd -p wa -k fritshield_identity
+-w /etc/shadow -p wa -k fritshield_identity
+-w /etc/sudoers -p wa -k fritshield_persistence
+-w /etc/sudoers.d/ -p wa -k fritshield_persistence
+-w /etc/systemd/system/ -p wa -k fritshield_persistence
+-w /etc/fritshield/ -p wa -k fritshield_selfdefense
+-w /opt/sentinel-healer/sentinel_modules/ -p wa -k fritshield_selfdefense
+-w /etc/audit/rules.d/ -p wa -k fritshield_selfdefense
+EOF
+    chmod 640 /etc/audit/rules.d/99-fritshield-client.rules
+    systemctl enable auditd.service >/dev/null 2>&1 || true
+    systemctl start auditd.service >/dev/null 2>&1 || true
+    if command -v augenrules >/dev/null 2>&1; then
+        augenrules --load >/dev/null 2>&1 || true
+    fi
 fi
 
 # Run 64-bit Hardware Profiler

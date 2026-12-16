@@ -679,6 +679,13 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertIn(["systemctl", "restart", "fritnet-client-ai.service"], calls)
         self.assertNotIn(["systemctl", "try-restart", "fritnet-client-ai.service"], calls)
 
+    def test_install_client_provisions_auditd(self) -> None:
+        inst_text = (Path(__file__).resolve().parent.parent / "install-client.sh").read_text(encoding="utf-8")
+        self.assertIn("NEED_PKGS+=(auditd)", inst_text)
+        self.assertIn("99-fritshield-client.rules", inst_text)
+        self.assertIn("systemctl enable auditd.service", inst_text)
+        self.assertIn("systemctl start auditd.service", inst_text)
+
 
 if __name__ == "__main__":
     unittest.main()
