@@ -1142,6 +1142,7 @@ class LocalSentinelEngine:
                 detail_lines = [ln.strip() for ln in warn_detail.splitlines() if ln.strip()]
                 benign_clam_skips = (
                     "Not supported file type",
+                    "Not a regular file",
                     "cli_realpath: Invalid arguments",
                     "No such file or directory",
                     "Can't open file or directory",

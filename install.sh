@@ -79,6 +79,15 @@ if [ -f "${SCRIPT_DIR}/auditd/99-sentinel-edr.rules" ] && [ -d /etc/audit/rules.
     if command -v augenrules >/dev/null 2>&1; then
         augenrules --load >/dev/null 2>&1 || true
     fi
+    if command -v auditctl >/dev/null 2>&1 && auditctl -l 2>/dev/null | grep -q "sentinel_"; then
+        systemctl reset-failed audit-rules.service >/dev/null 2>&1 || true
+    fi
+fi
+
+# Allow freshclam to hot-reload clamd signature updates without manual daemon restarts
+if [ -f /etc/clamav/clamd.conf ] && grep -Eq '^[[:space:]]*EnableReloadCommand[[:space:]]+false\b' /etc/clamav/clamd.conf; then
+    sed -i -E 's/^[[:space:]]*EnableReloadCommand[[:space:]]+false\b/EnableReloadCommand true/' /etc/clamav/clamd.conf
+    systemctl restart clamav-daemon.service >/dev/null 2>&1 || true
 fi
 
 if [ ! -f /etc/sentinel-healer/sentinel_config.json ]; then

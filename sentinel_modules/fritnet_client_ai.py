@@ -126,7 +126,7 @@ except ImportError:  # pragma: no cover - fallback before M1 lands
                 "[threat_indicators] TI-01:Flag ELF entropy>=7.2 or /tmp,/var/tmp,/dev/shm scripts. "
                 "TI-02:Flag memfd: exec. TI-03:Track suspicious hashes. TI-04:Flag C2 sockets. "
                 "TI-05:Flag auth spikes & USB deltas.\n"
-                "[service_health] SH-01:Check ufw,auditd,ollama,tailscaled,freshclam,updater. "
+                "[service_health] SH-01:Check ufw,auditd,ollama,freshclam,updater. "
                 "SH-02:DNS resolver. SH-03:Version drift & ClamAV DB.\n"
                 "[containment_criteria] CC-01:NORMAL/ELEVATED/CONTAINMENT. CC-02:audit_lock=read-only. "
                 "CC-03:5-cmd C2 allowlist. CC-04:Recommend clam_scan or ENFORCE_POSTURE."
@@ -140,7 +140,7 @@ except ImportError:  # pragma: no cover - fallback before M1 lands
             "- TI-03 Suspicious Hashes: Track suspicious SHA-256 hashes and emit peer_questions.\n"
             "- TI-04 Outbound C2 & Rogue Sockets: Flag anomalous outbound connections.\n"
             "- TI-05 Auth Spikes & USB Deltas: Flag auth_failures_5m >= 5 and new USB attachments.\n"
-            "- SH-01 Critical Daemon Continuity: Monitor ufw, auditd, ollama, tailscaled, clamav-freshclam, fritshield-updater.\n"
+            "- SH-01 Critical Daemon Continuity: Monitor ufw, auditd, ollama, clamav-freshclam, fritshield-updater.\n"
             "- SH-02 DNS Resolver Integrity: Verify local DNS resolver presence.\n"
             "- SH-03 Software Version Drift & ClamAV Readiness: Report software_version & last_clam_status.\n"
             "- CC-01 Posture State Criteria: NORMAL, ELEVATED, CONTAINMENT.\n"
@@ -909,19 +909,37 @@ class FritnetClientAI:
             return res.returncode, res.stdout, res.stderr
 
         scanner = "clamdscan" if has_clamdscan else "clamscan"
+        clamd_alive = False
         try:
             rc, stdout, stderr = _invoke(scanner)
-            err_low = (stderr or "").lower()
-            # Only fall back to one-shot clamscan if clamd itself is unreachable/stopped
-            if (
-                scanner == "clamdscan"
-                and rc == 2
-                and has_clamscan
-                and ("could not connect" in err_low or "daemon" in err_low or "not running" in err_low or not err_low.strip())
-            ):
-                scanner = "clamscan"
-                rc, stdout, stderr = _invoke(scanner)
-                err_low = (stderr or "").lower()
+            combined_low = f"{stderr or ''}\n{stdout or ''}".lower()
+            # Only fall back to one-shot clamscan if clamd itself is unreachable/stopped.
+            # Note: clamdscan prints per-file errors (e.g. /dev/shm/qb-*-usbguard-* "Not a regular file ERROR")
+            # to stdout while leaving stderr empty, so check combined output and verify daemon health via --ping.
+            daemon_err_markers = (
+                "could not connect",
+                "daemon",
+                "not running",
+                "connection refused",
+                "clamd.ctl",
+            )
+            looks_unreachable = any(k in combined_low for k in daemon_err_markers) or not combined_low.strip()
+            if scanner == "clamdscan" and rc == 2:
+                if runner is None and not any(k in combined_low for k in daemon_err_markers):
+                    try:
+                        ping_res = subprocess.run(
+                            ["clamdscan", "--ping", "1"],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                        )
+                        clamd_alive = ping_res.returncode == 0 and "PONG" in (ping_res.stdout or "")
+                    except Exception:
+                        clamd_alive = False
+                if has_clamscan and not clamd_alive and looks_unreachable:
+                    scanner = "clamscan"
+                    rc, stdout, stderr = _invoke(scanner)
+                    combined_low = f"{stderr or ''}\n{stdout or ''}".lower()
         except Exception as exc:
             return {"status": "error", "error": str(exc), "infected": []}
 
@@ -951,10 +969,20 @@ class FritnetClientAI:
                     else:
                         requires_approval.append(qres)
 
+        nonfatal_markers = (
+            "permission denied",
+            "can't open",
+            "no such file",
+            "lstat()",
+            "access denied",
+            "not a regular file",
+            "not supported file type",
+            "cli_realpath",
+        )
         nonfatal_access = (
             rc == 2
             and not infected
-            and any(k in err_low for k in ("permission denied", "can't open", "no such file", "lstat()", "access denied"))
+            and (clamd_alive or any(k in combined_low for k in nonfatal_markers))
         )
         status = "clean" if (rc == 0 or nonfatal_access) else ("infected" if rc == 1 else "error")
         return {
@@ -964,7 +992,7 @@ class FritnetClientAI:
             "infected": infected,
             "quarantined": quarantined,
             "requires_approval": requires_approval,
-            "detail": (stderr or "").strip()[:240],
+            "detail": (stderr or stdout or "").strip()[:240],
         }
 
     @staticmethod

@@ -145,7 +145,7 @@ check_file_match "OpenCode knowledge-gap skill" \
 
 if command -v ollama >/dev/null 2>&1; then
     MF_FAST="$(ollama show gemma4-fast --modelfile 2>/dev/null || true)"
-    if printf "%s" "$MF_FAST" | grep -q "/opt/sentinel-healer/knowledgebank" && printf "%s" "$MF_FAST" | grep -q "NO-HALLUCINATION"; then
+    if [[ "$MF_FAST" == *"/opt/sentinel-healer/knowledgebank"* && "$MF_FAST" == *"NO-HALLUCINATION"* ]]; then
         ok "Ollama gemma4-fast: packaged with full skill set + No-Hallucination rule"
     else
         fail "Ollama gemma4-fast: missing packaged skill set or No-Hallucination rule in SYSTEM prompt"
@@ -153,7 +153,7 @@ if command -v ollama >/dev/null 2>&1; then
     fi
     if ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -qE "^gemma4-smart(:latest)?$"; then
         MF_SMART="$(ollama show gemma4-smart --modelfile 2>/dev/null || true)"
-        if printf "%s" "$MF_SMART" | grep -q "/opt/sentinel-healer/knowledgebank" && printf "%s" "$MF_SMART" | grep -q "NO-HALLUCINATION"; then
+        if [[ "$MF_SMART" == *"/opt/sentinel-healer/knowledgebank"* && "$MF_SMART" == *"NO-HALLUCINATION"* ]]; then
             ok "Ollama gemma4-smart: packaged with full skill set + No-Hallucination rule"
         else
             fail "Ollama gemma4-smart: missing packaged skill set or No-Hallucination rule in SYSTEM prompt"

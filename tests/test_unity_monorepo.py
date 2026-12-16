@@ -92,8 +92,12 @@ class TestUnityMonorepo(unittest.TestCase):
 
     def test_monorepo_unity_cli_genui_telemetry_and_installer(self) -> None:
         rt = UnityRuntime(role="host", state_dir=self.root / "unity_state", sandbox_mode=True)
-        rt.telemetry.sample_once(include_slow=True)
+        snap = rt.telemetry.sample_once(include_slow=True)
+        self.assertIn("failed_units", snap)
+        self.assertIsInstance(snap["failed_units"], list)
+        ollama_ts_before = rt.telemetry._ollama_cache_ts
         rt.telemetry.sample_once(include_slow=False)
+        self.assertEqual(rt.telemetry._ollama_cache_ts, ollama_ts_before)
 
         vit = rt.cli_engine.execute("vitals")
         self.assertTrue(vit["ok"])
