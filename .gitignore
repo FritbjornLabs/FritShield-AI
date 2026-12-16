@@ -10,6 +10,7 @@
 # Build outputs, dependencies & AI Studio exports
 dist/
 build/
+*.deb
 node_modules/
 .aistudio/
 *aistudio*

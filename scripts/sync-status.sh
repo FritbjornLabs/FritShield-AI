@@ -100,6 +100,18 @@ else
     NEED_INSTALL=1
 fi
 
+if [ -d /opt/sentinel-healer/fritshield_unity ]; then
+    if diff -rq --exclude=__pycache__ "${REPO_DIR}/fritshield_unity" /opt/sentinel-healer/fritshield_unity >/dev/null 2>&1; then
+        ok "fritshield_unity/: matches repo"
+    else
+        fail "fritshield_unity/: differs from repo (/opt/sentinel-healer/fritshield_unity)"
+        NEED_INSTALL=1
+    fi
+else
+    fail "fritshield_unity/: missing at /opt/sentinel-healer/fritshield_unity"
+    NEED_INSTALL=1
+fi
+
 if [ -d /opt/sentinel-healer/knowledgebank ]; then
     if diff -rq "${REPO_DIR}/knowledgebank" /opt/sentinel-healer/knowledgebank >/dev/null 2>&1; then
         ok "knowledgebank/: matches repo"
