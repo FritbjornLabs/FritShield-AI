@@ -819,17 +819,18 @@
               <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
             </div>`;
         }
-        const first = liveItems[0];
-        const idx = first.index ?? 0;
+        const pendingItems = liveItems.filter((it) => String(it.status || "pending").toLowerCase() === "pending");
+        const first = pendingItems[0] || liveItems[0];
+        const idx = first.index ?? 1;
         return `
           <div>
-            ${liveItems
+            ${(pendingItems.length ? pendingItems : liveItems)
               .slice(0, 3)
               .map(
                 (it, i) => `
               <div class="node-row">
-                <span>#${esc(it.index ?? i)} ${esc(it.anomaly || it.title || it.code || "Pending Advice")}</span>
-                <span class="pill pill-gold">${esc(it.risk || "review")}</span>
+                <span>#${esc(it.index ?? (i + 1))} ${esc(it.anomaly || it.title || it.root_cause || it.code || it.component || "Pending Advice")}</span>
+                <span class="pill pill-gold">${esc(it.risk || it.status || "review")}</span>
               </div>`
               )
               .join("")}
@@ -842,13 +843,13 @@
       }
       return `
         <div>
-          <div class="node-row"><span>#0 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
+          <div class="node-row"><span>#1 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
           <div class="muted" style="margin:0.35rem 0;">Routine desktop modprobe event awaiting review, Cloud escalation, or safe remediation.</div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
           <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='{"index":0}' type="button">Escalate #0 &rarr; Cloud</button>
-          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='{"index":0}' type="button">Apply #0</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='{"index":1}' type="button">Escalate #1 &rarr; Cloud</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='{"index":1}' type="button">Apply #1</button>
         </div>`;
     }
     if (w.type === "c2_command_panel") {
@@ -1346,7 +1347,7 @@
           const first = (currentState.fleet.nodes || [])[0];
           defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
         }
-        if (sid === "escalate_advice" || sid === "apply_advice") defaults.index = 0;
+        if (sid === "escalate_advice" || sid === "apply_advice") defaults.index = 1;
         if (sid === "usbguard_allow_device" || sid === "usbguard_block_device") defaults.device_id = 1;
         if (sid === "pair_with_host") {
           const code = window.prompt("Enter Host pairing key (FRIT-XXXX-XXXX-XXXX):", "");

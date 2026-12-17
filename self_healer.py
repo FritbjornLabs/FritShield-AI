@@ -1128,8 +1128,22 @@ class LocalSentinelEngine:
         Runs malware scan on target_path using clamdscan when available and responsive,
         falling back cleanly to clamscan only if clamdscan is missing or daemon is unreachable.
         """
+        scan_targets = [target_path]
+        if os.path.normpath(target_path) == "/dev/shm" and os.path.isdir(target_path):
+            try:
+                filtered = [
+                    entry.path
+                    for entry in os.scandir(target_path)
+                    if not entry.name.startswith("qb-")
+                ]
+                if not filtered:
+                    return 0, "", ""
+                scan_targets = filtered
+            except OSError:
+                scan_targets = [target_path]
+
         if self._is_clamd_available():
-            scan_cmd = ["clamdscan", "--fdpass", "--multiscan", "--no-summary", "--infected", target_path]
+            scan_cmd = ["clamdscan", "--fdpass", "--multiscan", "--no-summary", "--infected", *scan_targets]
             code, stdout, stderr = self.executor.run_read_only(scan_cmd, timeout=timeout)
             if code in (0, 1) or "FOUND" in stdout:
                 return code, stdout, stderr
@@ -1161,7 +1175,7 @@ class LocalSentinelEngine:
                 f"clamdscan failed and clamd is unreachable (ping failed). Falling back to clamscan on '{target_path}'."
             )
 
-        fallback_cmd = ["clamscan", "--recursive", "--no-summary", "--infected", target_path]
+        fallback_cmd = ["clamscan", "--recursive", "--no-summary", "--infected", *scan_targets]
         return self.executor.run_read_only(fallback_cmd, timeout=timeout)
 
     # Aliases
@@ -1727,9 +1741,33 @@ class LocalSentinelEngine:
                                 pass
 
                             # When real /proc/<pid>/exe is readable, trust exe basename rather than spoofable comm
+                            _TRUSTED_DISK_MAINT_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin")
+                            _TRUSTED_DISK_MAINT_BINS = {
+                                "fsck",
+                                "fsck.fat",
+                                "fsck.vfat",
+                                "fsck.msdos",
+                                "fsck.ext2",
+                                "fsck.ext3",
+                                "fsck.ext4",
+                                "fsck.exfat",
+                                "fsck.ntfs",
+                                "fsck.xfs",
+                                "fsck.btrfs",
+                                "e2fsck",
+                                "dosfsck",
+                                "ntfsfix",
+                                "xfs_repair",
+                                "btrfs",
+                            }
                             if exe_path:
                                 exe_name = os.path.basename(exe_path)
+                                exe_dir = os.path.dirname(exe_path)
                                 if exe_name in allowed_procs:
+                                    continue
+                                if exe_dir in _TRUSTED_DISK_MAINT_DIRS and (
+                                    exe_name in _TRUSTED_DISK_MAINT_BINS or comm in _TRUSTED_DISK_MAINT_BINS
+                                ):
                                     continue
                             elif comm in allowed_procs:
                                 continue
@@ -4836,13 +4874,13 @@ class UnifiedSentinelSupervisor:
             return 1
         with open(pending_file, "r", encoding="utf-8") as f:
             items = json.load(f)
-        idx = target_idx - 1
+        idx = target_idx - 1 if 1 <= target_idx <= len(items) else (target_idx if 0 <= target_idx < len(items) else -1)
         if idx < 0 or idx >= len(items):
             print(f"Invalid index {target_idx}. Valid range: 1 to {len(items)}.")
             return 1
         item = items[idx]
         anom = item.get("anomaly", {})
-        print(f"Selected Item #{target_idx}: {anom.get('component')} ({anom.get('code')}) [Status: {item.get('status')}]")
+        print(f"Selected Item #{idx + 1}: {anom.get('component')} ({anom.get('code')}) [Status: {item.get('status')}]")
         # Enforce daily cloud cap before escalating
         state = self.ai_advisor._load_state()
         usage = self.ai_advisor._get_advisor_usage(state)
@@ -4852,7 +4890,11 @@ class UnifiedSentinelSupervisor:
             return 1
 
         if not auto_yes:
-            confirm = input("Send this anomaly to Google Gemini Flash-Lite (~$0.001)? [y/N]: ").strip().lower()
+            try:
+                confirm = input("Send this anomaly to Google Gemini Flash-Lite (~$0.001)? [y/N]: ").strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("\nAborted.")
+                return 0
             if confirm not in ("y", "yes"):
                 print("Cloud escalation cancelled. $0.00 spent.")
                 return 0
