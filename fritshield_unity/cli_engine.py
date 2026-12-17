@@ -159,7 +159,7 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
         "details": (
             "  - `deterministic`: $0 / 0 MB RAM instant planner, GenUI synthesizer & CLI engine.\n"
             "  - `local_ollama` : Private loopback 127.0.0.1:11434 (`gemma4-fast` / `gemma4-smart`).\n"
-            "  - `cloud_gemini` : Opt-in BYOK Google AI Studio (`gemini-3.1-flash-lite`), 0600 local key.\n"
+            "  - `cloud_gemini` : Opt-in BYOK Google AI Studio (`gemini-flash-lite-latest`), 0600 local key.\n"
             "  - `hybrid_auto`  : Local Ollama first -> optional Cloud Gemini -> Deterministic fallback.\n"
             "Switch anytime with `ai engine <provider>`."
         ),

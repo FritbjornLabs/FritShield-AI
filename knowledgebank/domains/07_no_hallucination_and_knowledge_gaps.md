@@ -42,6 +42,6 @@ Sentinel Stack records gaps from **three sources**:
 2. **Scoop & escalate gaps** via `scripts/train_gemma_from_gaps.py`:
    - Inspect unique gaps routed by target skill: `python3 scripts/train_gemma_from_gaps.py`
    - Escalate to an Admin Agent / Antigravity / OpenCode (`$0.00`): `python3 scripts/train_gemma_from_gaps.py --escalate agent`
-   - Escalate to Cloud Gemini (`gemini-3.1-flash-lite`) with strict command/config validation: `python3 scripts/train_gemma_from_gaps.py --escalate cloud` (add `--apply --rebuild-ollama --run-drills --archive-gaps` once ready to promote).
+   - Escalate to Cloud Gemini (`gemini-flash-lite-latest`) with strict command/config validation: `python3 scripts/train_gemma_from_gaps.py --escalate cloud` (add `--apply --rebuild-ollama --run-drills --archive-gaps` once ready to promote).
 3. **Verify & deploy**:
    - Recompile Modelfiles (`python3 scripts/build_gemma_modelfiles.py`), run drills (`python3 scripts/run_gemma_drills.py`), and apply local Host updates once verified.

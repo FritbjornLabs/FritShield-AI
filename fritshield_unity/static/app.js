@@ -803,7 +803,7 @@
       return `
         <div>
           <div class="node-row"><span>Cloud AI Key (BYOK)</span><span class="pill ${ckey.configured ? "pill-emerald" : "pill-gold"}">${ckey.configured ? `SET (${esc(ckey.fingerprint)})` : "NOT SET"}</span></div>
-          <div class="node-row"><span>Cloud Model</span><code>${esc(eng.cloud_model || "gemini-3.1-flash-lite")}</code></div>
+          <div class="node-row"><span>Cloud Model</span><code>${esc(eng.cloud_model || "gemini-flash-lite-latest")}</code></div>
           <div class="inline-form">
             <input id="inp-cloud-key" type="password" placeholder="Optional Gemini API key (0600 local)">
             <button class="btn btn-emerald btn-sm" id="btn-save-cloud-key" type="button">Save Key</button>
