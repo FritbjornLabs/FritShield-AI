@@ -68,6 +68,11 @@ On Sentinel Stack hosts, USB authorization has **two distinct layers**:
   - Refresh udev after formatting: `udevadm trigger --action=change /dev/sdX1 && udevadm settle`
   - Mount cleanly as user: `udisksctl mount -b /dev/sdX1`
 
+- **Safe crashed-drive maintenance & large file transfers**:
+  - High CPU/IO by `fsck.vfat`, `e2fsck`, `ntfsfix`, `mkfs.*`, `gparted`, `ddrescue`, `cp`, `rsync`, `gio`, or `nautilus` running from trusted system paths (`/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, `/usr/libexec`) is **benign OS/operator maintenance**.
+  - **NEVER** kill an active `fsck.*` or `mkfs.*` process — interrupting it can leave the partition table or FAT/inode tables corrupted. Always verify mount state (`lsblk`, `findmnt`) and process arguments (`ps -p <pid> -o pid,ppid,user,comm,args`) first.
+  - While performing extended crashed-drive recovery, operators can also temporarily pause Sentinel monitoring via the Unity HUD ("Pause (Game Mode)") if desired.
+
 ## 5. Strict Never-Do List (USB & Storage)
 - **NEVER** run `ufw` or `iptables` for a USB anomaly (`ufw deny 58f:6366/usb` and `ufw deny 32768/udp` are nonsensical).
 - **NEVER** add USB IDs to `local_sentinel.process_guard.blocked_listening_ports` or invent keys like `unauthorized_usb_devices`.

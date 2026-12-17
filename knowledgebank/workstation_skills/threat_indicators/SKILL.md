@@ -6,7 +6,7 @@ tier1_digest: "[threat_indicators] TI-01:Flag ELF entropy>=7.2 or /tmp,/var/tmp,
 ---
 # Threat Indicators & Behavioral Red Flags (TI)
 
-- **TI-01 High-Entropy ELF & Temp Staging**: Flag any ELF binary with Shannon entropy `>=7.2` (packed/encrypted payload) or unsigned/unknown scripts and executables dropped or executed inside `/tmp`, `/var/tmp`, or `/dev/shm` (`recommended_action="clam_scan"` or `"quarantine"`).
+- **TI-01 High-Entropy ELF & Temp Staging**: Flag any ELF binary with Shannon entropy `>=7.2` (packed/encrypted payload) or unsigned/unknown scripts and executables dropped or executed inside `/tmp`, `/var/tmp`, or `/dev/shm` (`recommended_action="clam_scan"` or `"quarantine"`). Ignore known benign GNOME temp artifacts such as `/tmp/gdk-pixbuf-glycin-tmp.*`.
 - **TI-02 Fileless `memfd:` Execution**: Treat `memfd:` execution, process injection (`ptrace` by non-debugger processes), or shell-cradle downloaders (`curl`/`wget` piped to shell) as `high` or `critical` severity requiring immediate Host visibility.
 - **TI-03 Suspicious Hashes & Shared Peer Indicators**: Surface observed SHA-256 file hashes for suspicious artifacts in `findings[].indicator` and add a concise `peer_questions` query asking the Host whether other workstations observed the same hash or path.
 - **TI-04 Outbound C2 & Rogue Sockets**: Flag unexpected outbound external sockets from non-browser/non-updater processes, reverse shells, or unauthorized listening ports (`<32768` non-allowlisted) with remote IP:port as `indicator`.

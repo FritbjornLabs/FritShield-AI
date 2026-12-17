@@ -1741,8 +1741,9 @@ class LocalSentinelEngine:
                                 pass
 
                             # When real /proc/<pid>/exe is readable, trust exe basename rather than spoofable comm
-                            _TRUSTED_DISK_MAINT_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin")
+                            _TRUSTED_DISK_MAINT_DIRS = ("/usr/sbin", "/sbin", "/usr/bin", "/bin", "/usr/libexec")
                             _TRUSTED_DISK_MAINT_BINS = {
+                                # Filesystem checks & repair
                                 "fsck",
                                 "fsck.fat",
                                 "fsck.vfat",
@@ -1759,6 +1760,54 @@ class LocalSentinelEngine:
                                 "ntfsfix",
                                 "xfs_repair",
                                 "btrfs",
+                                "badblocks",
+                                # Filesystem creation, partitioning & disk management
+                                "mkfs",
+                                "mkfs.fat",
+                                "mkfs.vfat",
+                                "mkfs.msdos",
+                                "mkfs.ext2",
+                                "mkfs.ext3",
+                                "mkfs.ext4",
+                                "mkfs.exfat",
+                                "mkfs.ntfs",
+                                "mkfs.xfs",
+                                "mkfs.btrfs",
+                                "mke2fs",
+                                "mkdosfs",
+                                "mkntfs",
+                                "parted",
+                                "gparted",
+                                "gpartedbin",
+                                "fdisk",
+                                "gdisk",
+                                "sfdisk",
+                                "wipefs",
+                                "resize2fs",
+                                "tune2fs",
+                                "ntfsresize",
+                                "udisksd",
+                                # Crashed-drive recovery & large file copy/paste/archive operations
+                                "dd",
+                                "ddrescue",
+                                "dd_rescue",
+                                "testdisk",
+                                "photorec",
+                                "cp",
+                                "mv",
+                                "rsync",
+                                "gio",
+                                "gvfsd",
+                                "gvfsd-fuse",
+                                "tar",
+                                "gzip",
+                                "pigz",
+                                "zstd",
+                                "xz",
+                                "7z",
+                                "7za",
+                                "unzip",
+                                "zip",
                             }
                             if exe_path:
                                 exe_name = os.path.basename(exe_path)
