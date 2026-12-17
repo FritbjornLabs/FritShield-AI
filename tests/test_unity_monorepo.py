@@ -220,6 +220,48 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertNotIn("ERROR", clam_res["detail"])
         self.assertIn("skipped 1", clam_res["detail"])
 
+    def test_telemetry_idle_backoff_pending_advice_and_post_install_unity_check(self) -> None:
+        from fritshield_unity.telemetry import UnityTelemetryCollector
+
+        # 1. Telemetry collector starts idle and switches to active on client poll
+        col = UnityTelemetryCollector(
+            role="host",
+            sandbox_mode=True,
+            sample_interval_sec=2.5,
+            idle_after_sec=15.0,
+            idle_interval_sec=60.0,
+        )
+        self.assertTrue(col.is_idle())
+        self.assertEqual(col.get_snapshot(mark_active=False)["sampling_mode"], "idle")
+
+        # Client poll marks collector active and triggers wake event
+        _ = col.get_snapshot(mark_active=True)
+        self.assertFalse(col.is_idle())
+        self.assertTrue(col._wake.is_set())
+        snap_active = col.sample_once(include_slow=False)
+        self.assertEqual(snap_active["sampling_mode"], "active")
+
+        # After idle_after_sec without polls, collector returns to idle backoff
+        col._last_client_poll_ts -= 20.0
+        self.assertTrue(col.is_idle())
+        self.assertEqual(col.sample_once(include_slow=False)["sampling_mode"], "idle")
+
+        # 2. app.js gates escalate/apply buttons on pending advice and avoids hardcoded {"index":1}
+        repo_root = Path(__file__).resolve().parent.parent
+        app_js = (repo_root / "fritshield_unity" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function getFirstPendingAdviceIndex", app_js)
+        self.assertNotIn('data-params=\'{"index":1}\'', app_js)
+        self.assertIn("All listed advice items are already resolved", app_js)
+
+        # 3. post-install-check.sh syntax is valid and recognizes fritshield-unity-hud.service + PKEXEC_UID
+        pic_path = repo_root / "scripts" / "post-install-check.sh"
+        pic_text = pic_path.read_text(encoding="utf-8")
+        self.assertIn("fritshield-unity-hud.service", pic_text)
+        self.assertIn("PKEXEC_UID", pic_text)
+        self.assertIn("reinstall_unity_hud", pic_text)
+        chk = subprocess.run(["bash", "-n", str(pic_path)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
