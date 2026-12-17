@@ -16,7 +16,7 @@ Classify as `verdict="malicious"` (or `"suspicious"`), `risk_level="high"`/`"cri
 - **Fileless execution (`FILELESS_MEMFD_PROCESS_DETECTED`)**: Unrecognized process executing from `memfd:` (RAM-only ELF loader). Containment: `kill -9 <pid>`. (Note: verify it is not a known browser/JIT/systemd helper before killing.)
 - **Rogue temp execution (`ROGUE_TEMP_PROCESS_DETECTED`, `ROGUE_TEMP_SCRIPT_DETECTED`)**:
   - Unknown ELF binary or script running out of `/tmp`, `/var/tmp`, or `/dev/shm`—especially if spawning shells, opening outbound network connections, or obfuscated.
-  - **Distinguish benign temp scripts first**: `apt-key` wrappers (`/tmp/apt-key-gpghome.*/gpg.*.sh`), `dpkg`/`debconf` maintainer scripts, `clamav` temp files (`/tmp/clamav-*.tmp`), and Python/Node build tools invoked by the local developer.
+  - **Distinguish benign temp scripts/files first**: `apt-key` wrappers (`/tmp/apt-key-gpghome.*/gpg.*.sh`), `dpkg`/`debconf` maintainer scripts, `clamav` temp files (`/tmp/clamav-*.tmp`), GNOME `gdk-pixbuf` / Glycin sandboxed image loader temp files (`/tmp/gdk-pixbuf-glycin-tmp.*`), and Python/Node build tools invoked by the local developer.
   - Containment for genuine malicious `/tmp` payloads: `kill -9 <pid>` and `chmod 000 /tmp/<malicious_file>` (only on `/tmp`, `/var/tmp`, `/dev/shm`, or quarantine paths).
 - **Reverse shells & download cradles**:
   - `curl <url> | sh`, `wget -O- <url> | bash`, `base64 -d | sh`, `nc -e /bin/sh`, `bash -i >& /dev/tcp/...`, `python3 -c 'import socket,subprocess,os;...'`, `mkfifo /tmp/f; ...`.
@@ -25,7 +25,8 @@ Classify as `verdict="malicious"` (or `"suspicious"`), `risk_level="high"`/`"cri
 ## 3. High Resource Usage (`UNAUTHORIZED_HIGH_RESOURCE_PROCESS`)
 - Before classifying high CPU/memory as a cryptominer or DoS:
   - Check `exe_path`, `cmdline`, and user.
-  - Legitimate heavy workloads on a developer workstation: `ollama` / `llama-server` (local LLM inference), `nautilus` (large zip/ISO copies), `clamd` / `clamscan` (antivirus scan), `gcc`/`clang`/`rustc`/`node`/`python3` builds, `ffmpeg`, `chrome`/`firefox`, `apt`/`dpkg`/`dkms`.
+  - Legitimate heavy workloads on a developer workstation: `ollama` / `llama-server` (local LLM inference), `nautilus` / `gio` / `gvfsd` / `cp` / `mv` / `rsync` / `tar` / `zstd` (large file copy/paste & archive transfers), `fsck.*` / `e2fsck` / `dosfsck` / `ntfsfix` / `xfs_repair` / `mkfs.*` / `mke2fs` / `gparted` / `parted` / `badblocks` / `dd` / `ddrescue` / `testdisk` / `photorec` (disk maintenance, filesystem repair/creation, and crashed-drive recovery running from `/usr/sbin`, `/sbin`, `/usr/bin`, `/bin`, or `/usr/libexec`), `clamd` / `clamscan` (antivirus scan), `gcc`/`clang`/`rustc`/`node`/`python3` builds, `ffmpeg`, `chrome`/`firefox`, `apt`/`dpkg`/`dkms`.
+  - **NEVER kill active `fsck.*`, `mkfs.*`, `ddrescue`, or `cp`/`rsync` processes running from trusted system paths**: high CPU/IO on damaged or large volumes is expected, and interrupting active filesystem repair or creation risks severe data corruption.
   - Cryptominer indicators: unknown binary in `/tmp` or hidden dotdir (`~/.config/.cache/...`), Stratum pool args (`stratum+tcp://`, `--donate-level`, `-o pool.`, `xmrig`), or masquerading names (`[kworker/u8:1]` running from `/tmp` instead of a kernel thread!).
 - For legitimate processes that routinely use high CPU/RAM: `verdict="benign_os_activity"`, `remediation_commands=[]`, optionally suggest `section="local_sentinel.process_guard"`, `key="allowed_processes"`, `value="<process_name>"`.
 
