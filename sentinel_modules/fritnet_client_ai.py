@@ -878,9 +878,36 @@ class FritnetClientAI:
         if not has_clamdscan and not has_clamscan:
             return {"status": "unavailable", "reason": "clamav_not_installed", "infected": []}
 
+        scan_targets = list(clean_paths[:10])
+        if runner is None:
+            expanded_targets: List[str] = []
+            for p in scan_targets:
+                if os.path.normpath(p) == "/dev/shm" and os.path.isdir(p):
+                    try:
+                        # Exclude libqb IPC ring-buffer dirs (e.g. usbguard /dev/shm/qb-*)
+                        # that cause clamdscan --fdpass to emit "Not a regular file ERROR".
+                        for entry in os.scandir(p):
+                            if not entry.name.startswith("qb-"):
+                                expanded_targets.append(entry.path)
+                    except OSError:
+                        expanded_targets.append(p)
+                else:
+                    expanded_targets.append(p)
+            scan_targets = expanded_targets[:25]
+            if not scan_targets:
+                return {
+                    "status": "clean",
+                    "scanner": "clamdscan" if has_clamdscan else "clamscan",
+                    "scanned_paths": clean_paths[:10],
+                    "infected": [],
+                    "quarantined": [],
+                    "requires_approval": [],
+                    "detail": "",
+                }
+
         def _invoke(scanner_bin: str) -> Tuple[int, str, str]:
             if scanner_bin == "clamdscan":
-                cmd = [scanner_bin, "--fdpass", "--no-summary", "--infected", *clean_paths[:10]]
+                cmd = [scanner_bin, "--fdpass", "--no-summary", "--infected", *scan_targets]
             else:
                 if runner is None:
                     _, avail_mb = FritnetClientAI._read_ram_stats()
@@ -892,7 +919,7 @@ class FritnetClientAI:
                     "--infected",
                     "--max-filesize=100M",
                     "--max-scansize=250M",
-                    *clean_paths[:10],
+                    *scan_targets,
                 ]
                 if runner is None:
                     prefix: List[str] = []
@@ -985,6 +1012,11 @@ class FritnetClientAI:
             and (clamd_alive or any(k in combined_low for k in nonfatal_markers))
         )
         status = "clean" if (rc == 0 or nonfatal_access) else ("infected" if rc == 1 else "error")
+        raw_detail = (stderr or stdout or "").strip()
+        if status == "clean" and nonfatal_access and raw_detail:
+            skip_lines = [ln for ln in raw_detail.splitlines() if ln.strip()]
+            if skip_lines and all(any(k in ln.lower() for k in nonfatal_markers) for ln in skip_lines):
+                raw_detail = f"clean (skipped {len(skip_lines)} non-regular/restricted entries)"
         return {
             "status": status,
             "scanner": scanner,
@@ -992,7 +1024,7 @@ class FritnetClientAI:
             "infected": infected,
             "quarantined": quarantined,
             "requires_approval": requires_approval,
-            "detail": (stderr or stdout or "").strip()[:240],
+            "detail": raw_detail[:240],
         }
 
     @staticmethod

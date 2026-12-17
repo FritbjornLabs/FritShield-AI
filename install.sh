@@ -307,6 +307,9 @@ chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.config/opencode"
 [ -f "${TARGET_HOME}/AGENTS.md" ] && chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/AGENTS.md"
 
 # Rebuild installed Ollama Gemma distribution profiles so they embed the updated system rules & /opt/sentinel-healer/knowledgebank path
+if systemctl is-enabled --quiet ollama.service 2>/dev/null && ! systemctl is-active --quiet ollama.service 2>/dev/null; then
+    systemctl start ollama.service || true
+fi
 if command -v ollama >/dev/null 2>&1 && [ -d /opt/sentinel-healer/ollama ]; then
     INSTALLED_OLLAMA_MODELS="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' || true)"
     if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e2b"; then
@@ -436,10 +439,12 @@ if [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
     find /opt/sentinel-healer/fritshield_unity -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
     chmod -R a+rX /opt/sentinel-healer/fritshield_unity
 fi
-if [ -f "${SCRIPT_DIR}/scripts/install-unity-hud.sh" ]; then
-    mkdir -p /opt/sentinel-healer/scripts
-    install -m 755 "${SCRIPT_DIR}/scripts/install-unity-hud.sh" /opt/sentinel-healer/scripts/install-unity-hud.sh
-fi
+mkdir -p /opt/sentinel-healer/scripts
+for op_script in install-unity-hud.sh post-install-check.sh build_gemma_modelfiles.py run_gemma_drills.py train_gemma_from_gaps.py; do
+    if [ -f "${SCRIPT_DIR}/scripts/${op_script}" ]; then
+        install -m 755 "${SCRIPT_DIR}/scripts/${op_script}" "/opt/sentinel-healer/scripts/${op_script}"
+    fi
+done
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield

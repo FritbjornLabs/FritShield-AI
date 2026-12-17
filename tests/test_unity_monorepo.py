@@ -166,6 +166,60 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertIn("--role node", unit_text)
         self.assertIn("--host 127.0.0.1 --port 8797 --live", unit_text)
 
+    def test_unity_skillset_c2_actions_advice_yes_and_script_paths(self) -> None:
+        from sentinel_modules.c2_protocol import ACTION_PARAM_MODELS, ALLOWED_C2_ACTIONS
+        from sentinel_modules.fritnet_client_ai import FritnetClientAI
+
+        rt = UnityRuntime(role="host", state_dir=self.root / "unity_skills", sandbox_mode=True)
+        ex = rt.executor
+
+        # 1. All 4 C2 skills emit schema-valid uppercase actions + params
+        c2_cases = [
+            ("c2_set_posture", {"node_id": "*", "posture": "NORMAL"}, "ENFORCE_POSTURE"),
+            ("c2_attest_node", {"node_id": "*"}, "ATTEST_INTEGRITY"),
+            ("c2_rotate_keys", {"node_id": "laptop-1"}, "ROTATE_NODE_KEYS"),
+            ("c2_purge_context", {"node_id": "*"}, "PURGE_LOCAL_CONTEXT"),
+        ]
+        for skill_id, params, expected_action in c2_cases:
+            spec = ex.get_skill(skill_id)
+            argv, _, _ = ex.build_argv(spec, params)
+            self.assertIn("--action", argv)
+            action = argv[argv.index("--action") + 1]
+            self.assertEqual(action, expected_action)
+            self.assertIn(action, ALLOWED_C2_ACTIONS)
+            self.assertIn("--params", argv)
+            raw_params = json.loads(argv[argv.index("--params") + 1])
+            validated = ACTION_PARAM_MODELS[action].model_validate(raw_params)
+            self.assertIsNotNone(validated)
+
+        # 2. escalate_advice & apply_advice default to 1-based index and include --yes
+        for skill_id, subcmd in (("escalate_advice", "escalate"), ("apply_advice", "apply-advice")):
+            spec = ex.get_skill(skill_id)
+            argv, clean, _ = ex.build_argv(spec, {})
+            self.assertEqual(clean["index"], 1)
+            self.assertEqual(argv, ["pkexec", "/usr/local/bin/sentinel-healer", subcmd, "1", "--yes"])
+
+        # 3. Operator script skills resolve cleanly and never leak maintainer push scripts
+        for skill_id in ("post_install_doctor_fix", "run_gemma_drills", "escalate_gaps_cloud", "rebuild_gemma_models"):
+            spec = ex.get_skill(skill_id)
+            argv, _, _ = ex.build_argv(spec, {})
+            script_arg = next((a for a in argv if a.endswith((".sh", ".py"))), "")
+            self.assertTrue(script_arg, f"No script path in argv for {skill_id}: {argv}")
+            self.assertTrue(Path(script_arg).is_file(), f"Resolved script missing for {skill_id}: {script_arg}")
+
+        ws_argv, _, _ = ex.build_argv(ex.get_skill("webshield_baseline"), {})
+        self.assertEqual(ws_argv[-1], "--baseline")
+        self.assertTrue(ws_argv[1].endswith("sentinel_agent.py"))
+
+        # 4. ClamAV nonfatal /dev/shm IPC lines sanitize cleanly when status is clean
+        clam_res = FritnetClientAI.run_clam_scan(
+            ["/tmp"],
+            runner=lambda _cmd: (2, "/dev/shm/qb-1/qb-request-usbguard-header: Not a regular file ERROR\n", ""),
+        )
+        self.assertEqual(clam_res["status"], "clean")
+        self.assertNotIn("ERROR", clam_res["detail"])
+        self.assertIn("skipped 1", clam_res["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
