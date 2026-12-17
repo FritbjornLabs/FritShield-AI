@@ -6,7 +6,7 @@ Scoops recorded Gemma knowledge gaps from system & user ledgers, routes them to 
 matching Knowledgebank skill packs, and supports:
   - Inspecting deduplicated gaps (`--inspect`, default)
   - Generating an escalation handoff packet for Antigravity / OpenCode / Operator (`--escalate agent`)
-  - Escalating to Cloud Gemini (`gemini-3.1-flash-lite`) to draft validator-checked skill patches (`--escalate cloud`)
+  - Escalating to Cloud Gemini (`gemini-flash-lite-latest`) to draft validator-checked skill patches (`--escalate cloud`)
   - Applying validated patches (`--apply`), recompiling Modelfiles, rebuilding local Ollama
     Gemma profiles (`--rebuild-ollama`), running the graded drill suite (`--run-drills`),
     and archiving closed gaps (`--archive-gaps`).
@@ -116,7 +116,7 @@ def main() -> int:
     ap.add_argument("--gaps-file", action="append", default=None, help="Explicit knowledge_gaps.jsonl path (repeatable)")
     ap.add_argument("--include-benchmark-gaps", action="store_true", help="Include intentional ZFS/eBPF no-hallucination benchmark gaps")
     ap.add_argument("--escalate", choices=("none", "agent", "cloud"), default="none", help="Escalate unresolved gaps to 'agent' (handoff packet) or 'cloud' (Gemini)")
-    ap.add_argument("--cloud-model", default="gemini-3.1-flash-lite", help="Cloud Gemini model for --escalate cloud (default: gemini-3.1-flash-lite)")
+    ap.add_argument("--cloud-model", default="gemini-flash-lite-latest", help="Cloud Gemini model for --escalate cloud (default: gemini-flash-lite-latest)")
     ap.add_argument("--apply", action="store_true", help="Apply validated cloud patches into knowledgebank/skills/*.json")
     ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles and rebuild local Ollama gemma4-fast / gemma4-smart")
     ap.add_argument("--run-drills", action="store_true", help="Run scripts/run_gemma_drills.py after training/rebuild")

@@ -65,8 +65,8 @@ OLLAMA_TIMEOUT_SECONDS = int(os.getenv("OLLAMA_HANDS_TIMEOUT", "120"))
 OLLAMA_IMAGE_MAX_EDGE = int(os.getenv("OLLAMA_HANDS_MAX_EDGE", "960"))
 ALLOW_REMOTE_OLLAMA = os.getenv("AGENT_ALLOW_REMOTE_OLLAMA", "0").strip().lower() in ("1", "true", "yes")
 
-# Gemini cloud backend stays locked to gemini-3.1-flash-lite per workspace policy
-GEMINI_MODEL_ID = "gemini-3.1-flash-lite"
+# Gemini cloud backend stays locked to gemini-flash-lite-latest per workspace policy
+GEMINI_MODEL_ID = "gemini-flash-lite-latest"
 MODEL_ID = GEMINI_MODEL_ID  # Backward-compatible export
 
 MAX_HISTORY_TURNS = 12  # Keeps recent action turns compact across unlimited runs
@@ -1974,7 +1974,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--model",
         "-m",
         default=None,
-        help="Override the Ollama model name (e.g. gemma4-fast, gemma4-smart). Gemini remains locked to gemini-3.1-flash-lite.",
+        help="Override the Ollama model name (e.g. gemma4-fast, gemma4-smart). Gemini remains locked to gemini-flash-lite-latest.",
     )
     parser.add_argument(
         "--monitor",

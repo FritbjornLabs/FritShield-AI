@@ -3683,7 +3683,7 @@ class AIAdvisorEngine:
         }
         self.cloud_fallback_enabled = bool(self.advisor_cfg.get("cloud_fallback_enabled", True))
 
-        self.model = self.advisor_cfg.get("model", "gemini-3.1-flash-lite")
+        self.model = self.advisor_cfg.get("model", "gemini-flash-lite-latest")
         self.fallback_model = self.advisor_cfg.get("fallback_model", "gemini-3.5-flash-lite")
         self.timeout_seconds = int(self.advisor_cfg.get("timeout_seconds", 180))
         self.max_calls_per_day = int(self.advisor_cfg.get("max_calls_per_day", 10))

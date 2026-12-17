@@ -744,9 +744,9 @@ class TestAgentHandsAndTelegramAdminHardening(unittest.TestCase):
 class TestWebsiteSentinelAndMirrorHardening(unittest.TestCase):
     def test_sentinel_agent_and_mirror_hardening(self) -> None:
         ws = _load_sentinel_agent()
-        self.assertEqual(ws.GEMINI_MODEL, "gemini-3.1-flash-lite")
+        self.assertEqual(ws.GEMINI_MODEL, "gemini-flash-lite-latest")
         env_ex = (REPO_ROOT / "website-sentinel-agent" / ".env.example").read_text(encoding="utf-8")
-        self.assertIn("GEMINI_MODEL=gemini-3.1-flash-lite", env_ex)
+        self.assertIn("GEMINI_MODEL=gemini-flash-lite-latest", env_ex)
 
         # open_sftp_connection closes transport on SFTPClient.from_transport failure
         fake_transport = mock.MagicMock()

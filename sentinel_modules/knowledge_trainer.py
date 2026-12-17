@@ -10,7 +10,7 @@ Closes the autonomous learning loop for local Gemma 4 models (`gemma4-fast` / `g
    - To an **Admin Agent / Operator** (`escalate_target="agent"`): generates a structured JSON +
      Markdown handoff packet ready for Antigravity, OpenCode, or human review ($0.00).
    - To **Cloud Gemini** (`escalate_target="cloud"`): synthesizes candidate skill-rule and
-     few-shot updates via `gemini-3.1-flash-lite` and validates EVERY proposed remediation command
+     few-shot updates via `gemini-flash-lite-latest` and validates EVERY proposed remediation command
      and config key through `sentinel_modules.security_utils` before anything can be applied.
 4. Supports threshold-based escalation triggers from `sentinel-healer` so Gemma self-healing
    can be kicked off automatically once unresolved gaps accumulate.
@@ -609,7 +609,7 @@ def synthesize_cloud_skill_patches(
     gaps: Sequence[Dict[str, Any]],
     kb_dir: Path,
     *,
-    model: str = "gemini-3.1-flash-lite",
+    model: str = "gemini-flash-lite-latest",
     api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """

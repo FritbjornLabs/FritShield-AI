@@ -4,7 +4,7 @@ Unified Local + Optional Cloud BYOK AI Orchestrator & GenUI Engine for FritShiel
 Supports 4 selectable engines right inside the HUD:
 - `deterministic` : $0.00 / 0 MB RAM instant skill, slash-command, and composable GenUI synthesizer
 - `local_ollama`  : $0.00 / 100% private loopback Ollama (`gemma4-fast` / `gemma4-smart`)
-- `cloud_gemini`  : Opt-in BYOK Cloud Gemini (`gemini-3.1-flash-lite` via Google AI Studio)
+- `cloud_gemini`  : Opt-in BYOK Cloud Gemini (`gemini-flash-lite-latest` via Google AI Studio)
 - `hybrid_auto`   : Local Ollama first -> optional Cloud Gemini -> Deterministic fallback
 
 Security invariant:
@@ -110,7 +110,7 @@ class UnityAIRouter:
         provider: str = "deterministic",
         ollama_url: str = "http://127.0.0.1:11434/api/chat",
         ollama_model: str = "gemma4-fast",
-        cloud_model: str = "gemini-3.1-flash-lite",
+        cloud_model: str = "gemini-flash-lite-latest",
         use_ollama: bool = False,
     ) -> None:
         self.executor = executor

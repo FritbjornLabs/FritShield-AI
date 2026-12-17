@@ -8,7 +8,7 @@ Comprehensive unit & integration test suite for Sentinel Stack v2:
 - Security utilities (command validator, prompt-injection log framing, nested dot-path config rules)
 - LocalSentinelEngine (expanded FIM globs & unauthorized new file detection, sustained high-CPU streak guard,
   SSH brute-force detection & trusted CIDR allowlist, SIGTERM->SIGKILL + chmod 000 quarantine)
-- agent_hands.py (locked gemini-3.1-flash-lite model, step cap, bash safety denylist)
+- agent_hands.py (locked gemini-flash-lite-latest model, step cap, bash safety denylist)
 """
 
 from __future__ import annotations
@@ -747,8 +747,8 @@ class TestAgentHandsGuardrails(unittest.TestCase):
 
     def test_model_locked_and_dangerous_bash_blocked(self):
         ah = self._import_agent_hands()
-        self.assertEqual(ah.GEMINI_MODEL_ID, "gemini-3.1-flash-lite")
-        self.assertEqual(ah.MODEL_ID, "gemini-3.1-flash-lite")
+        self.assertEqual(ah.GEMINI_MODEL_ID, "gemini-flash-lite-latest")
+        self.assertEqual(ah.MODEL_ID, "gemini-flash-lite-latest")
         self.assertEqual(ah.OLLAMA_MODEL_ID, "gemma4-fast")
         self.assertEqual(ah.DEFAULT_PROVIDER, "ollama")
         self.assertEqual(ah.DEFAULT_MAX_STEPS, 0)  # Unlimited steps by default
