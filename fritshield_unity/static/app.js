@@ -28,6 +28,14 @@
       .replace(/"/g, "&quot;");
   }
 
+  function getFirstPendingAdviceIndex(state) {
+    const liveItems = state?.telemetry?.live_advice || [];
+    const pending = liveItems.find((it) => String(it.status || "").toLowerCase() === "pending");
+    if (!pending) return null;
+    const n = Number(pending.index);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, { cache: "no-store" });
     return res.json();
@@ -814,42 +822,49 @@
       if (!state.sandbox_mode) {
         if (!liveItems.length) {
           return `
-            <div class="muted">No pending Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
+            <div class="muted">No Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
             <div class="btn-row" style="margin-top:0.45rem;">
               <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
             </div>`;
         }
-        const pendingItems = liveItems.filter((it) => String(it.status || "pending").toLowerCase() === "pending");
-        const first = pendingItems[0] || liveItems[0];
-        const idx = first.index ?? 1;
+        const pendingItems = liveItems.filter((it) => String(it.status || "").toLowerCase() === "pending");
+        const firstPending = pendingItems[0] || null;
+        const idx = firstPending && Number.isFinite(Number(firstPending.index)) ? Number(firstPending.index) : null;
+        const displayItems = pendingItems.length ? pendingItems : liveItems;
         return `
           <div>
-            ${(pendingItems.length ? pendingItems : liveItems)
+            ${displayItems
               .slice(0, 3)
               .map(
                 (it, i) => `
               <div class="node-row">
-                <span>#${esc(it.index ?? (i + 1))} ${esc(it.anomaly || it.title || it.root_cause || it.code || it.component || "Pending Advice")}</span>
-                <span class="pill pill-gold">${esc(it.risk || it.status || "review")}</span>
+                <span>#${esc(it.index ?? (i + 1))} ${esc(it.anomaly || it.title || it.root_cause || it.code || it.component || "Advice Item")}</span>
+                <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk || "review")}</span>
               </div>`
               )
               .join("")}
+            ${!pendingItems.length ? '<div class="muted" style="margin-top:0.35rem;">All listed advice items are already resolved; no pending items to escalate or apply.</div>' : ""}
           </div>
           <div class="btn-row" style="margin-top:0.45rem;">
             <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-            <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
-            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>
+            ${
+              idx !== null
+                ? `<button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
+            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>`
+                : ""
+            }
           </div>`;
       }
+      const sandboxIdx = getFirstPendingAdviceIndex(state) ?? 1;
       return `
         <div>
-          <div class="node-row"><span>#1 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
+          <div class="node-row"><span>#${esc(sandboxIdx)} EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
           <div class="muted" style="margin:0.35rem 0;">Routine desktop modprobe event awaiting review, Cloud escalation, or safe remediation.</div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
           <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='{"index":1}' type="button">Escalate #1 &rarr; Cloud</button>
-          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='{"index":1}' type="button">Apply #1</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: sandboxIdx }))}' type="button">Escalate #${esc(sandboxIdx)} &rarr; Cloud</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: sandboxIdx }))}' type="button">Apply #${esc(sandboxIdx)}</button>
         </div>`;
     }
     if (w.type === "c2_command_panel") {
@@ -1347,7 +1362,14 @@
           const first = (currentState.fleet.nodes || [])[0];
           defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
         }
-        if (sid === "escalate_advice" || sid === "apply_advice") defaults.index = 1;
+        if (sid === "escalate_advice" || sid === "apply_advice") {
+          const pendingIdx = getFirstPendingAdviceIndex(currentState);
+          if (!currentState.sandbox_mode && pendingIdx === null) {
+            window.alert("No pending advice items available to escalate or apply.");
+            return;
+          }
+          defaults.index = pendingIdx ?? 1;
+        }
         if (sid === "usbguard_allow_device" || sid === "usbguard_block_device") defaults.device_id = 1;
         if (sid === "pair_with_host") {
           const code = window.prompt("Enter Host pairing key (FRIT-XXXX-XXXX-XXXX):", "");

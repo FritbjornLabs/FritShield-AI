@@ -9,7 +9,7 @@
 #   4. FritNet Hive (:8790) health & LAN-scoped UFW rules
 #   5. Core Host services (sentinel-healer, fritnet-host-hive, fritshield-updater,
 #      auditd, clamav-daemon, clamav-freshclam, ollama, ssh, usbguard) + HUD bridge
-#   6. User timers/services (sentinel-console.service, website-sentinel.timer)
+#   6. User timers/services (fritshield-unity-hud.service / sentinel-console.service, website-sentinel.timer)
 #   7. Sudoers hygiene & orphaned apt repo sources (tailscale.list)
 #   8. GPU driver activation (nouveau vs nvidia reboot check), Ollama gemma4-fast,
 #      & 3-layer sync-status.sh parity
@@ -23,7 +23,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 if [ "$(id -u)" -eq 0 ]; then
-    CURRENT_USER="${SUDO_USER:-$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo root)}"
+    if [ -n "${SUDO_USER:-}" ]; then
+        CURRENT_USER="$SUDO_USER"
+    elif [ -n "${PKEXEC_UID:-}" ]; then
+        CURRENT_USER="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1 || echo root)"
+    else
+        CURRENT_USER="$(stat -c '%U' "$REPO_DIR" 2>/dev/null || echo root)"
+    fi
 else
     CURRENT_USER="$(id -un)"
 fi
@@ -76,32 +82,54 @@ echo "  Mode: $([ "$DO_FIX" -eq 1 ] && echo 'CHECK + AUTO-FIX (pkexec)' || echo 
 echo "================================================================"
 
 # ------------------------------------------------------------------
-# 1. HUD pkexec / NoNewPrivs check
+# 1. HUD pkexec / NoNewPrivs check (Unity HUD or legacy sentinel-console)
 # ------------------------------------------------------------------
 echo ""
-echo "[1/8] FritShield HUD (sentinel-console) & pkexec capability"
+echo "[1/8] FritShield HUD (Unity / sentinel-console) & pkexec capability"
+UNITY_UNIT="${TARGET_HOME}/.config/systemd/user/fritshield-unity-hud.service"
 HUD_UNIT="${TARGET_HOME}/.config/systemd/user/sentinel-console.service"
-HUD_PID="$(pgrep -u "$CURRENT_USER" -f 'python3 -m sentinel_console' | head -n 1 || true)"
-HUD_NNP=""
-if [ -n "$HUD_PID" ] && [ -r "/proc/${HUD_PID}/status" ]; then
-    HUD_NNP="$(awk '/^NoNewPrivs:/ {print $2}' "/proc/${HUD_PID}/status" 2>/dev/null || true)"
-fi
 
-if [ ! -f "$HUD_UNIT" ]; then
-    if [ -x "${CONSOLE_DIR}/install.sh" ]; then
-        fail "sentinel-console.service not installed"
+if [ -f "$UNITY_UNIT" ] || run_as_target_user systemctl --user is-active --quiet fritshield-unity-hud.service 2>/dev/null; then
+    UNITY_PID="$(pgrep -u "$CURRENT_USER" -f 'fritshield_unity\.hud_server' | head -n 1 || true)"
+    UNITY_NNP=""
+    if [ -n "$UNITY_PID" ] && [ -r "/proc/${UNITY_PID}/status" ]; then
+        UNITY_NNP="$(awk '/^NoNewPrivs:/ {print $2}' "/proc/${UNITY_PID}/status" 2>/dev/null || true)"
+    fi
+    if [ -f "$UNITY_UNIT" ] && (grep -qE '^\s*(ProtectSystem|PrivateTmp|SystemCallFilter|RestrictNamespaces|LockPersonality)=' "$UNITY_UNIT" || [ "$UNITY_NNP" = "1" ]); then
+        fail "fritshield-unity-hud.service has NoNewPrivs=1 (blocks pkexec HUD buttons with 'must be setuid root')"
+        USER_FIXES+=("reinstall_unity_hud")
+    elif ! run_as_target_user systemctl --user is-active --quiet fritshield-unity-hud.service 2>/dev/null; then
+        fail "fritshield-unity-hud.service is not active"
+        USER_FIXES+=("reinstall_unity_hud")
+    else
+        ok "fritshield-unity-hud.service active (PID=${UNITY_PID:-?}, NoNewPrivs=${UNITY_NNP:-0})"
+    fi
+else
+    HUD_PID="$(pgrep -u "$CURRENT_USER" -f 'python3 -m sentinel_console' | head -n 1 || true)"
+    HUD_NNP=""
+    if [ -n "$HUD_PID" ] && [ -r "/proc/${HUD_PID}/status" ]; then
+        HUD_NNP="$(awk '/^NoNewPrivs:/ {print $2}' "/proc/${HUD_PID}/status" 2>/dev/null || true)"
+    fi
+
+    if [ ! -f "$HUD_UNIT" ]; then
+        if [ -x "${SCRIPT_DIR}/install-unity-hud.sh" ]; then
+            fail "fritshield-unity-hud.service not installed"
+            USER_FIXES+=("reinstall_unity_hud")
+        elif [ -x "${CONSOLE_DIR}/install.sh" ]; then
+            fail "sentinel-console.service not installed"
+            USER_FIXES+=("reinstall_hud")
+        else
+            warn "No FritShield HUD installer found"
+        fi
+    elif grep -qE '^\s*(ProtectSystem|PrivateTmp|SystemCallFilter|RestrictNamespaces|LockPersonality)=' "$HUD_UNIT" || [ "$HUD_NNP" = "1" ]; then
+        fail "sentinel-console.service has NoNewPrivs=1 (blocks pkexec HUD buttons with 'must be setuid root')"
+        USER_FIXES+=("reinstall_hud")
+    elif ! run_as_target_user systemctl --user is-active --quiet sentinel-console.service 2>/dev/null; then
+        fail "sentinel-console.service is not active"
         USER_FIXES+=("reinstall_hud")
     else
-        warn "sentinel-console repo not found at ${CONSOLE_DIR}"
+        ok "sentinel-console.service active (PID=${HUD_PID:-?}, NoNewPrivs=${HUD_NNP:-0})"
     fi
-elif grep -qE '^\s*(ProtectSystem|PrivateTmp|SystemCallFilter|RestrictNamespaces|LockPersonality)=' "$HUD_UNIT" || [ "$HUD_NNP" = "1" ]; then
-    fail "sentinel-console.service has NoNewPrivs=1 (blocks pkexec HUD buttons with 'must be setuid root')"
-    USER_FIXES+=("reinstall_hud")
-elif ! run_as_target_user systemctl --user is-active --quiet sentinel-console.service 2>/dev/null; then
-    fail "sentinel-console.service is not active"
-    USER_FIXES+=("reinstall_hud")
-else
-    ok "sentinel-console.service active (PID=${HUD_PID:-?}, NoNewPrivs=${HUD_NNP:-0})"
 fi
 
 # ------------------------------------------------------------------
@@ -324,6 +352,10 @@ fi
 # Apply non-root user fixes first
 for fix in "${USER_FIXES[@]}"; do
     case "$fix" in
+        reinstall_unity_hud)
+            echo "==> [User Fix] Reinstalling FritShield Unity HUD (NoNewPrivs=false)..."
+            run_as_target_user "${SCRIPT_DIR}/install-unity-hud.sh"
+            ;;
         reinstall_hud)
             echo "==> [User Fix] Reinstalling sentinel-console HUD (NoNewPrivs=false)..."
             run_as_target_user "${CONSOLE_DIR}/install.sh"

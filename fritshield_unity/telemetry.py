@@ -404,6 +404,8 @@ class UnityTelemetryCollector:
         bridge_snapshot_path: str = "/run/sentinel-console-bridge/snapshot.json",
         ollama_base_url: str = "http://127.0.0.1:11434",
         sample_interval_sec: float = 2.5,
+        idle_after_sec: float = 15.0,
+        idle_interval_sec: float = 60.0,
         history_size: int = 60,
     ) -> None:
         self.role = role
@@ -411,9 +413,13 @@ class UnityTelemetryCollector:
         self.bridge_snapshot_path = Path(bridge_snapshot_path)
         self.ollama_base_url = ollama_base_url
         self.sample_interval_sec = max(1.0, float(sample_interval_sec))
+        self.idle_after_sec = max(self.sample_interval_sec, float(idle_after_sec))
+        self.idle_interval_sec = max(self.sample_interval_sec, float(idle_interval_sec))
         self._lock = threading.RLock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._last_client_poll_ts: float = 0.0
 
         self._prev_cpu: Tuple[int, int] = _read_proc_cpu_jiffies()
         self._prev_io: Tuple[int, int] = _read_disk_io_sectors()
@@ -436,19 +442,40 @@ class UnityTelemetryCollector:
             self.role = role
             self._slow_cache_ts = 0.0
 
+    def is_idle(self, now: Optional[float] = None) -> bool:
+        ts = time.time() if now is None else now
+        if self._last_client_poll_ts <= 0.0:
+            return True
+        return (ts - self._last_client_poll_ts) >= self.idle_after_sec
+
+    def mark_client_active(self) -> None:
+        with self._lock:
+            now = time.time()
+            was_idle = self.is_idle(now)
+            self._last_client_poll_ts = now
+        if was_idle:
+            self._wake.set()
+
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self._wake.clear()
             self._thread = threading.Thread(target=self._loop, name="unity-telemetry", daemon=True)
             self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.sample_interval_sec):
+        while not self._stop.is_set():
+            wait_sec = self.idle_interval_sec if self.is_idle() else self.sample_interval_sec
+            self._wake.wait(timeout=wait_sec)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
             try:
                 self.sample_once(include_slow=False)
             except Exception:
@@ -537,6 +564,7 @@ class UnityTelemetryCollector:
             self._history.append(point)
             self._latest = {
                 "collected_at": round(now, 3),
+                "sampling_mode": "idle" if self.is_idle(now) else "active",
                 "uptime_sec": uptime_sec,
                 "cpu_pct": cpu_pct,
                 "load_avg": loads,
@@ -559,7 +587,9 @@ class UnityTelemetryCollector:
             }
             return dict(self._latest)
 
-    def get_snapshot(self) -> Dict[str, Any]:
+    def get_snapshot(self, *, mark_active: bool = True) -> Dict[str, Any]:
+        if mark_active:
+            self.mark_client_active()
         with self._lock:
             if not self._latest:
                 return self.sample_once(include_slow=True)
