@@ -262,6 +262,18 @@ class TestUnityMonorepo(unittest.TestCase):
         chk = subprocess.run(["bash", "-n", str(pic_path)], capture_output=True, text=True, timeout=10)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
+        # 4. Pairing key issuance includes dynamic Host IP, port, and endpoint URL
+        from fritshield_unity.hive_bus import HubAndSpokeHiveBus
+        bus = HubAndSpokeHiveBus(sandbox_mode=True)
+        pair_rec = bus.issue_sandbox_pair_code(ttl_sec=600)
+        self.assertIn("host_ip", pair_rec)
+        self.assertEqual(pair_rec["host_port"], 8790)
+        self.assertTrue(pair_rec["hive_url"].startswith("http://"))
+        self.assertIn(":8790", pair_rec["hive_url"])
+
+        hive_cli = (repo_root / "fritnet_hive.py").read_text(encoding="utf-8")
+        self.assertIn("Host Hive Endpoint: http://{lan_ip}:{hive_port}", hive_cli)
+
 
 if __name__ == "__main__":
     unittest.main()

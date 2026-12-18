@@ -162,8 +162,23 @@ class HubAndSpokeHiveBus:
             now = time.time()
             chunks = [secrets.token_hex(2).upper() for _ in range(3)]
             code = f"FRIT-{chunks[0]}-{chunks[1]}-{chunks[2]}"
+            host_ip = "127.0.0.1"
+            try:
+                import socket
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.connect(("10.255.255.255", 1))
+                    cand = str(s.getsockname()[0] or "").strip()
+                    if cand and not cand.startswith("127."):
+                        host_ip = cand
+            except OSError:
+                pass
+            host_port = 8790
+            hive_url = f"http://{host_ip}:{host_port}"
             rec = {
                 "pair_code": code,
+                "host_ip": host_ip,
+                "host_port": host_port,
+                "hive_url": hive_url,
                 "issued_at": round(now, 3),
                 "expires_at": round(now + ttl_sec, 3),
                 "redeemed": False,
@@ -174,7 +189,7 @@ class HubAndSpokeHiveBus:
                 sender="host-hub",
                 recipient="pairing-ipc",
                 kind="pair_code_issued",
-                summary=f"Issued single-use pairing key {code} (TTL {ttl_sec}s).",
+                summary=f"Issued single-use pairing key {code} for {hive_url} (TTL {ttl_sec}s).",
             )
             return dict(rec)
 
