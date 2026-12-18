@@ -285,12 +285,27 @@ class FritnetHiveServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Fritnet-Token")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
             def _send_json(self, status: int, body: Dict[str, Any]) -> None:
                 raw = json.dumps(body, separators=(",", ":"), default=str).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self._send_cors_headers()
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
