@@ -151,6 +151,26 @@ def ensure_fritshield_state_ownership(
     return True
 
 
+def _detect_local_lan_ip() -> str:
+    """Detect the host's primary non-loopback IPv4 LAN address dynamically at runtime."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))
+            ip = str(s.getsockname()[0] or "").strip()
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3)
+        for tok in (res.stdout or "").split():
+            if "." in tok and not tok.startswith("127."):
+                return tok.strip()
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fritnet Two-Tier Native AI Hive CLI")
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -195,6 +215,7 @@ def main() -> int:
     p_pair.add_argument("--node-id", default="", help="Optional node_id restriction for this pairing code")
     p_pair.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
     p_pair.add_argument("--c2-pubkey", default=DEFAULT_HOST_PUBKEY_PATH)
+    p_pair.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT, help="Host Hive listening port (default: 8790)")
     p_pair.add_argument("--start-if-inactive", action="store_true", help="Start fritnet-host-hive.service if not already active (requires root)")
 
     p_disc = sub.add_parser("discover", help="Discover Fritnet Host Hive on LAN/Tailscale")
@@ -311,7 +332,10 @@ def main() -> int:
                     fp = hashlib.sha256(pf.read()).hexdigest()[:16]
             except OSError:
                 fp = ""
+        lan_ip = _detect_local_lan_ip()
+        hive_port = int(getattr(args, "port", DEFAULT_HIVE_PORT) or DEFAULT_HIVE_PORT)
         print(f"[hive] Single-use pairing code (valid {enq['ttl_sec']}s): {code}")
+        print(f"[hive] Host Hive Endpoint: http://{lan_ip}:{hive_port} (IP: {lan_ip}, Port: {hive_port})")
         if fp:
             print(f"[hive] Host Ed25519 C2 pubkey fingerprint: {fp}")
         print(f"[hive] On your laptop, run: pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair {code} --token-path /var/lib/fritshield/node.token --host-pubkey /etc/fritshield/host_pubkey.ed25519")
@@ -356,7 +380,10 @@ def main() -> int:
             print(f"[hive] Registered node '{sanitize_node_id(nid)}' (token file: {os.path.join(args.token_dir, sanitize_node_id(nid) + '.token')}, len={len(tok)})")
         if args.pair:
             code = hive.create_pairing_code(ttl_sec=args.pair_ttl)
+            lan_ip = _detect_local_lan_ip()
+            hive_port = int(args.port or DEFAULT_HIVE_PORT)
             print(f"[hive] Single-use pairing code (valid {args.pair_ttl}s): {code}")
+            print(f"[hive] Host Hive Endpoint: http://{lan_ip}:{hive_port} (IP: {lan_ip}, Port: {hive_port})")
             print(f"[hive] On your laptop, run: pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair {code} --token-path /var/lib/fritshield/node.token --host-pubkey /etc/fritshield/host_pubkey.ed25519")
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
         host, port = srv.start()
