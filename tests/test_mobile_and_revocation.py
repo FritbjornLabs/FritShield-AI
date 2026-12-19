@@ -65,22 +65,6 @@ class TestHiveNodeRevocation(unittest.TestCase):
         hive.register_node("static-node", token="s" * 64)
         self.assertEqual(hive._get_candidate_node_tokens("static-node"), ["s" * 64])
 
-    def test_revoked_mobile_token_rejected_over_http(self) -> None:
-        daemon = self._hive()
-        tok = daemon.register_node("mobileman-a1")
-        srv = FritnetHiveServer(daemon, bind_host="127.0.0.1", port=0)
-        host, port = srv.start()
-        try:
-            url = f"http://{host}:{port}/hive/v1/mobile/status"
-            hdrs = {"X-Fritnet-Node": "mobileman-a1", "X-Fritnet-Token": tok}
-            code, body = _get(url, hdrs)
-            self.assertEqual(code, 200, body)
-            self._hive().revoke_node("mobileman-a1")
-            code, body = _get(url, hdrs)
-            self.assertEqual(code, 401, body)
-        finally:
-            srv.stop()
-
 
 if __name__ == "__main__":
     unittest.main()

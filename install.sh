@@ -439,6 +439,11 @@ if [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
     find /opt/sentinel-healer/fritshield_unity -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
     chmod -R a+rX /opt/sentinel-healer/fritshield_unity
 fi
+if [ -d "${SCRIPT_DIR}/mobileman" ]; then
+    rm -rf /opt/sentinel-healer/mobileman
+    cp -r "${SCRIPT_DIR}/mobileman" /opt/sentinel-healer/mobileman
+    chmod -R go-w,a+rX /opt/sentinel-healer/mobileman
+fi
 mkdir -p /opt/sentinel-healer/scripts
 for op_script in install-unity-hud.sh post-install-check.sh build_gemma_modelfiles.py run_gemma_drills.py train_gemma_from_gaps.py; do
     if [ -f "${SCRIPT_DIR}/scripts/${op_script}" ]; then
@@ -447,8 +452,8 @@ for op_script in install-unity-hud.sh post-install-check.sh build_gemma_modelfil
 done
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
-mkdir -p /etc/sentinel-healer/hive_tokens /etc/fritshield
-chmod 700 /etc/sentinel-healer/hive_tokens
+mkdir -p /etc/sentinel-healer/hive_tokens /etc/sentinel-healer/mobile_devices /etc/sentinel-healer/tls /etc/fritshield
+chmod 700 /etc/sentinel-healer/hive_tokens /etc/sentinel-healer/mobile_devices /etc/sentinel-healer/tls
 chmod 750 /etc/fritshield
 if getent group fritshield >/dev/null 2>&1; then
     chown root:fritshield /etc/fritshield
