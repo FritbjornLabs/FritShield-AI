@@ -120,6 +120,18 @@ except ImportError:  # pragma: no cover - fallback before M1 lands
 DEFAULT_HIVE_SNAPSHOT_PATH = "/run/sentinel-healer/hive_snapshot.json"
 MAX_RING_ITEMS = 100
 MAX_GAP_DEDUP_ENTRIES = 2048
+PAIRING_ROLES = ("node", "mobile_operator", "mobile_viewer")
+
+
+def normalize_pairing_role(role: Any) -> str:
+    """Normalizes a pairing-code role; unknown/empty values fall back to `node` (least surprise)."""
+    r = str(role or "node").strip().lower()
+    if r in ("mobile", "operator"):
+        r = "mobile_operator"
+    if r == "viewer":
+        r = "mobile_viewer"
+    return r if r in PAIRING_ROLES else "node"
+
 _CONTRADICTORY_THREAT_RE = re.compile(
     r"\b(critical|malicious|compromised|breach|infected|ransomware|backdoor|dropper|trojan|exploit)\b",
     re.IGNORECASE,
@@ -182,6 +194,9 @@ class FritnetHostHive:
 
         self._node_tokens: Dict[str, str] = {}
         self._node_pending_tokens: Dict[str, Dict[str, Any]] = {}
+        # node_ids whose cached token is backed by a `<token_dir>/<nid>.token` file;
+        # if that file disappears (revocation), the cached token is invalidated.
+        self._file_backed_nids: set = set()
         self._pairing_codes: Dict[str, Dict[str, Any]] = {}
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.rule_version: int = 0
@@ -236,20 +251,33 @@ class FritnetHostHive:
         if self.token_dir:
             tok = ensure_node_token(os.path.join(self.token_dir, f"{nid}.token"))
             self._node_tokens[nid] = tok
+            self._file_backed_nids.add(nid)
             return tok
         raise ValueError("Either token or token_dir must be provided to register a node")
 
     def _get_node_token(self, node_id: str) -> Optional[str]:
         nid = sanitize_node_id(node_id)
+        path = os.path.join(self.token_dir, f"{nid}.token") if self.token_dir else None
         if nid in self._node_tokens:
+            if path and nid in self._file_backed_nids and not os.path.isfile(path):
+                # Token file removed externally (e.g. `fritnet_hive.py revoke-node`): drop cached credential.
+                self._evict_node_credentials(nid)
+                return None
             return self._node_tokens[nid]
-        if self.token_dir:
-            path = os.path.join(self.token_dir, f"{nid}.token")
-            if os.path.isfile(path):
-                tok = ensure_node_token(path)
-                self._node_tokens[nid] = tok
-                return tok
+        if path and os.path.isfile(path):
+            tok = ensure_node_token(path)
+            self._node_tokens[nid] = tok
+            self._file_backed_nids.add(nid)
+            return tok
         return None
+
+    def _evict_node_credentials(self, nid: str) -> None:
+        """Drops every in-memory credential/state for `nid` (caller handles locking/snapshot)."""
+        self._node_tokens.pop(nid, None)
+        self._node_pending_tokens.pop(nid, None)
+        self._file_backed_nids.discard(nid)
+        self.nodes.pop(nid, None)
+        self._node_model_quality.pop(nid, None)
 
     def _get_candidate_node_tokens(self, node_id: str, *, now_epoch: Optional[float] = None) -> List[str]:
         nid = sanitize_node_id(node_id)
@@ -302,6 +330,7 @@ class FritnetHostHive:
                 fh.flush()
             os.replace(tmp_path, path)
             os.chmod(path, 0o600)
+            self._file_backed_nids.add(nid)
         except Exception:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -312,10 +341,7 @@ class FritnetHostHive:
         nid = sanitize_node_id(node_id)
         removed_files: List[str] = []
         with self._state_lock:
-            self.node_tokens.pop(nid, None)
-            self.nodes.pop(nid, None)
-            self._pending_node_tokens.pop(nid, None)
-            self._node_model_quality.pop(nid, None)
+            self._evict_node_credentials(nid)
             if self.token_dir:
                 for suffix in (f"{nid}.token", f"{nid}.token.pending"):
                     fpath = os.path.join(self.token_dir, suffix)
@@ -334,14 +360,15 @@ class FritnetHostHive:
         self.export_hud_snapshot()
         return {"ok": True, "node_id": nid, "removed_files": removed_files}
 
-    def create_pairing_code(self, node_id: Optional[str] = None, ttl_sec: int = 300) -> str:
-        """Creates a single-use, time-limited pairing code for zero-scp node enrollment."""
+    def create_pairing_code(self, node_id: Optional[str] = None, ttl_sec: int = 300, role: str = "node") -> str:
+        """Creates a single-use, time-limited pairing code for zero-scp node / mobile enrollment."""
         raw = secrets.token_hex(6).upper()
         code = f"FRIT-{raw[:4]}-{raw[4:8]}-{raw[8:12]}"
         with self._state_lock:
             self._pairing_codes[code] = {
                 "node_id": sanitize_node_id(node_id) if node_id else None,
                 "expires_at": time.time() + max(30, min(3600, int(ttl_sec))),
+                "role": normalize_pairing_role(role),
             }
         return code
 
@@ -351,8 +378,10 @@ class FritnetHostHive:
         code: Optional[str] = None,
         node_id: Optional[str] = None,
         ttl_sec: int = 600,
+        role: str = "node",
     ) -> Dict[str, Any]:
         """Enqueues a single-use pairing code into the local SQLite IPC DB for an active Host Hive service."""
+        norm_role = normalize_pairing_role(role)
         norm_code = str(code or "").strip().upper()
         if not norm_code:
             raw = secrets.token_hex(6).upper()
@@ -377,12 +406,15 @@ class FritnetHostHive:
                 )
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
+            if "role" not in cols:
+                conn.execute("ALTER TABLE pairing_codes ADD COLUMN role TEXT NOT NULL DEFAULT 'node'")
             conn.execute(
-                "INSERT INTO pairing_codes (code, node_id, created_epoch, expires_epoch, processed) VALUES (?, ?, ?, ?, 0)",
-                (norm_code, norm_nid, now, expires_at),
+                "INSERT INTO pairing_codes (code, node_id, created_epoch, expires_epoch, processed, role) VALUES (?, ?, ?, ?, 0, ?)",
+                (norm_code, norm_nid, now, expires_at, norm_role),
             )
             conn.commit()
-        return {"code": norm_code, "node_id": norm_nid, "ttl_sec": ttl, "expires_at": expires_at}
+        return {"code": norm_code, "node_id": norm_nid, "ttl_sec": ttl, "expires_at": expires_at, "role": norm_role}
 
     def drain_local_pairing_codes(self, db_path: str) -> int:
         """Drains pending local CLI/HUD pairing codes from `db_path` into the active Host Hive."""
@@ -398,8 +430,10 @@ class FritnetHostHive:
                 ).fetchone()
                 if not has_tbl:
                     return 0
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
+                role_sel = "role" if "role" in cols else "'node' AS role"
                 rows = conn.execute(
-                    "SELECT id, code, node_id, expires_epoch FROM pairing_codes WHERE processed = 0 ORDER BY id ASC"
+                    f"SELECT id, code, node_id, expires_epoch, {role_sel} FROM pairing_codes WHERE processed = 0 ORDER BY id ASC"
                 ).fetchall()
                 with self._state_lock:
                     for row in rows:
@@ -409,6 +443,7 @@ class FritnetHostHive:
                             self._pairing_codes[code] = {
                                 "node_id": sanitize_node_id(row["node_id"]) if row["node_id"] else None,
                                 "expires_at": exp,
+                                "role": normalize_pairing_role(row["role"]),
                             }
                             count += 1
                         conn.execute("UPDATE pairing_codes SET processed = 1 WHERE id = ?", (row["id"],))
@@ -438,14 +473,21 @@ class FritnetHostHive:
                 continue
         return {}
 
-    def redeem_pairing_code(self, pair_code: str, node_id: str) -> Tuple[bool, str, Optional[str]]:
+    def consume_pairing_code(
+        self, pair_code: str, node_id: str, allowed_roles: Tuple[str, ...] = ("node",)
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Verifies and consumes a single-use pairing code in constant time.
-        Returns `(ok, message, permanent_0600_token)`.
+        Codes are role-scoped: a `node` code can never enroll a mobile operator and vice versa.
+        Returns `(ok, message, entry)`.
         """
         submitted = str(pair_code or "").strip().upper()
         if not submitted:
             return False, "Missing pairing code", None
+        try:
+            nid = sanitize_node_id(node_id)
+        except ValueError as exc:
+            return False, str(exc), None
 
         with self._state_lock:
             matched_key: Optional[str] = None
@@ -455,15 +497,27 @@ class FritnetHostHive:
                     break
             if matched_key is None:
                 return False, "Invalid or already-used pairing code", None
-
-            entry = self._pairing_codes.pop(matched_key)
+            entry = self._pairing_codes[matched_key]
+            role = normalize_pairing_role(entry.get("role"))
+            if role not in allowed_roles:
+                # Do not burn the code on a role mismatch; just refuse.
+                return False, f"Pairing code is for role '{role}', not valid on this endpoint", None
+            self._pairing_codes.pop(matched_key, None)
         if time.time() > float(entry["expires_at"]):
             return False, "Pairing code expired", None
-
-        nid = sanitize_node_id(node_id)
         if entry["node_id"] and entry["node_id"] != nid:
             return False, f"Pairing code bound to node '{entry['node_id']}', not '{nid}'", None
+        return True, "ok", {**entry, "role": role, "node_id": nid}
 
+    def redeem_pairing_code(self, pair_code: str, node_id: str) -> Tuple[bool, str, Optional[str]]:
+        """
+        Verifies and consumes a single-use `node` pairing code in constant time.
+        Returns `(ok, message, permanent_0600_token)`.
+        """
+        ok, msg, entry = self.consume_pairing_code(pair_code, node_id, allowed_roles=("node",))
+        if not ok or entry is None:
+            return False, msg, None
+        nid = entry["node_id"]
         token = self.register_node(nid)
         self._record_ledger(
             "hive_node_paired",
@@ -1780,12 +1834,10 @@ class FritnetHostHive:
         if self.token_dir and os.path.isdir(self.token_dir):
             evicted = False
             with self._state_lock:
-                for nid in list(self.nodes.keys()):
+                for nid in set(self.nodes.keys()) | set(self._file_backed_nids):
                     tpath = os.path.join(self.token_dir, f"{nid}.token")
                     if not os.path.exists(tpath):
-                        self.nodes.pop(nid, None)
-                        self.node_tokens.pop(nid, None)
-                        self._pending_node_tokens.pop(nid, None)
+                        self._evict_node_credentials(nid)
                         evicted = True
             if evicted:
                 self.export_hud_snapshot()
