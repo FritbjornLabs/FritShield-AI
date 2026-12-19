@@ -313,12 +313,15 @@ class MobileGateway:
             host_name=getattr(hive, "hostname", "host"),
             ai_nodes_provider=self._ai_nodes,
             on_message=self._on_chat_message,
+            delegate_provider=self._is_delegated_node,
         )
         self.chat.set_host_ai_handler(self._host_ai_chat_reply)
+        self.chat.set_proxy_handler(self._node_proxy_chat_reply)
 
         hive.event_sink = self._on_ledger
         hive.on_mobile_revoked = self._on_mobile_revoked
         hive.mobile_devices_provider = self._mobile_registered_nodes
+        self._last_proactive_chat: float = 0.0
 
     # ------------------------------------------------------------- wiring
     def _init_local_token(self, path: str, gid: Optional[int]) -> Optional[str]:
@@ -346,6 +349,16 @@ class MobileGateway:
     def _ai_nodes(self) -> List[str]:
         with self.hive._state_lock:
             return [nid for nid, info in self.hive.nodes.items() if info.get("inference_mode") != "mobile_companion"]
+
+    def _is_delegated_node(self, node_id: str) -> bool:
+        """Returns True if the node is Tier-0 / deterministic_only and cannot run local inference."""
+        with self.hive._state_lock:
+            info = self.hive.nodes.get(node_id) or {}
+            return info.get("inference_mode") == "deterministic_only"
+
+    def _recent_tasks(self) -> List[Dict[str, Any]]:
+        with self.hive._state_lock:
+            return list(self.hive.tasks.values())
 
     def _mobile_registered_nodes(self) -> List[Dict[str, Any]]:
         out = []
@@ -388,6 +401,27 @@ class MobileGateway:
         )
         return str(res.get("reply") or "")
 
+    def _node_proxy_chat_reply(self, node_id: str, trigger: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
+        hist = []
+        for m in history[:-1]:
+            hist.append({"role": "assistant" if m.get("from") == node_id else "user",
+                         "content": f"{m.get('from')}: {m.get('text')}"})
+        role_desc = self._node_role_desc(node_id)
+        res = self.ask_fn(
+            str(trigger.get("text") or ""),
+            role_desc=role_desc,
+            ctx=self._tool_ctx(focus_node=node_id),
+            history=hist,
+        )
+        ans = str(res.get("reply") or "(no data)")
+        return f"[{node_id} (via Host AI)]\n{ans}"
+
+    def _node_role_desc(self, node_id: str) -> str:
+        return (
+            f"You are the security agent on workstation/laptop node '{node_id}', answering on its behalf. "
+            f"Ground your reply strictly in node '{node_id}' telemetry and tool results. Answer concisely."
+        )
+
     def _host_role_desc(self, chat: bool = False) -> str:
         base = f"You are the FritShield Host AI on '{getattr(self.hive, 'hostname', 'host')}', the hub of a LAN security hive."
         if chat:
@@ -395,13 +429,135 @@ class MobileGateway:
                      "Mention another node AI with @<node_id> only if its local data is genuinely needed.")
         return base
 
-    def _tool_ctx(self) -> Dict[str, Any]:
-        return {"snapshot": self.hive.build_hud_snapshot, "recent_events": self.events.recent}
+    def _tool_ctx(self, focus_node: Optional[str] = None) -> Dict[str, Any]:
+        ctx: Dict[str, Any] = {
+            "snapshot": self.hive.build_hud_snapshot,
+            "recent_events": self.events.recent,
+            "tasks": self._recent_tasks,
+            "lan_devices": lambda: getattr(self.lan, "devices", {}),
+            "request_action": self._handle_ai_request_action,
+        }
+        if focus_node:
+            ctx["focus_node"] = focus_node
+        return ctx
+
+    def _handle_ai_request_action(self, action: str, target_node: str, reason: str) -> Dict[str, Any]:
+        action = str(action or "").strip().lower()
+        target = str(target_node or "*").strip()
+        if target != "*":
+            try:
+                target = sanitize_node_id(target)
+            except ValueError:
+                return {"status": "error", "error": f"invalid target_node: {target}"}
+
+        with self.hive._state_lock:
+            online_nodes = [n for n, i in self.hive.nodes.items() if i.get("inference_mode") != "mobile_companion"]
+
+        targets = online_nodes if target == "*" else [target]
+        if target != "*" and target not in online_nodes and action in NODE_TASK_ACTIONS:
+            return {"status": "error", "error": f"node '{target}' is not online"}
+
+        if action in DESTRUCTIVE_ACTIONS:
+            cid = secrets.token_hex(6)
+            now = time.time()
+            with self._lock:
+                self._confirms[cid] = {
+                    "device": "ai-agent",
+                    "action": action,
+                    "target": target,
+                    "exp": now + CONFIRM_TTL_SEC,
+                    "reason": reason,
+                }
+            summary = {
+                "revoke_node": f"Revoke '{target}' and evict from Hive",
+                "suite_update": f"Pull-only suite update on {', '.join(targets)}",
+                "lockdown": f"Re-apply security tier (lockdown) on {', '.join(targets)}",
+            }.get(action, action)
+            return {
+                "status": "approval_required",
+                "confirm_id": cid,
+                "action": action,
+                "target_node": target,
+                "summary": summary,
+                "reason": reason,
+                "message": f"Operator approval required to {action} on {target}. Operator reply 'approve {cid}' or 'deny {cid}'.",
+            }
+
+        try:
+            if action == "attest":
+                if target == "*":
+                    for nid in online_nodes:
+                        self.hive.issue_c2_directive(nid, "ATTEST_INTEGRITY", {})
+                    res = {"issued": len(online_nodes), "targets": online_nodes}
+                else:
+                    res = self.hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
+            elif action in NODE_TASK_ACTIONS:
+                ttype = NODE_TASK_ACTIONS[action]
+                payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if ttype == "clam_scan" else {}
+                for nid in targets:
+                    self.hive.enqueue_task(ttype, payload, priority=1, max_runtime_sec=120, assigned_to=nid)
+                res = {"queued": len(targets), "targets": targets}
+            else:
+                return {"status": "error", "error": f"unsupported action '{action}'"}
+
+            self.hive._record_ledger("ai_action", "info", f"AI_{action.upper()}",
+                                     f"Host AI ran {action} on {target}: {reason}",
+                                     {"action": action, "target_node": target, "via": "ai_agent"})
+            self.events.emit("ai_action", "info", f"Host AI: {action} → {target}", node=target if target != "*" else None)
+            self.hive.export_hud_snapshot()
+            return {"status": "queued" if action in NODE_TASK_ACTIONS else "executed", "action": action, "target_node": target, "result": res}
+        except Exception as exc:
+            return {"status": "error", "error": str(exc)}
+
+    def _check_chat_approval(self, sender: str, text: str, room: str = "fleet") -> Optional[str]:
+        raw = text.strip()
+        low = raw.lower()
+        m_app = re.match(r"^approve\s+([a-f0-9]{6,32})$", low)
+        m_deny = re.match(r"^deny\s+([a-f0-9]{6,32})$", low)
+        if not m_app and not m_deny:
+            return None
+        cid = m_app.group(1) if m_app else m_deny.group(1)
+        with self._lock:
+            pending = self._confirms.pop(cid, None)
+        if not pending or pending.get("exp", 0) < time.time():
+            return f"No pending approval request found for code '{cid}' (or it has expired)."
+
+        action, target = pending["action"], pending["target"]
+        if m_deny:
+            msg = f"Action '{action}' on '{target}' was DENIED by operator '{sender}' (id: {cid})."
+            self.events.emit("action_denied", "warning", msg, node=target if target != "*" else None)
+            return msg
+
+        try:
+            with self.hive._state_lock:
+                online_nodes = [n for n, i in self.hive.nodes.items() if i.get("inference_mode") != "mobile_companion"]
+            targets = online_nodes if target == "*" else [target]
+            if action == "revoke_node":
+                self.hive.revoke_node(target)
+            elif action == "suite_update":
+                for nid in targets:
+                    self.hive.enqueue_task("suite_update", {}, priority=1, max_runtime_sec=300, assigned_to=nid)
+            elif action == "lockdown":
+                for nid in targets:
+                    self.hive.issue_c2_directive(nid, "ENFORCE_CONTAINMENT", {})
+            self.hive._record_ledger("operator_action_approved", "warning", f"OPERATOR_APPROVED_{action.upper()}",
+                                     f"Operator '{sender}' approved {action} on {target} (id: {cid})",
+                                     {"operator": sender, "action": action, "target_node": target, "cid": cid})
+            self.events.emit("action_approved", "info", f"Operator '{sender}' approved {action} on {target}",
+                             node=target if target != "*" else None)
+            self.hive.export_hud_snapshot()
+            return f"Action '{action}' on '{target}' APPROVED and executed by '{sender}' (id: {cid})."
+        except Exception as exc:
+            return f"Execution of approved action '{action}' on '{target}' failed: {exc}"
 
     # ------------------------------------------------------------ monitor
     def tick(self, now: Optional[float] = None) -> None:
         """Called periodically by the Host main loop: derive events, LAN watch, cert renewal."""
         now = now or time.time()
+        try:
+            self.chat.service()
+        except Exception:
+            pass
         try:
             snap = self.hive.build_hud_snapshot()
         except Exception:
@@ -418,12 +574,25 @@ class MobileGateway:
                 if old and old != p:
                     sev = "critical" if p in ("CONTAINMENT", "COMPROMISED") else ("warning" if p != "NORMAL" else "info")
                     self.events.emit("posture_change", sev, f"{nid} posture {old} → {p}", node=nid)
+                    if p in ("CONTAINMENT", "COMPROMISED"):
+                        try:
+                            self.chat.post(room="fleet", sender="host", sender_type="ai",
+                                           text=f"⚠️ Host AI Alert: Node '{nid}' dropped to {p} posture.",
+                                           auth="host-relay", quiet=True)
+                        except Exception:
+                            pass
         self._prev_online, self._prev_posture = online, postures
         alerts = snap.get("correlation_alerts") or []
         adv = snap.get("ai_advisories") or []
         if len(alerts) > self._prev_alerts:
             for a in alerts[self._prev_alerts:][-5:]:
                 self.events.emit("correlation_alert", "critical", "Cross-node correlation alert", json.dumps(a, default=str)[:400])
+                try:
+                    self.chat.post(room="fleet", sender="host", sender_type="ai",
+                                   text=f"🚨 Host AI Alert: Cross-node correlation threat detected on fleet.",
+                                   auth="host-relay", quiet=True)
+                except Exception:
+                    pass
         if len(adv) > self._prev_adv:
             for a in adv[self._prev_adv:][-5:]:
                 risk = str((a or {}).get("risk_level", "")).lower() if isinstance(a, dict) else ""
@@ -642,13 +811,40 @@ class MobileGateway:
             if not self._rate_ok(f"chat:{did}", 30):
                 self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
                 return True
+            text = str(data.get("text") or "")
+            room = str(data.get("room") or "fleet")
+            approval_note = self._check_chat_approval(did, text, room)
             try:
-                msg = self.chat.post(room=str(data.get("room") or "fleet"), sender=did, sender_type="human",
-                                     text=str(data.get("text") or ""), auth=f"device-sig:{rec.get('alg')}")
+                msg = self.chat.post(room=room, sender=did, sender_type="human",
+                                     text=text, auth=f"device-sig:{rec.get('alg')}",
+                                     quiet=bool(approval_note))
+                if approval_note:
+                    self.chat.post(room=room, sender="host", sender_type="ai",
+                                   text=approval_note, auth="host-relay", quiet=True)
             except ValueError as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
-            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg, "approval_executed": bool(approval_note)})
+            return True
+        if path == "/hive/v1/mobile/ssh_key" and method == "POST":
+            if not need("mobile_operator"):
+                return True
+            ssh_key_raw = str(data.get("ssh_pubkey") or "").strip()
+            if not ssh_key_raw:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing ssh_pubkey"})
+                return True
+            try:
+                from .ssh_auth import install_authorized_ssh_key
+                s_ok, s_msg = install_authorized_ssh_key(ssh_key_raw, comment=f"MobileMan-{did}")
+                if s_ok:
+                    self.hive._record_ledger("mobile_ssh_authorized", "info", "MOBILE_SSH_AUTHORIZED",
+                                             f"Updated SSH key for mobile '{did}' ({s_msg})",
+                                             {"device_id": did, "status": s_msg})
+                    self._json(h, HTTPStatus.OK, {"ok": True, "status": s_msg})
+                else:
+                    self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": s_msg})
+            except Exception as exc:
+                self._json(h, HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
         return True
@@ -673,10 +869,24 @@ class MobileGateway:
         self.hive._record_ledger("mobile_device_paired", "info", "MOBILE_PAIRED",
                                  f"Paired mobile device '{rec['device_id']}' as {rec['role']} ({alg})",
                                  {"node_id": rec["device_id"], "role": rec["role"], "ip": ip, "key_fingerprint": rec["key_fingerprint"]})
+        ssh_pubkey = str(data.get("ssh_pubkey") or "").strip()
+        ssh_status = None
+        if ssh_pubkey:
+            try:
+                from .ssh_auth import install_authorized_ssh_key
+                s_ok, s_msg = install_authorized_ssh_key(ssh_pubkey, comment=f"MobileMan-{rec['device_id']}")
+                ssh_status = s_msg if s_ok else f"failed: {s_msg}"
+                if s_ok:
+                    self.hive._record_ledger("mobile_ssh_authorized", "info", "MOBILE_SSH_AUTHORIZED",
+                                             f"Installed SSH key for mobile '{rec['device_id']}' ({s_msg})",
+                                             {"device_id": rec["device_id"], "status": s_msg})
+            except Exception as exc:
+                ssh_status = f"error: {exc}"
         self.events.emit("device_paired", "info", f"Phone {rec['device_id']} paired as {rec['role']}", node=rec["device_id"])
         self.hive.export_hud_snapshot()
         self._json(h, HTTPStatus.OK, {"ok": True, "device_id": rec["device_id"], "role": rec["role"],
-                                      "host": getattr(self.hive, "hostname", "host")})
+                                      "host": getattr(self.hive, "hostname", "host"),
+                                      "ssh_authorized": ssh_status})
 
     def _command(self, h: Any, did: str, data: Dict[str, Any]) -> None:
         action = str(data.get("action") or "").strip().lower()
@@ -926,12 +1136,18 @@ class MobileGateway:
             try:
                 length = int(h.headers.get("Content-Length", "0"))
                 body = json.loads(h.rfile.read(length).decode()) if 0 < length <= MAX_BODY else {}
-                msg = self.chat.post(room=str(body.get("room") or "fleet"), sender=f"{user}@hud", sender_type="human",
-                                     text=str(body.get("text") or ""), auth="local-hud-token")
+                text = str(body.get("text") or "")
+                room = str(body.get("room") or "fleet")
+                approval_note = self._check_chat_approval(f"{user}@hud", text, room)
+                msg = self.chat.post(room=room, sender=f"{user}@hud", sender_type="human",
+                                     text=text, auth="local-hud-token", quiet=bool(approval_note))
+                if approval_note:
+                    self.chat.post(room=room, sender="host", sender_type="ai",
+                                   text=approval_note, auth="host-relay", quiet=True)
             except (ValueError, OSError) as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
-            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg, "approval_executed": bool(approval_note)})
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
         return True
@@ -943,6 +1159,8 @@ class MobileGateway:
             ips = detect_lan_ipv4s()
         except Exception:
             pass
+        from .ssh_auth import resolve_ssh_user
+        ssh_user, _, _, _ = resolve_ssh_user()
         return {
             "ok": True,
             "host": getattr(self.hive, "hostname", "host"),
@@ -950,6 +1168,9 @@ class MobileGateway:
             "app_urls": [f"https://{ip}:{self.tls_port}/app/" for ip in ips],
             "bootstrap_urls": [f"http://{ip}:8790/mobileman" for ip in ips],
             "devices": self.devices.list(),
+            "ssh_user": ssh_user,
+            "ssh_port": 22,
+            "ssh_hosts": ips,
         }
 
     # ----------------------------------------------------------- static

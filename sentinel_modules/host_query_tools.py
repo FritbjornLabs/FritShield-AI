@@ -299,6 +299,36 @@ def tool_clamav(ctx: Dict[str, Any]) -> str:
     return "\n".join(rows) or "no ClamAV results recorded yet"
 
 
+def tool_task_results(ctx: Dict[str, Any]) -> str:
+    """Recent delegated node tasks (endpoint_check / clam_scan / ...) and their reported results."""
+    fn = ctx.get("tasks")
+    tasks = fn() if callable(fn) else []
+    if not tasks:
+        return "no node tasks recorded yet"
+    rows = []
+    for t in tasks[-10:]:
+        res = t.get("result")
+        res_txt = json.dumps(res, default=str)[:260] if res else "-"
+        rows.append(f"- {t.get('task_type')} on {t.get('assigned_to') or 'any'}: {t.get('status')} result={res_txt}")
+    return "\n".join(rows)
+
+
+def tool_lan_devices(ctx: Dict[str, Any]) -> str:
+    """LAN neighbours (ARP) known to the Host, newest first, with first/last seen times."""
+    fn = ctx.get("lan_devices")
+    devs = fn() if callable(fn) else {}
+    if not devs:
+        return "no LAN neighbour data yet"
+    now = time.time()
+    rows = sorted(devs.items(), key=lambda kv: -float(kv[1].get("first_seen") or 0))
+    out = [f"{len(devs)} LAN neighbours known (ARP):"]
+    for mac, d in rows[:20]:
+        fs = float(d.get("first_seen") or 0)
+        ls = float(d.get("last_seen") or 0)
+        out.append(f"- {d.get('ip')} {mac} on {d.get('dev')} first_seen {int((now - fs) / 3600)}h ago, last_seen {int(now - ls)}s ago")
+    return "\n".join(out)
+
+
 def _snapshot(ctx: Dict[str, Any]) -> Dict[str, Any]:
     fn = ctx.get("snapshot")
     if callable(fn):
@@ -329,10 +359,15 @@ TOOLS: Dict[str, Tuple[str, Callable[[Dict[str, Any]], str], Tuple[str, ...]]] =
     "hive_fleet": ("Fleet: every registered node/phone, online state, posture", tool_hive_fleet,
                    ("node", "fleet", "laptop", "phone", "device", "online", "offline", "paired", "hive")),
     "security_alerts": ("Correlation alerts and AI advisories", tool_security_alerts,
-                        ("alert", "threat", "advis", "anomal", "attack", "malware", "secure", "safe", "risk")),
+                        ("alert", "threat", "advis", "anomal", "attack", "malware", "secure", "safe", "risk",
+                         "suspicious", "compromis", "intrus", "hack", "wrong", "problem", "network")),
     "recent_events": ("Latest Hive events (pairing, revocations, posture changes)", tool_recent_events,
                       ("event", "recent", "happened", "log", "today", "latest")),
     "clamav": ("ClamAV scan status/quarantine per node", tool_clamav, ("clam", "scan", "virus", "quarantin", "infect")),
+    "task_results": ("Recent node tasks (endpoint_check, clam_scan, ...) and their reported results", tool_task_results,
+                     ("result", "task", "scan", "check", "finished", "done", "report")),
+    "lan_devices": ("LAN neighbours seen by the Host (IP/MAC, first/last seen)", tool_lan_devices,
+                    ("network", "lan", "wifi", "device", "neighbo", "unknown", "suspicious", "router", "who is on")),
 }
 
 
@@ -360,8 +395,20 @@ def run_tool(tool_id: str, ctx: Optional[Dict[str, Any]] = None) -> str:
         return f"tool error: {type(exc).__name__}: {exc}"
 
 
-def ollama_tool_schemas() -> List[Dict[str, Any]]:
-    """Ollama `/api/chat` `tools` schema for native function calling (read-only tools only)."""
+#: Actions the AI may *request*. Execution is decided by the caller-provided `request_action`
+#: callback (operator approval gates, allowlists, rate limits live in the gateway, not here).
+AI_ACTIONS: Dict[str, str] = {
+    "endpoint_check": "Run a fresh endpoint/posture check on a node (read-only diagnostic; result is reported back later)",
+    "clam_scan": "ClamAV malware scan of /tmp, /var/tmp, /dev/shm on a node (result is reported back later)",
+    "attest": "Ask one node to re-attest its integrity (signed C2 directive)",
+    "suite_update": "Pull-only FritShield update on node(s) (needs operator approval)",
+    "lockdown": "Re-apply the node's security tier / lockdown (needs operator approval)",
+    "revoke_node": "Revoke a node's credentials and evict it from the Hive (needs operator approval)",
+}
+
+
+def ollama_tool_schemas(include_actions: bool = False) -> List[Dict[str, Any]]:
+    """Ollama `/api/chat` `tools` schema for native function calling."""
     out = []
     for tid, (desc, _f, _k) in TOOLS.items():
         params: Dict[str, Any] = {"type": "object", "properties": {}, "required": []}
@@ -370,22 +417,44 @@ def ollama_tool_schemas() -> List[Dict[str, Any]]:
         "type": "function",
         "function": {
             "name": "node_detail",
-            "description": "Full telemetry record for one paired node",
+            "description": "Full telemetry record for one paired node (use the exact node_id from hive_fleet)",
             "parameters": {"type": "object", "properties": {"node_id": {"type": "string"}}, "required": ["node_id"]},
         },
     })
+    if include_actions:
+        out.append({
+            "type": "function",
+            "function": {
+                "name": "request_action",
+                "description": (
+                    "Take a real FritShield action on the fleet. Low-risk diagnostics may run immediately; anything "
+                    "else is sent to the human operator for approval. The tool result tells you exactly what happened. "
+                    "Actions: " + "; ".join(f"{k}: {v}" for k, v in AI_ACTIONS.items())
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": sorted(AI_ACTIONS)},
+                        "target_node": {"type": "string", "description": "exact node_id, or * for all online nodes"},
+                        "reason": {"type": "string", "description": "one sentence: why this action is needed"},
+                    },
+                    "required": ["action", "target_node", "reason"],
+                },
+            },
+        })
     return out
 
 
 def _ollama_chat(messages: List[Dict[str, Any]], *, model: str, ctx_size: int, tools: Optional[List[Dict[str, Any]]] = None,
-                 stream: bool = False, timeout: float = 90.0, url: str = "http://127.0.0.1:11434/api/chat"):
+                 stream: bool = False, timeout: float = 90.0, url: str = "http://127.0.0.1:11434/api/chat",
+                 num_predict: int = 700):
     body: Dict[str, Any] = {
         "model": model,
         "stream": stream,
         "think": False,
-        "keep_alive": "15m",
+        "keep_alive": "30m",
         "messages": messages,
-        "options": {"num_ctx": ctx_size, "num_predict": 512, "temperature": 0.2},
+        "options": {"num_ctx": ctx_size, "num_predict": num_predict, "temperature": 0.2},
     }
     if tools:
         body["tools"] = tools
@@ -393,7 +462,28 @@ def _ollama_chat(messages: List[Dict[str, Any]], *, model: str, ctx_size: int, t
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-DEFAULT_MODELS: Tuple[Tuple[str, int], ...] = (("gemma4:e2b", 6144), ("gemma4-fast", 8192))
+def _models_from_env() -> Tuple[Tuple[str, int], ...]:
+    """`FRITSHIELD_CHAT_MODELS="gemma4:e4b=8192,gemma4:e2b=6144"` overrides the chat model ladder."""
+    raw = os.environ.get("FRITSHIELD_CHAT_MODELS", "").strip()
+    out: List[Tuple[str, int]] = []
+    for part in raw.split(","):
+        name, _, size = part.strip().partition("=")
+        if re.fullmatch(r"[A-Za-z0-9._:/-]{1,80}", name or ""):
+            out.append((name, int(size) if size.isdigit() else 8192))
+    return tuple(out)
+
+
+# Best-first. gemma4:e4b (7.5B total / ~4B effective) is the strongest model that runs at usable speed on
+# the Host (8 CPU cores, 2 GB GTX 1050 → CPU inference, ~8 tok/s). `gemma4-smart` shares its weights but
+# bakes in the JSON triage system prompt for sentinel-healer, so the raw tag is used for conversation.
+DEFAULT_MODELS: Tuple[Tuple[str, int], ...] = _models_from_env() or (("gemma4:e4b", 8192), ("gemma4:e2b", 6144), ("gemma4-fast", 8192))
+MAX_TOOL_ROUNDS = 4
+
+_FALSE_ACTION_RE = re.compile(
+    r"(?i)\b(i\s*(?:have|'ve)\s+(?:now\s+)?(?:run|started|launched|queued|initiated|scanned|executed|performed|triggered)"
+    r"|scan\s+(?:is\s+|was\s+)?(?:complete|completed|finished|done)"
+    r"|(?:has|have)\s+been\s+(?:scanned|locked\s+down|revoked|updated))"
+)
 
 
 def answer_question(
@@ -402,82 +492,109 @@ def answer_question(
     role_desc: str,
     ctx: Optional[Dict[str, Any]] = None,
     history: Optional[List[Dict[str, Any]]] = None,
-    models: Tuple[Tuple[str, int], ...] = DEFAULT_MODELS,
+    models: Optional[Tuple[Tuple[str, int], ...]] = None,
     emit: Optional[Callable[[Dict[str, Any]], None]] = None,
     ollama_url: str = "http://127.0.0.1:11434/api/chat",
+    max_rounds: int = MAX_TOOL_ROUNDS,
 ) -> Dict[str, Any]:
     """
-    Answers an operator question with grounded, read-only tool results.
+    Answers an operator question as an investigating agent.
 
-    1. Keyword-selects relevant tools and runs them (emits `{"type":"tool"}` events).
-    2. Offers the model native tool-calling for one extra round.
-    3. Streams the final answer (`{"type":"delta"}`), falling back to a deterministic summary.
+    1. Pre-runs keyword-matched read-only tools (cheap grounding; emits `{"type":"tool"}` events).
+    2. Lets the model call further tools itself for up to `max_rounds` rounds, including
+       `request_action` when the caller provides `ctx["request_action"]` (approval-gated in the gateway).
+    3. Returns the final answer (`{"type":"delta"}`), falling back to a deterministic summary.
     """
     ctx = dict(ctx or {})
+    models = models or DEFAULT_MODELS
     emit = emit or (lambda _e: None)
+    request_action = ctx.get("request_action") if callable(ctx.get("request_action")) else None
     results: Dict[str, str] = {}
+    actions_taken: List[Dict[str, Any]] = []
     for tid in select_tools(prompt):
         results[tid] = run_tool(tid, ctx)
         emit({"type": "tool", "name": tid, "summary": results[tid].splitlines()[0][:160] if results[tid] else ""})
+    focus = str(ctx.get("focus_node") or "").strip()
     m = re.search(r"\b(?:node|laptop|device)\s+([A-Za-z0-9._-]{2,64})", prompt)
-    if m:
-        ctx["node_id"] = m.group(1)
-        results["node_detail"] = run_tool_node(ctx)
-        emit({"type": "tool", "name": "node_detail", "summary": f"node {m.group(1)}"})
+    nid = focus or (m.group(1) if m else "")
+    if nid:
+        results["node_detail"] = run_tool_node({**ctx, "node_id": nid})
+        emit({"type": "tool", "name": "node_detail", "summary": f"node {nid}"})
 
+    act_rule = (
+        "You CAN act: call request_action to run FritShield actions (endpoint_check, clam_scan, attest, suite_update, "
+        "lockdown, revoke_node). Diagnostics may run immediately; risky actions go to the operator for approval. "
+        "When the operator asks you to do something, DO it with request_action instead of telling them to. "
+        if request_action else
+        "You cannot take actions in this context; recommend the specific FritShield action instead. "
+    )
     sys_msg = (
-        f"{role_desc} You can ONLY see the read-only tool results provided; never invent facts, "
-        "paths, versions or numbers. If data is missing say so and name which tool would show it. "
-        "You cannot change anything yourself: for changes, recommend the specific FritShield action "
-        "(endpoint_check, clam_scan, attest, suite_update, lockdown, revoke_node) and the operator approves it. "
-        "Answer concisely (<=8 short lines), plain text."
+        f"{role_desc} You are an investigating security agent, not a lookup table: call the read-only tools you need "
+        "(several if useful) before answering, and correlate what you find. "
+        f"{act_rule}"
+        "HARD RULES: never invent facts, paths, versions or numbers; only state what tool results show. NEVER say an action "
+        "ran, completed or found something unless a tool result in THIS conversation says so — queued work reports back "
+        "later. If data is missing, say which tool or action would get it. Answer concisely (<=8 short lines), plain text."
     )
     facts = "\n\n".join(f"[{tid}]\n{out}" for tid, out in results.items())
     msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_msg}]
-    for h in (history or [])[-6:]:
+    for h in (history or [])[-8:]:
         if isinstance(h, dict) and h.get("role") in ("user", "assistant") and str(h.get("content") or "").strip():
             msgs.append({"role": h["role"], "content": str(h["content"])[:800]})
-    msgs.append({"role": "user", "content": f"Tool results:\n{facts}\n\nQuestion: {prompt}"})
+    msgs.append({"role": "user", "content": f"Pre-fetched tool results:\n{facts}\n\nOperator: {prompt}"})
+    tools = ollama_tool_schemas(include_actions=bool(request_action))
+    base_len = len(msgs)
+
+    def _call_tool(name: str, args: Dict[str, Any]) -> str:
+        if name == "node_detail":
+            return run_tool_node({**ctx, "node_id": (args or {}).get("node_id")})
+        if name == "request_action":
+            if not request_action:
+                return "request_action is not available here"
+            try:
+                res = request_action(str(args.get("action") or ""), str(args.get("target_node") or ""),
+                                     str(args.get("reason") or "")[:300])
+            except Exception as exc:  # gateway refusals must not crash the agent
+                res = {"status": "error", "message": f"{type(exc).__name__}: {exc}"}
+            actions_taken.append({"action": args.get("action"), "target_node": args.get("target_node"), **(res or {})})
+            return json.dumps(res, default=str)[:900]
+        return run_tool(name, ctx)
 
     for model, ctx_size in models:
+        del msgs[base_len:]
+        actions_taken.clear()
         try:
-            # One optional native tool-calling round.
-            with _ollama_chat(msgs, model=model, ctx_size=ctx_size, tools=ollama_tool_schemas(), timeout=60, url=ollama_url) as resp:
-                first = json.loads(resp.read().decode())
-            calls = ((first.get("message") or {}).get("tool_calls")) or []
-            if calls:
-                msgs.append(first["message"])
-                for call in calls[:3]:
-                    fn = (call.get("function") or {})
+            content = ""
+            for rnd in range(max(1, max_rounds) + 1):
+                offer = tools if rnd < max_rounds else None  # last round: force a final answer
+                with _ollama_chat(msgs, model=model, ctx_size=ctx_size, tools=offer, timeout=180, url=ollama_url) as resp:
+                    out = json.loads(resp.read().decode())
+                msg = out.get("message") or {}
+                calls = msg.get("tool_calls") or []
+                if not calls:
+                    content = str(msg.get("content") or "").strip()
+                    break
+                msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+                for call in calls[:4]:
+                    fn = call.get("function") or {}
                     name = str(fn.get("name") or "")
                     args = fn.get("arguments") or {}
-                    if name == "node_detail":
-                        out = run_tool_node({**ctx, "node_id": (args or {}).get("node_id")})
-                    else:
-                        out = run_tool(name, ctx)
-                    emit({"type": "tool", "name": name, "summary": out.splitlines()[0][:160] if out else ""})
-                    msgs.append({"role": "tool", "content": out, "tool_name": name})
-            else:
-                content = str(((first.get("message") or {}).get("content")) or "").strip()
-                if content:
-                    emit({"type": "delta", "text": content})
-                    return {"ok": True, "provider": f"ollama:{model}", "reply": content, "tools": list(results)}
-            # Stream the final grounded answer.
-            reply_parts: List[str] = []
-            with _ollama_chat(msgs, model=model, ctx_size=ctx_size, stream=True, timeout=120, url=ollama_url) as resp:
-                for raw in resp:
-                    if not raw.strip():
-                        continue
-                    chunk = json.loads(raw.decode())
-                    piece = ((chunk.get("message") or {}).get("content")) or ""
-                    if piece:
-                        reply_parts.append(piece)
-                        emit({"type": "delta", "text": piece})
-                    if chunk.get("done"):
-                        break
-            reply = "".join(reply_parts).strip()
-            if reply:
-                return {"ok": True, "provider": f"ollama:{model}", "reply": reply, "tools": list(results)}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    res_txt = _call_tool(name, args if isinstance(args, dict) else {})
+                    results.setdefault(name, res_txt)
+                    emit({"type": "tool", "name": name, "summary": res_txt.splitlines()[0][:160] if res_txt else ""})
+                    msgs.append({"role": "tool", "content": res_txt, "tool_name": name})
+            if content:
+                executed = any(a.get("status") in ("queued", "executed", "issued") for a in actions_taken)
+                if not executed and _FALSE_ACTION_RE.search(content):
+                    content += "\n(Note: no action was actually executed in this turn.)"
+                emit({"type": "delta", "text": content})
+                return {"ok": True, "provider": f"ollama:{model}", "reply": content, "tools": list(results),
+                        "actions": list(actions_taken)}
         except Exception:
             continue
 
@@ -486,7 +603,23 @@ def answer_question(
         f"• {tid}: {out.splitlines()[0] if out else 'n/a'}" for tid, out in results.items()
     )
     emit({"type": "delta", "text": reply})
-    return {"ok": True, "provider": "host_deterministic", "reply": reply, "tools": list(results)}
+    return {"ok": True, "provider": "host_deterministic", "reply": reply, "tools": list(results), "actions": list(actions_taken)}
+
+
+def summarize(text: str, *, instruction: str, models: Optional[Tuple[Tuple[str, int], ...]] = None,
+              ollama_url: str = "http://127.0.0.1:11434/api/chat") -> Optional[str]:
+    """One tool-less LLM pass (task-result interpretation, proactive digests). Returns None if no model answers."""
+    msgs = [{"role": "system", "content": instruction}, {"role": "user", "content": _clip(text, 6000)}]
+    for model, ctx_size in (models or DEFAULT_MODELS):
+        try:
+            with _ollama_chat(msgs, model=model, ctx_size=ctx_size, timeout=180, url=ollama_url, num_predict=400) as resp:
+                out = json.loads(resp.read().decode())
+            content = str(((out.get("message") or {}).get("content")) or "").strip()
+            if content:
+                return content
+        except Exception:
+            continue
+    return None
 
 
 def run_tool_node(ctx: Dict[str, Any]) -> str:

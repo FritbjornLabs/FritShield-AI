@@ -630,11 +630,15 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             id="generate_mobile_pair_code",
             title="Generate MobileMan Phone Pairing Key",
             category="Fleet",
-            description="Issue a single-use 10-minute MobileMan HTTPS (:8791) pairing key (mobile_operator or mobile_viewer) and print the Android setup URL & local CA fingerprint.",
+            description="Issue a single-use 10-minute MobileMan HTTPS (:8791) pairing key with scannable QR barcode & SSH prefill.",
             role="host",
             risk="privileged",
             requires_root=True,
-            params_schema={"role": "Optional role: mobile_operator (default) or mobile_viewer"},
+            params_schema={
+                "role": "Optional role: mobile_operator (default) or mobile_viewer",
+                "ssh_user": "Optional SSH login user (defaults to current desktop user)",
+                "ssh_key": "Optional SSH public key (string or path) to authorize upon pairing",
+            },
             examples=("generate mobile operator code", "pair phone", "mobileman pairing key"),
         ),
         SkillSpec(
@@ -926,8 +930,13 @@ class SkillExecutor:
                 m_role,
                 "--ttl",
                 "600",
+                "--qr",
                 "--start-if-inactive",
             ]
+            if params.get("ssh_user"):
+                argv.extend(["--ssh-user", str(params["ssh_user"]).strip()])
+            if params.get("ssh_key"):
+                argv.extend(["--ssh-key", str(params["ssh_key"]).strip()])
         elif spec.id == "dispatch_node_command":
             raw_target = _validate_node_id(params.get("node_id") or "*", allow_broadcast=True)
             cmd_name = str(params.get("cmd") or "").strip()
@@ -1212,6 +1221,17 @@ class SkillExecutor:
             "duration_ms": duration_ms,
             "output": output,
         }
+        if spec.id == "generate_mobile_pair_code" and rc == 0:
+            m_url = re.search(r"MobileMan HTTPS pair URL:\s*(\S+)", output)
+            if m_url:
+                try:
+                    from sentinel_modules.qr_code import render_svg_qr, render_terminal_qr
+                    p_url = m_url.group(1).strip()
+                    result["pair_url"] = p_url
+                    result["barcode_svg"] = render_svg_qr(p_url)
+                    result["barcode_terminal"] = render_terminal_qr(p_url)
+                except Exception:
+                    pass
         self.audit.append(
             "skill_executed",
             {
@@ -1423,7 +1443,17 @@ class SkillExecutor:
         if spec.id == "generate_pair_code" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
         if spec.id == "generate_mobile_pair_code" and self.hive_bus is not None:
-            return json.dumps({"sandbox": True, "role": params.get("role", "mobile_operator"), "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
+            code = self.hive_bus.issue_sandbox_pair_code()
+            p_url = f"https://127.0.0.1:8791/app/#pair={code}&fp=sandboxca000000&ssh_user=someone&ssh_host=127.0.0.1&ssh_port=22"
+            from sentinel_modules.qr_code import render_svg_qr, render_terminal_qr
+            return json.dumps({
+                "sandbox": True,
+                "role": params.get("role", "mobile_operator"),
+                "issued": code,
+                "pair_url": p_url,
+                "barcode_svg": render_svg_qr(p_url),
+                "barcode_terminal": render_terminal_qr(p_url),
+            }, indent=2)
         if spec.id == "pair_with_host" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "paired": self.hive_bus.redeem_sandbox_pair_code(params["pair_code"])}, indent=2)
         if spec.id == "dispatch_node_command" and self.hive_bus is not None:

@@ -909,6 +909,25 @@ async function renderDevice() {
   $('quiet-end').value = q.end || '07:00';
   $('tg-critical-bypass').checked = q.criticalBypass !== false;
   updateNotifButtons();
+
+  const sshCard = $('ssh-login-card');
+  if (sshCard) {
+    show(sshCard, paired());
+    if (paired()) {
+      const sshUser = S.cfg.ssh_user || 'someone';
+      const sshHost = S.cfg.host || location.hostname;
+      const sshPort = S.cfg.ssh_port || 22;
+      const sshRows = [
+        ['SSH command', `ssh ${sshUser}@${sshHost} -p ${sshPort}`],
+        ['authorized status', S.cfg.ssh_authorized || 'not configured'],
+      ];
+      const sshKv = $('ssh-login-info');
+      if (sshKv) {
+        sshKv.replaceChildren();
+        for (const [k, v] of sshRows) sshKv.append(h('div', { class: 'k', text: k }), h('div', { class: 'v', text: v }));
+      }
+    }
+  }
 }
 
 async function loadDevices() {
@@ -930,7 +949,15 @@ function parseHash() {
   const raw = (location.hash || '').replace(/^#/, '');
   if (!raw.includes('=')) return { tab: raw };
   const p = new URLSearchParams(raw);
-  return { pair: p.get('pair'), fp: p.get('fp'), tab: p.get('tab') };
+  return {
+    pair: p.get('pair'),
+    fp: p.get('fp'),
+    tab: p.get('tab'),
+    ssh_user: p.get('ssh_user'),
+    ssh_host: p.get('ssh_host'),
+    ssh_port: p.get('ssh_port'),
+    ssh_key: p.get('ssh_key'),
+  };
 }
 
 async function defaultDeviceId() {
@@ -968,9 +995,13 @@ async function onPair(e) {
       show(note, true);
       return;
     }
-    const res = await publicPost('/hive/v1/mobile/pair', {
+    const sshInput = $('inp-ssh-key');
+    const sshPubkey = sshInput ? sshInput.value.trim() : '';
+    const pairBody = {
       pair_code: code, device_id: deviceId, pubkey: key.pubkey, alg: key.alg, label, platform: platformName(),
-    });
+    };
+    if (sshPubkey) pairBody.ssh_pubkey = sshPubkey;
+    const res = await publicPost('/hive/v1/mobile/pair', pairBody);
     Object.assign(S.cfg, {
       device_id: res.device_id || deviceId,
       role: res.role || 'mobile_viewer',
@@ -980,6 +1011,7 @@ async function onPair(e) {
       paired_at: Date.now(),
       alg: key.alg,
       eventsNext: undefined,
+      ssh_authorized: res.ssh_authorized || (sshPubkey ? 'installed' : undefined),
     });
     saveCfg();
     S.authBroken = false;
@@ -1182,6 +1214,19 @@ function wire() {
   $('btn-install').addEventListener('click', onInstall);
   $('btn-update').addEventListener('click', applyUpdate);
   $('btn-auth-device').addEventListener('click', () => setTab('device'));
+  $('btn-save-ssh-key')?.addEventListener('click', async () => {
+    const val = $('inp-update-ssh-key').value.trim();
+    if (!val) { toast('Enter an OpenSSH public key.', 'bad'); return; }
+    try {
+      const res = await authedPost('/hive/v1/mobile/ssh_key', { ssh_pubkey: val });
+      S.cfg.ssh_authorized = res.status || 'installed';
+      saveCfg();
+      toast('SSH public key authorized on Host!', 'ok');
+      renderDevice();
+    } catch (err) {
+      toast(`Failed to authorize SSH key: ${errText(err)}`, 'bad');
+    }
+  });
   window.addEventListener('hashchange', () => {
     const hs = parseHash();
     if (hs.pair) { $('inp-code').value = hs.pair; S.pendingFp = hs.fp; setTab('device'); } else if (TABS.includes(hs.tab)) setTab(hs.tab);
@@ -1205,6 +1250,18 @@ async function boot() {
       note.className = 'note';
       note.textContent = `Expected Host CA fingerprint starts with ${normFp(hs.fp).slice(0, 16)} — verified automatically before pairing.`;
       show(note, true);
+    }
+  }
+  if (hs.ssh_user || hs.ssh_host || hs.ssh_key) {
+    show($('ssh-pair-section'), true);
+    if (hs.ssh_user) S.cfg.ssh_user = hs.ssh_user;
+    if (hs.ssh_port) S.cfg.ssh_port = hs.ssh_port;
+    if (hs.ssh_key && $('inp-ssh-key')) {
+      $('inp-ssh-key').value = decodeURIComponent(hs.ssh_key);
+    }
+    const hint = $('ssh-hint-note');
+    if (hint) {
+      hint.textContent = `SSH login prefilled: ssh ${hs.ssh_user || 'someone'}@${hs.ssh_host || location.hostname} -p ${hs.ssh_port || 22}`;
     }
   }
   if (!paired()) {

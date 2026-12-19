@@ -165,6 +165,14 @@ class UnityRuntime:
             "reply": str(res.get("reply") or res.get("error") or res.get("title") or "Done"),
             "output": raw_out[:4000],
         }
+        if res.get("barcode_svg"):
+            entry["barcode_svg"] = str(res.get("barcode_svg"))
+        elif isinstance(res.get("execution"), dict) and res["execution"].get("barcode_svg"):
+            entry["barcode_svg"] = str(res["execution"].get("barcode_svg"))
+        if res.get("pair_url"):
+            entry["pair_url"] = str(res.get("pair_url"))
+        elif isinstance(res.get("execution"), dict) and res["execution"].get("pair_url"):
+            entry["pair_url"] = str(res["execution"].get("pair_url"))
         with self._lock:
             self.stage_transcript.append(entry)
             if len(self.stage_transcript) > 40:

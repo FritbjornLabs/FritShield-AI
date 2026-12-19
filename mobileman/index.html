@@ -152,10 +152,26 @@
             <label for="inp-label">Label</label>
             <input id="inp-label" type="text" maxlength="64" placeholder="My phone" />
             <div id="pair-fp-note" class="note hidden"></div>
+            <div id="ssh-pair-section" class="mt hidden">
+              <label for="inp-ssh-key">Phone SSH Public Key (prefilled for host login)</label>
+              <textarea id="inp-ssh-key" rows="2" placeholder="ssh-ed25519 AAA... phone@termux" spellcheck="false" style="font-family:monospace;font-size:0.85rem;"></textarea>
+              <div id="ssh-hint-note" class="note muted" style="margin-top:0.25rem;"></div>
+            </div>
             <div class="btn-row mt">
               <button id="btn-pair" class="btn btn-emerald" type="submit">Pair &amp; connect</button>
             </div>
           </form>
+        </div>
+
+        <div class="card hidden" id="ssh-login-card">
+          <div class="kicker">SSH Access</div>
+          <h2>Host Terminal Login</h2>
+          <div id="ssh-login-info" class="kv"></div>
+          <div class="mt">
+            <label for="inp-update-ssh-key">Authorize Phone SSH Key on Host</label>
+            <textarea id="inp-update-ssh-key" rows="2" placeholder="ssh-ed25519 AAA... phone@termux" spellcheck="false" style="font-family:monospace;font-size:0.85rem;"></textarea>
+            <button id="btn-save-ssh-key" class="btn btn-sm btn-cyan mt" type="button">Authorize Key</button>
+          </div>
         </div>
 
         <div class="card" id="device-card">

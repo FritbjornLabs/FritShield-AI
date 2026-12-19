@@ -288,6 +288,67 @@ class TestMobileGateway(unittest.TestCase):
         self.assertEqual(body["message"]["from"], "someone@hud")
         self.assertEqual(oct(os.stat(os.path.join(self.tmp.name, "run", "hud_chat.token")).st_mode & 0o777), "0o640")
 
+    def test_node_proxy_chat_for_deterministic_laptop(self):
+        dev = self._pair(device_id="phone-det-tester")
+        self.hive.nodes["laptop-mute"] = {"node_id": "laptop-mute", "inference_mode": "deterministic_only"}
+        self._signed(dev, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": "@laptop-mute what is your status?"})
+        # Drive tick / service
+        self.gw.tick()
+        deadline = time.time() + 5
+        msgs = []
+        while time.time() < deadline:
+            _st, pb, _ = self._signed(dev, "GET", "/hive/v1/chat/poll?room=fleet&since=0&wait=1")
+            msgs = pb["messages"]
+            if any(m["from"] == "laptop-mute" and "via Host AI" in m.get("text", "") for m in msgs):
+                break
+            time.sleep(0.05)
+        self.assertTrue(any(m["from"] == "laptop-mute" and "via Host AI" in m.get("text", "") for m in msgs))
+
+    def test_chat_operator_approval_workflow(self):
+        dev = self._pair(device_id="phone-app-tester")
+        self.hive.nodes["laptop-target"] = {"node_id": "laptop-target", "inference_mode": "deterministic_only"}
+        # Request a destructive action via AI action handler to generate a confirmation
+        res = self.gw._handle_ai_request_action("lockdown", "laptop-target", "Anomalous traffic spike")
+        self.assertEqual(res["status"], "approval_required")
+        cid = res["confirm_id"]
+
+        # Operator denies first test confirm
+        deny_res = self.gw._check_chat_approval("admin", f"deny {cid}", "fleet")
+        self.assertIn("DENIED", deny_res)
+
+        # Generate a new confirm and approve it via chat post
+        res2 = self.gw._handle_ai_request_action("suite_update", "laptop-target", "Pull latest security patch")
+        cid2 = res2["confirm_id"]
+
+        st, post_res, _ = self._signed(dev, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": f"approve {cid2}"})
+        self.assertEqual(st, 200)
+        self.assertTrue(post_res["approval_executed"])
+
+    def test_mobile_pairing_with_ssh_prefill_and_auth_keys(self):
+        code = self.hive.create_pairing_code(ttl_sec=300, role="mobile_operator")
+        test_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFP65U7FtkYiAeFkPs3CfYx0OlTdAk6Un/WjZ1gyncya test@phone"
+        dev = _Device("phone-ssh", "Ed25519")
+        st, res, _ = self._req("POST", "/hive/v1/mobile/pair", {
+            "pair_code": code,
+            "device_id": "phone-ssh",
+            "pubkey": dev.pubkey,
+            "alg": "Ed25519",
+            "label": "SSH Phone",
+            "ssh_pubkey": test_key,
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(res["device_id"], "phone-ssh")
+        self.assertIn(res["ssh_authorized"], ("installed", "already_authorized"))
+
+    def test_qr_code_rendering_terminal_and_svg(self):
+        from sentinel_modules.qr_code import render_terminal_qr, render_svg_qr
+        url = "https://192.168.1.100:8791/app/#pair=FRIT-1234-5678&ssh_user=someone&ssh_host=192.168.1.100&ssh_port=22"
+        term = render_terminal_qr(url)
+        self.assertIn("█", term)
+        svg = render_svg_qr(url)
+        self.assertTrue(svg.startswith("<svg"))
+        self.assertTrue(svg.endswith("</svg>"))
+
 
 class TestChatFloorAndLanWatch(unittest.TestCase):
     def test_ai_hop_limit_prevents_loops(self):

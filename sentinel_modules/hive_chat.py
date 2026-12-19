@@ -31,7 +31,9 @@ from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 MAX_HOPS = 3
-TURN_TIMEOUT_SEC = 120.0
+TURN_TIMEOUT_SEC = 240.0  # CPU inference with several tool rounds can take a couple of minutes
+NODE_GRACE_SEC = 20.0  # a node AI that doesn't pick up its turn by then is answered for by the Host AI
+INBOX_FRESH_SEC = 300.0  # node AIs polling node_inbox within this window answer for themselves
 MAX_TEXT = 2000
 MAX_ROOM_MESSAGES = 500
 DEFAULT_ROOMS = ("fleet",)
@@ -51,6 +53,7 @@ class HiveChatRelay:
         relay_secret: Optional[str] = None,
         ai_nodes_provider: Optional[Callable[[], List[str]]] = None,
         on_message: Optional[Callable[[Dict[str, Any]], None]] = None,
+        delegate_provider: Optional[Callable[[str], bool]] = None,
     ) -> None:
         self.log_path = log_path
         self.host_name = host_name
@@ -66,6 +69,10 @@ class HiveChatRelay:
         self._floor: Dict[str, Dict[str, Any]] = {}
         self._seen: Dict[str, float] = {}  # participant -> last activity
         self._host_ai_handler: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[str]]] = None
+        # Host-side proxy for node AIs that cannot answer themselves (Tier-0 / no chat poller).
+        self._proxy_handler: Optional[Callable[[str, Dict[str, Any], List[Dict[str, Any]]], Optional[str]]] = None
+        self._delegate_provider = delegate_provider or (lambda _nid: False)
+        self._inbox_seen: Dict[str, float] = {}  # node_id -> last node_inbox poll
         self._load_log()
 
     # ------------------------------------------------------------ persistence
@@ -123,6 +130,31 @@ class HiveChatRelay:
         """`fn(message, recent_history) -> reply_text` runs in a worker thread when the Host AI gets the floor."""
         self._host_ai_handler = fn
 
+    def set_proxy_handler(self, fn: Callable[[str, Dict[str, Any], List[Dict[str, Any]]], Optional[str]]) -> None:
+        """`fn(node_id, message, recent_history) -> reply_text`: Host AI answering *on behalf of* a node AI."""
+        self._proxy_handler = fn
+
+    def _should_proxy(self, node_id: str, fl: Dict[str, Any], now: float) -> bool:
+        if self._proxy_handler is None or node_id == "host":
+            return False
+        if now - self._inbox_seen.get(node_id, 0.0) < INBOX_FRESH_SEC:
+            return False  # the node runs its own chat agent
+        try:
+            if self._delegate_provider(node_id):
+                return True  # e.g. Tier-0 deterministic_only node: no local LLM at all
+        except Exception:
+            pass
+        return now - float(fl.get("since") or now) >= NODE_GRACE_SEC
+
+    def service(self) -> None:
+        """Periodic hook (Host main loop): hands stalled node turns to the Host-side proxy."""
+        with self._lock:
+            rooms = list(self._floor)
+        for room in rooms:
+            with self._lock:
+                self._advance(room)
+            self._maybe_dispatch_host(room)
+
     def ai_participants(self) -> List[str]:
         nodes = sorted({n for n in self._ai_nodes_provider() if n})
         return ["host"] + [n for n in nodes if n != "host"]
@@ -158,7 +190,8 @@ class HiveChatRelay:
 
     # ---------------------------------------------------------------- post
     def post(self, *, room: str, sender: str, sender_type: str, text: str, auth: str,
-             in_reply_to: Optional[str] = None) -> Dict[str, Any]:
+             in_reply_to: Optional[str] = None, quiet: bool = False) -> Dict[str, Any]:
+        """`quiet=True` posts without addressing any AI (e.g. operator `approve <id>` replies)."""
         room = re.sub(r"[^a-z0-9_-]", "", str(room or "fleet").lower())[:32] or "fleet"
         text = str(text or "").replace("\r", "").strip()[:MAX_TEXT]
         if not text:
@@ -170,7 +203,7 @@ class HiveChatRelay:
             hop = 0
             if sender_type == "ai":
                 hop = int(fl.get("hop", 0)) + 1 if fl.get("holder") == sender else int(fl.get("hop", 0))
-            mentions = self._resolve_mentions(text, sender_type, room)
+            mentions = [] if quiet else self._resolve_mentions(text, sender_type, room)
             if sender_type == "ai":
                 mentions = [m for m in mentions if m != sender]
             self._seq += 1
@@ -238,28 +271,38 @@ class HiveChatRelay:
             return {"holder": fl.get("holder"), "queue": list(fl.get("queue") or []), "hop": fl.get("hop", 0)}
 
     def _maybe_dispatch_host(self, room: str) -> None:
+        now = time.time()
         with self._lock:
             fl = self._floor.get(room) or {}
-            if fl.get("holder") != "host" or fl.get("host_busy"):
+            holder = fl.get("holder")
+            if not holder or fl.get("host_busy"):
+                return
+            if holder == "host":
+                handler: Optional[Callable[..., Optional[str]]] = self._host_ai_handler
+                speaker, auth = "host", "host-relay"
+            elif self._should_proxy(holder, fl, now):
+                handler = self._proxy_handler
+                speaker, auth = holder, "host-proxy"
+            else:
                 return
             fl["host_busy"] = True
             history = list(self._rooms.get(room, []))[-12:]
-        trigger = history[-1] if history else {}
+        trigger = next((m for m in reversed(history) if m.get("from") != speaker), history[-1] if history else {})
 
         def _work() -> None:
             reply = None
             try:
-                if self._host_ai_handler:
-                    reply = self._host_ai_handler(trigger, history)
+                if handler is not None:
+                    reply = handler(trigger, history) if speaker == "host" else handler(speaker, trigger, history)
             except Exception as exc:
                 reply = f"(host AI error: {type(exc).__name__})"
             finally:
                 with self._lock:
                     (self._floor.get(room) or {})["host_busy"] = False
-            self.post(room=room, sender="host", sender_type="ai",
-                      text=reply or "(no answer)", auth="host-relay", in_reply_to=trigger.get("id"))
+            self.post(room=room, sender=speaker, sender_type="ai",
+                      text=reply or "(no answer)", auth=auth, in_reply_to=trigger.get("id"))
 
-        threading.Thread(target=_work, daemon=True, name="hive-chat-host-ai").start()
+        threading.Thread(target=_work, daemon=True, name=f"hive-chat-ai-{speaker}"[:15]).start()
 
     # ---------------------------------------------------------------- read
     def poll(self, room: str = "fleet", since: int = 0, wait: float = 0.0, viewer: Optional[str] = None) -> Dict[str, Any]:
@@ -284,6 +327,7 @@ class HiveChatRelay:
         """Messages a node AI must answer: rooms where it holds the floor (plus recent context)."""
         with self._lock:
             self._seen[participant_id("ai", node_id)] = time.time()
+            self._inbox_seen[node_id] = time.time()
             out = []
             for room, msgs in self._rooms.items():
                 self._advance(room)
