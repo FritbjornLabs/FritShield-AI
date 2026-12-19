@@ -837,9 +837,18 @@
               .slice(0, 3)
               .map(
                 (it, i) => `
-              <div class="node-row">
-                <span>#${esc(it.index ?? (i + 1))} ${esc(it.anomaly || it.title || it.root_cause || it.code || it.component || "Advice Item")}</span>
-                <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk || "review")}</span>
+              <div class="node-row" style="flex-direction: column; align-items: flex-start; gap: 0.35rem; padding: 0.5rem; background: var(--bg-hover); border-radius: 4px; margin-bottom: 0.5rem;">
+                <div style="display: flex; justify-content: space-between; width: 100%;">
+                  <strong>#${esc(it.index ?? (i + 1))} ${esc(it.component || "Unknown Target")}</strong>
+                  <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk_level || "review").toUpperCase()}</span>
+                </div>
+                <div class="muted" style="font-size: 0.85em; display: flex; gap: 0.5rem;">
+                  <span><strong>Risk:</strong> <span style="color: var(--${String(it.risk_level).toLowerCase() === 'high' ? 'red' : String(it.risk_level).toLowerCase() === 'medium' ? 'gold' : 'cyan'})">${esc(it.risk_level || 'Unknown')}</span></span>
+                  <span><strong>Verdict:</strong> ${esc(it.verdict || 'Unknown')}</span>
+                </div>
+                <div style="font-size: 0.9em; margin-top: 0.15rem; line-height: 1.35;">
+                  ${esc(it.root_cause || it.description || it.title || "No detailed root cause available.")}
+                </div>
               </div>`
               )
               .join("")}
