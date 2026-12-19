@@ -618,6 +618,63 @@ class FritnetHiveServer:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unsupported mobile action: {action}"})
                     return
 
+                if self.path == "/hive/v1/mobile/ask":
+                    caller = self._auth_mobile_header()
+                    if not caller:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
+                        return
+                    prompt = str(body.get("prompt") or "").strip()[:1500]
+                    if not prompt:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "empty_prompt"})
+                        return
+                    snap = hive.build_hud_snapshot()
+                    online_cnt = int(snap.get("node_count") or 0)
+                    reg_nodes = snap.get("registered_nodes") or []
+                    node_summary = ", ".join(
+                        f"{n.get('node_id')}({'online' if n.get('online') else 'offline'}:{n.get('posture')})"
+                        for n in reg_nodes[:12]
+                    ) or "none"
+                    sys_msg = (
+                        f"You are the FritShield Host AI assistant on '{snap.get('host', 'host')}'. "
+                        f"Host posture: {(snap.get('posture') or {}).get('host_posture', 'NORMAL')}, "
+                        f"rule_version: {snap.get('rule_version', 0)}, online_nodes: {online_cnt}, "
+                        f"registered_nodes: [{node_summary}]. "
+                        "Answer the operator's question concisely using only verified facts."
+                    )
+                    reply = ""
+                    provider = "host_deterministic"
+                    try:
+                        req = urllib.request.Request(
+                            "http://127.0.0.1:11434/api/chat",
+                            data=json.dumps({
+                                "model": "gemma4-fast",
+                                "stream": False,
+                                "messages": [
+                                    {"role": "system", "content": sys_msg},
+                                    {"role": "user", "content": prompt},
+                                ],
+                                "options": {"num_predict": 384, "temperature": 0.2},
+                            }).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=30) as resp:
+                            odata = json.loads(resp.read().decode("utf-8"))
+                            content = str(((odata.get("message") or {}).get("content")) or "").strip()
+                            if content:
+                                reply = content
+                                provider = "ollama:gemma4-fast"
+                    except Exception:
+                        pass
+                    if not reply:
+                        reply = (
+                            f"Host '{snap.get('host', 'host')}' is {(snap.get('posture') or {}).get('host_posture', 'NORMAL')} "
+                            f"(rule v{snap.get('rule_version', 0)}). "
+                            f"Online nodes: {online_cnt}/{len(reg_nodes)} [{node_summary}]."
+                        )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "provider": provider, "reply": reply})
+                    return
+
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
         class _ReusableHTTPServer(ThreadingHTTPServer):
