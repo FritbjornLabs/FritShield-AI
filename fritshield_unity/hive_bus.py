@@ -125,20 +125,26 @@ class HubAndSpokeHiveBus:
                     rnid = str(rn["node_id"])
                     if rnid in online_ids:
                         continue
+                    rn_kind = str(rn.get("kind") or "node")
+                    rn_online = bool(rn.get("online"))
+                    rn_posture = str(rn.get("posture") or ("MOBILE" if (rn_kind == "mobile" and rn_online) else "OFFLINE"))
+                    rn_last = float(rn.get("last_seen_epoch") or 0.0)
+                    rn_ver = str(rn.get("software_version") or rn.get("version") or ("mobile" if rn_kind == "mobile" else "paired"))
                     nodes.append(
                         {
                             "node_id": rnid,
-                            "online": False,
+                            "kind": rn_kind,
+                            "online": rn_online,
                             "hardware_tier": 0,
-                            "ai_mode": "registered_offline",
-                            "posture": "OFFLINE",
+                            "ai_mode": f"mobile_{rn.get('role') or 'device'}" if rn_kind == "mobile" else ("registered_online" if rn_online else "registered_offline"),
+                            "posture": rn_posture,
                             "attestation_score": 0.0,
-                            "auditd": "offline",
-                            "c2_poll_ok": False,
+                            "auditd": "mobile" if rn_kind == "mobile" else ("active" if rn_online else "offline"),
+                            "c2_poll_ok": rn_online,
                             "ed25519_pinned": True,
-                            "version": "paired",
-                            "last_seen_epoch": 0.0,
-                            "source": "live_hive_registered",
+                            "version": rn_ver,
+                            "last_seen_epoch": rn_last,
+                            "source": "live_hive_mobile" if rn_kind == "mobile" else "live_hive_registered",
                         }
                     )
 
