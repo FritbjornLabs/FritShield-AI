@@ -643,29 +643,36 @@ class FritnetHiveServer:
                     )
                     reply = ""
                     provider = "host_deterministic"
-                    try:
-                        req = urllib.request.Request(
-                            "http://127.0.0.1:11434/api/chat",
-                            data=json.dumps({
-                                "model": "gemma4-fast",
-                                "stream": False,
-                                "messages": [
-                                    {"role": "system", "content": sys_msg},
-                                    {"role": "user", "content": prompt},
-                                ],
-                                "options": {"num_predict": 384, "temperature": 0.2},
-                            }).encode("utf-8"),
-                            headers={"Content-Type": "application/json"},
-                            method="POST",
-                        )
-                        with urllib.request.urlopen(req, timeout=30) as resp:
-                            odata = json.loads(resp.read().decode("utf-8"))
-                            content = str(((odata.get("message") or {}).get("content")) or "").strip()
-                            if content:
-                                reply = content
-                                provider = "ollama:gemma4-fast"
-                    except Exception:
-                        pass
+                    raw_hist = body.get("history") if isinstance(body.get("history"), list) else []
+                    chat_msgs = [{"role": "system", "content": sys_msg}]
+                    for h in raw_hist[-6:]:
+                        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and str(h.get("content") or "").strip():
+                            chat_msgs.append({"role": h["role"], "content": str(h["content"])[:800]})
+                    chat_msgs.append({"role": "user", "content": prompt})
+                    for model_name, ctx_size in (("gemma4:e2b", 4096), ("gemma4-fast", 8192)):
+                        try:
+                            req = urllib.request.Request(
+                                "http://127.0.0.1:11434/api/chat",
+                                data=json.dumps({
+                                    "model": model_name,
+                                    "stream": False,
+                                    "think": False,
+                                    "keep_alive": "10m",
+                                    "messages": chat_msgs,
+                                    "options": {"num_ctx": ctx_size, "num_predict": 384, "temperature": 0.3},
+                                }).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with urllib.request.urlopen(req, timeout=60) as resp:
+                                odata = json.loads(resp.read().decode("utf-8"))
+                                content = str(((odata.get("message") or {}).get("content")) or "").strip()
+                                if content:
+                                    reply = content
+                                    provider = f"ollama:{model_name}"
+                                    break
+                        except Exception:
+                            continue
                     if not reply:
                         reply = (
                             f"Host '{snap.get('host', 'host')}' is {(snap.get('posture') or {}).get('host_posture', 'NORMAL')} "
