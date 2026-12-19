@@ -723,6 +723,21 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             requires_root=True,
             examples=("run post-install doctor fix",),
         ),
+        SkillSpec(
+            id="bashcraft_exec",
+            title="BashCraft: Execute Managed CLI Command",
+            category="IT Carrier",
+            description="Run an IT support CLI command through the BashCraft carrier with mandatory Host operator approval.",
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={
+                "cmd": "CLI shell command string to execute",
+                "source_node": "Originating node or mobile device ID (default: local)",
+                "reason": "Purpose of the CLI command",
+            },
+            examples=("run suite update", "bashcraft_exec"),
+        ),
         # --- NODE-ONLY SKILLS (only exposed on Workstation/Node packages) ---
         SkillSpec(
             id="discover_host",
@@ -1042,6 +1057,17 @@ class SkillExecutor:
             ]
         elif spec.id == "post_install_doctor_fix":
             argv = ["pkexec", "/usr/bin/bash", _resolve_script_path("scripts/post-install-check.sh"), "--fix"]
+        elif spec.id == "bashcraft_exec":
+            clean_cmd = str(params.get("cmd") or "").strip()
+            if not clean_cmd:
+                raise SkillSecurityError("Command string cannot be empty")
+            for pattern in (";rm -rf /", "mkfs", "> /dev/sd", "dd if="):
+                if pattern in clean_cmd.lower():
+                    raise SkillSecurityError(f"Command contains disallowed pattern {pattern!r}")
+            clean["cmd"] = clean_cmd
+            clean["source_node"] = str(params.get("source_node") or "local")
+            clean["reason"] = str(params.get("reason") or "IT support task")
+            argv = ["pkexec", "/bin/bash", "-c", clean_cmd]
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
@@ -1473,6 +1499,14 @@ class SkillExecutor:
                 {"sandbox": True, "revoked": self.hive_bus.revoke_sandbox_node(params["node_id"])},
                 indent=2,
             )
+        if spec.id == "bashcraft_exec":
+            return json.dumps({
+                "sandbox": True,
+                "skill": "bashcraft_exec",
+                "command": params.get("cmd"),
+                "source_node": params.get("source_node", "local"),
+                "status": "simulated_success",
+            }, indent=2)
         return (
             f"[SANDBOX DRY-RUN APPROVED] Would execute: {' '.join(argv)}\n"
             f"No live system files, firewall rules, or daemons were modified."
