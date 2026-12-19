@@ -105,6 +105,7 @@ class HubAndSpokeHiveBus:
                     nodes.append(
                         {
                             "node_id": str(n["node_id"]),
+                            "online": True,
                             "hardware_tier": n.get("hardware_tier", 0),
                             "ai_mode": str(n.get("inference_mode") or "deterministic_only"),
                             "posture": str(n.get("posture") or "NORMAL"),
@@ -115,6 +116,29 @@ class HubAndSpokeHiveBus:
                             "version": str(n.get("software_version") or n.get("version") or "live"),
                             "last_seen_epoch": float(n.get("last_seen_epoch") or now),
                             "source": "live_hive_bridge",
+                        }
+                    )
+                online_ids = {n["node_id"] for n in nodes}
+                for rn in live.get("registered_nodes") or []:
+                    if not isinstance(rn, dict) or not rn.get("node_id"):
+                        continue
+                    rnid = str(rn["node_id"])
+                    if rnid in online_ids:
+                        continue
+                    nodes.append(
+                        {
+                            "node_id": rnid,
+                            "online": False,
+                            "hardware_tier": 0,
+                            "ai_mode": "registered_offline",
+                            "posture": "OFFLINE",
+                            "attestation_score": 0.0,
+                            "auditd": "offline",
+                            "c2_poll_ok": False,
+                            "ed25519_pinned": True,
+                            "version": "paired",
+                            "last_seen_epoch": 0.0,
+                            "source": "live_hive_registered",
                         }
                     )
 

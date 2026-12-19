@@ -288,8 +288,25 @@ class FritnetHiveServer:
             def _send_cors_headers(self) -> None:
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Fritnet-Token")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Fritnet-Token, X-Fritnet-Node")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def _auth_mobile_header(self) -> Optional[str]:
+                raw_nid = (self.headers.get("X-Fritnet-Node") or "").strip()
+                raw_tok = (self.headers.get("X-Fritnet-Token") or "").strip()
+                if not raw_nid or not raw_tok:
+                    return None
+                try:
+                    nid = sanitize_node_id(raw_nid)
+                except ValueError:
+                    return None
+                cands = hive._get_candidate_node_tokens(nid)
+                if not cands:
+                    return None
+                import hmac as _hmac
+                if any(_hmac.compare_digest(raw_tok, tok) for tok in cands):
+                    return nid
+                return None
 
             def do_OPTIONS(self) -> None:
                 self.send_response(HTTPStatus.NO_CONTENT)
@@ -336,6 +353,14 @@ class FritnetHiveServer:
                             "rule_version": hive.rule_version,
                         },
                     )
+                    return
+                if self.path == "/hive/v1/mobile/status":
+                    nid = self._auth_mobile_header()
+                    if not nid:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
+                        return
+                    snap = hive.build_hud_snapshot()
+                    self._send_json(HTTPStatus.OK, {"ok": True, "caller": nid, **snap})
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
@@ -534,6 +559,63 @@ class FritnetHiveServer:
                     else:
                         status = HTTPStatus.BAD_REQUEST
                     self._send_json(status, res)
+                    return
+
+                if self.path == "/hive/v1/mobile/command":
+                    caller = self._auth_mobile_header()
+                    if not caller:
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
+                        return
+                    action = str(body.get("action") or "").strip().lower()
+                    target = str(body.get("target_node") or "*").strip()
+                    if action == "heartbeat":
+                        now_ep = round(time.time(), 3)
+                        with hive._state_lock:
+                            hive.nodes[caller] = {
+                                "node_id": caller,
+                                "hostname": str(body.get("hostname") or caller)[:64],
+                                "last_seen_epoch": now_ep,
+                                "attestation_score": 100.0,
+                                "inference_mode": "mobile_companion",
+                                "hardware_tier": 0,
+                                "active_model": None,
+                                "software_version": str(body.get("version") or "mobileman-0.2")[:32],
+                                "posture": "NORMAL",
+                                "resource_metrics": {
+                                    "cpu_percent": float(body.get("cpu_percent") or 0.0),
+                                    "ram_percent": float(body.get("ram_percent") or 0.0),
+                                    "mem_available_mb": float(body.get("mem_available_mb") or 0.0),
+                                },
+                            }
+                        hive.export_hud_snapshot()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "action": "heartbeat", "node_id": caller, "snapshot": hive.build_hud_snapshot()})
+                        return
+                    if action in ("endpoint_check", "clam_scan", "suite_update"):
+                        targets = list(hive.nodes.keys()) if target == "*" else [target]
+                        if not targets:
+                            self._send_json(HTTPStatus.OK, {"ok": True, "action": action, "queued": 0, "message": "No online nodes currently active to receive task."})
+                            return
+                        payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if action == "clam_scan" else {}
+                        queued = 0
+                        for tnid in targets:
+                            try:
+                                tid = hive.queue_node_task(tnid, action, payload)
+                                if tid:
+                                    queued += 1
+                            except Exception:
+                                pass
+                        hive.export_hud_snapshot()
+                        self._send_json(HTTPStatus.OK, {"ok": True, "action": action, "target_node": target, "queued": queued})
+                        return
+                    if action == "attest":
+                        try:
+                            res = hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
+                            hive.export_hud_snapshot()
+                            self._send_json(HTTPStatus.OK, {"ok": True, "action": "attest", "target_node": target, "result": res})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unsupported mobile action: {action}"})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
