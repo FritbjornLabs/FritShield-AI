@@ -556,7 +556,22 @@ class UnityTelemetryCollector:
         }
 
         bridge_status = bridge.get("status") if isinstance(bridge, dict) and isinstance(bridge.get("status"), dict) else {}
-        live_advice = bridge.get("advice") if isinstance(bridge, dict) and isinstance(bridge.get("advice"), list) else []
+        raw_advice = bridge.get("advice") if isinstance(bridge, dict) and isinstance(bridge.get("advice"), list) else []
+        live_advice = []
+        for a in raw_advice:
+            anom = a.get("anomaly") or {}
+            adv = a.get("advice") or {}
+            live_advice.append({
+                "index": a.get("index"),
+                "status": a.get("status", "unknown"),
+                "timestamp": a.get("timestamp", ""),
+                "component": anom.get("component", "Unknown Target"),
+                "description": anom.get("description", ""),
+                "risk_level": str(adv.get("risk_level", "unknown")).upper(),
+                "verdict": adv.get("verdict", ""),
+                "root_cause": adv.get("root_cause", ""),
+                "title": f"[{str(adv.get('risk_level', 'unknown')).upper()}] {anom.get('component', 'Unknown')} - {adv.get('root_cause', '')}"
+            })
         bridge_ledger = bridge.get("ledger") if isinstance(bridge, dict) and isinstance(bridge.get("ledger"), dict) else None
         bridge_gaps = bridge.get("knowledge_gaps") if isinstance(bridge, dict) and isinstance(bridge.get("knowledge_gaps"), dict) else None
 
