@@ -688,6 +688,17 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             examples=("purge ai context on workstation-tier2-sandbox",),
         ),
         SkillSpec(
+            id="revoke_hive_node",
+            title="Revoke Paired Node & Token",
+            category="Fleet C2",
+            description="Revoke a paired node's authentication token and evict it from the Host Hive.",
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={"node_id": "Target node ID to revoke (e.g. laptop-02)"},
+            examples=("revoke node laptop-02",),
+        ),
+        SkillSpec(
             id="post_install_doctor_fix",
             title="Run Post-Install Doctor (--fix)",
             category="Security",
@@ -980,6 +991,18 @@ class SkillExecutor:
                         "preserve_forensics": True,
                     }
                 ),
+            ]
+        elif spec.id == "revoke_hive_node":
+            raw_target = _validate_node_id(params.get("node_id"), allow_broadcast=False)
+            clean["node_id"] = raw_target
+            target_node = raw_target
+            argv = [
+                "pkexec",
+                "/usr/bin/python3",
+                "/opt/sentinel-healer/fritnet_hive.py",
+                "revoke-node",
+                "--node",
+                raw_target,
             ]
         elif spec.id == "post_install_doctor_fix":
             argv = ["pkexec", "/usr/bin/bash", _resolve_script_path("scripts/post-install-check.sh"), "--fix"]
@@ -1384,6 +1407,11 @@ class SkillExecutor:
         if spec.id in ("c2_attest_node", "c2_rotate_keys", "c2_purge_context") and self.hive_bus is not None:
             return json.dumps(
                 {"sandbox": True, "c2_directive": self.hive_bus.dispatch_hub_command(params["node_id"], spec.id)},
+                indent=2,
+            )
+        if spec.id == "revoke_hive_node" and self.hive_bus is not None:
+            return json.dumps(
+                {"sandbox": True, "revoked": self.hive_bus.revoke_sandbox_node(params["node_id"])},
                 indent=2,
             )
         return (

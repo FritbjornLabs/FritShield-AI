@@ -510,6 +510,9 @@ class UnityAIRouter:
             return {"intent": "run_skill", "skill_id": "c2_attest_node", "params": {"node_id": "*"}}
         if "purge" in low and "context" in low:
             return {"intent": "run_skill", "skill_id": "c2_purge_context", "params": {"node_id": "*"}}
+        m_rev = re.search(r"\b(?:revoke|remove|delete|unpair)\s+(?:node\s+|key\s+(?:for\s+)?)?([A-Za-z0-9._-]+)", text, re.I)
+        if m_rev and ("node" in low or "fleet" in low or "key" in low or m_rev.group(1) not in ("file", "cache", "context")):
+            return {"intent": "run_skill", "skill_id": "revoke_hive_node", "params": {"node_id": m_rev.group(1)}}
 
         for cmd in ALLOWED_NODE_C2_ACTIONS:
             if cmd in low or (cmd == "suite_update" and "push update" in low):

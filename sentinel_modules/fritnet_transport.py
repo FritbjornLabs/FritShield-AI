@@ -615,6 +615,19 @@ class FritnetHiveServer:
                         except Exception as exc:
                             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                         return
+                    if action == "revoke_node":
+                        if not target or target == "*":
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Specify a single node_id to revoke."})
+                            return
+                        if target == caller:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Refusing to revoke the active caller session itself."})
+                            return
+                        try:
+                            res = hive.revoke_node(target)
+                            self._send_json(HTTPStatus.OK, {"ok": True, "action": "revoke_node", "target_node": target, "result": res, "snapshot": hive.build_hud_snapshot()})
+                        except Exception as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unsupported mobile action: {action}"})
                     return
 
@@ -679,7 +692,27 @@ class FritnetHiveServer:
                             f"(rule v{snap.get('rule_version', 0)}). "
                             f"Online nodes: {online_cnt}/{len(reg_nodes)} [{node_summary}]."
                         )
-                    self._send_json(HTTPStatus.OK, {"ok": True, "provider": provider, "reply": reply})
+                    suggested_action = None
+                    low_p = prompt.lower()
+                    m_rev = re.search(r"\b(?:revoke|remove|delete|unpair)\s+(?:node\s+|key\s+(?:for\s+)?)?([A-Za-z0-9._-]+)", low_p)
+                    if m_rev:
+                        cand_node = m_rev.group(1)
+                        matched = next((n.get("node_id") for n in reg_nodes if str(n.get("node_id", "")).lower() == cand_node), None)
+                        target_nid = matched or cand_node
+                        suggested_action = {
+                            "action": "revoke_node",
+                            "target_node": target_nid,
+                            "label": f"Approve & Revoke {target_nid}",
+                        }
+                        if not reply or "cannot" in reply.lower() or "don't have" in reply.lower():
+                            reply = (
+                                f"Ready to revoke node '{target_nid}' (removes its token from /etc/sentinel-healer/hive_tokens/ "
+                                f"and evicts it from the Host Hive). Tap '{suggested_action['label']}' below to confirm."
+                            )
+                    resp_obj: Dict[str, Any] = {"ok": True, "provider": provider, "reply": reply}
+                    if suggested_action is not None:
+                        resp_obj["suggested_action"] = suggested_action
+                    self._send_json(HTTPStatus.OK, resp_obj)
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

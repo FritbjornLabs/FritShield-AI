@@ -181,6 +181,17 @@ class HubAndSpokeHiveBus:
             "available_nodes": [n["node_id"] for n in snap["nodes"]],
         }
 
+    def revoke_sandbox_node(self, node_id: str) -> Dict[str, Any]:
+        with self._lock:
+            removed = self._sandbox_nodes.pop(node_id, None) is not None
+            self._record_message(
+                sender="host-hub",
+                recipient=node_id,
+                kind="node_revoked",
+                summary=f"Revoked node '{node_id}' in sandbox hub.",
+            )
+            return {"ok": True, "node_id": node_id, "removed": removed}
+
     def issue_sandbox_pair_code(self, ttl_sec: int = 600) -> Dict[str, Any]:
         with self._lock:
             now = time.time()
