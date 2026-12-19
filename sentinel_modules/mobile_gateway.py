@@ -50,10 +50,10 @@ ONLINE_WINDOW_SEC = 180
 PHONE_SILENT_SEC = 900
 MAX_BODY = 64 * 1024
 ROLE_RANK = {"mobile_viewer": 1, "mobile_operator": 2}
-DESTRUCTIVE_ACTIONS = {"suite_update", "lockdown", "revoke_node"}
+DESTRUCTIVE_ACTIONS = {"suite_update", "lockdown", "revoke_node", "bashcraft_exec"}
 NODE_TASK_ACTIONS = {"endpoint_check": "endpoint_check", "clam_scan": "clam_scan",
                      "suite_update": "suite_update", "lockdown": "reapply_tier"}
-ALL_ACTIONS = set(NODE_TASK_ACTIONS) | {"attest", "revoke_node"}
+ALL_ACTIONS = set(NODE_TASK_ACTIONS) | {"attest", "revoke_node", "bashcraft_exec"}
 
 _CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -540,6 +540,13 @@ class MobileGateway:
             elif action == "lockdown":
                 for nid in targets:
                     self.hive.issue_c2_directive(nid, "ENFORCE_CONTAINMENT", {})
+            elif action == "bashcraft_exec":
+                cmd = str(pending.get("cmd") or pending.get("reason") or "").strip()
+                proc = subprocess.run(["pkexec", "/bin/bash", "-c", cmd], capture_output=True, text=True, timeout=120)
+                out = (proc.stdout or "").strip()
+                if proc.stderr and proc.stderr.strip():
+                    out += "\n" + proc.stderr.strip()
+                return f"BashCraft command '{cmd}' executed by '{sender}' with rc={proc.returncode}: {out[:300]}"
             self.hive._record_ledger("operator_action_approved", "warning", f"OPERATOR_APPROVED_{action.upper()}",
                                      f"Operator '{sender}' approved {action} on {target} (id: {cid})",
                                      {"operator": sender, "action": action, "target_node": target, "cid": cid})
@@ -927,8 +934,9 @@ class MobileGateway:
                         "revoke_node": f"Revoke '{target}': delete its credentials and evict it from the Hive. It must re-pair to return.",
                         "suite_update": f"Pull-only FritShield update on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
                         "lockdown": f"Re-apply security tier (lockdown) on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
+                        "bashcraft_exec": f"BashCraft CLI command '{data.get('cmd')}' from '{did}' (requires pkexec password).",
                     }[action]
-                    self._confirms[cid] = {"device": did, "action": action, "target": target, "exp": now + CONFIRM_TTL_SEC}
+                    self._confirms[cid] = {"device": did, "action": action, "target": target, "exp": now + CONFIRM_TTL_SEC, "cmd": data.get("cmd")}
                     self._json(h, HTTPStatus.ACCEPTED, {"ok": False, "confirm_required": True, "confirm_id": cid,
                                                         "expires_in": CONFIRM_TTL_SEC, "summary": summary})
                     return
@@ -939,6 +947,10 @@ class MobileGateway:
                 result: Any = self.hive.revoke_node(target)
             elif action == "attest":
                 result = self.hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
+            elif action == "bashcraft_exec":
+                cmd = str(data.get("cmd") or "").strip()
+                proc = subprocess.run(["pkexec", "/bin/bash", "-c", cmd], capture_output=True, text=True, timeout=120)
+                result = {"returncode": proc.returncode, "output": (proc.stdout or "").strip()[:500]}
             else:
                 ttype = NODE_TASK_ACTIONS[action]
                 payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if ttype == "clam_scan" else {}
