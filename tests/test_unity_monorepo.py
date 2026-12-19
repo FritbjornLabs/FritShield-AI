@@ -273,6 +273,17 @@ class TestUnityMonorepo(unittest.TestCase):
 
         hive_cli = (repo_root / "fritnet_hive.py").read_text(encoding="utf-8")
         self.assertIn("Host Hive Endpoint: http://{lan_ip}:{hive_port}", hive_cli)
+        self.assertIn("revoke-node", hive_cli)
+
+        # 5. revoke_hive_node skill, CLI command, and AI intent
+        rt_rev = UnityRuntime(role="host", state_dir=self.root / "unity_rev", sandbox_mode=True)
+        rev_spec = rt_rev.executor.get_skill("revoke_hive_node")
+        rev_argv, rev_clean, _ = rt_rev.executor.build_argv(rev_spec, {"node_id": "laptop-02"})
+        self.assertEqual(rev_clean["node_id"], "laptop-02")
+        self.assertEqual(rev_argv[-3:], ["revoke-node", "--node", "laptop-02"])
+        rev_cli = rt_rev.cli_engine.execute("fleet revoke laptop-02")
+        self.assertTrue(rev_cli["ok"])
+        self.assertEqual(rev_cli["intent"], "approval_required")
 
 
 if __name__ == "__main__":
