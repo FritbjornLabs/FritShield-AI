@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#10b981">
+<title>FritShield MobileMan — Setup</title>
+<style>
+  :root { --bg:#030712; --panel:#0f172a; --border:#1e293b; --em:#10b981; --em2:#34d399; --text:#f1f5f9; --muted:#94a3b8; --gold:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; line-height:1.5; }
+  main { max-width:640px; margin:0 auto; padding:1.2rem 1rem 3rem; }
+  h1 { color:var(--em2); font-size:1.3rem; margin:0 0 .2rem; }
+  .sub { color:var(--muted); font-size:.85rem; margin:0 0 1.2rem; }
+  .step { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:1rem; margin-bottom:.9rem; }
+  .step h2 { font-size:1rem; margin:0 0 .5rem; display:flex; gap:.5rem; align-items:center; }
+  .n { display:inline-flex; width:1.6rem; height:1.6rem; border-radius:50%; background:rgba(16,185,129,.15); border:1px solid rgba(16,185,129,.45); color:var(--em2); align-items:center; justify-content:center; font-size:.85rem; font-weight:700; flex:none; }
+  p, li { font-size:.88rem; color:#cbd5e1; }
+  ol { padding-left:1.2rem; margin:.4rem 0; }
+  b { color:var(--text); }
+  .plat { font-family:ui-monospace,monospace; font-size:.72rem; color:var(--em2); text-transform:uppercase; letter-spacing:.05em; margin-top:.7rem; }
+  .fp { font-family:ui-monospace,monospace; font-size:.8rem; background:#020617; border:1px solid var(--border); border-radius:8px; padding:.6rem; color:#6ee7b7; word-break:break-all; }
+  .btn { display:inline-block; text-decoration:none; font-weight:700; border-radius:9px; padding:.7rem 1rem; font-size:.92rem; margin:.3rem .4rem .3rem 0; }
+  .btn-em { background:var(--em); color:#022c22; }
+  .btn-out { background:rgba(16,185,129,.12); border:1px solid rgba(16,185,129,.4); color:#6ee7b7; }
+  .warn { font-size:.8rem; color:#fde68a; border-left:3px solid var(--gold); padding-left:.6rem; margin-top:.6rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>FritShield MobileMan</h1>
+  <p class="sub">Set up your phone to talk securely to this Host over your local network. Takes about a minute.</p>
+
+  <section class="step">
+    <h2><span class="n">1</span>Download the FritShield Local CA</h2>
+    <p>This certificate lets your phone verify the Host's HTTPS connection. It never leaves your LAN.</p>
+    <a class="btn btn-out" href="/mobileman/ca.crt" download="fritshield-local-ca.crt">Download for Android</a>
+    <a class="btn btn-out" href="/mobileman/ca.crt">Download for iPhone / iPad</a>
+    <p class="warn">iPhone/iPad: open this page in <b>Safari</b> so the profile can be installed.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">2</span>Check the fingerprint</h2>
+    <p>The SHA-256 fingerprint shown during installation must match exactly:</p>
+    <div class="fp">{{CA_FINGERPRINT}}</div>
+    <p class="warn">If it does not match, stop — someone may be intercepting your network.</p>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">3</span>Install &amp; trust the certificate</h2>
+    <div class="plat">Android</div>
+    <ol>
+      <li>Open <b>Settings → Security → Encryption &amp; credentials</b>.</li>
+      <li>Tap <b>Install a certificate → CA certificate</b> and accept the warning.</li>
+      <li>Pick the downloaded <b>fritshield-local-ca.crt</b>.</li>
+    </ol>
+    <div class="plat">iOS / iPadOS</div>
+    <ol>
+      <li>Tap <b>Allow</b> to download the profile, then open <b>Settings → General → VPN &amp; Device Management</b>.</li>
+      <li>Select the FritShield profile and tap <b>Install</b>.</li>
+      <li>Go to <b>Settings → General → About → Certificate Trust Settings</b> and <b>enable full trust</b> for the FritShield Local CA.</li>
+    </ol>
+  </section>
+
+  <section class="step">
+    <h2><span class="n">4</span>Open MobileMan &amp; pair</h2>
+    <p>Open the secure app, then add it to your home screen (Chrome menu → <b>Install app</b>, or Safari Share → <b>Add to Home Screen</b>). Enter the pairing code from your Host.</p>
+    <a class="btn btn-em" href="https://{{HOST}}:8791/app/">Open MobileMan (HTTPS)</a>
+  </section>
+</main>
+</body>
+</html>

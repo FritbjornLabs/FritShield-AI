@@ -62,6 +62,8 @@ from sentinel_modules.fritnet_transport import (
 )
 from sentinel_modules.hive_protocol import DEFAULT_NODE_TOKEN_DIR, sanitize_node_id
 from sentinel_modules.ledger import ForensicLedger
+from sentinel_modules.mobile_gateway import DEFAULT_MOBILE_TLS_PORT, MobileGateway
+from sentinel_modules.mobile_tls import DEFAULT_TLS_DIR, LocalTLSAuthority
 from sentinel_modules.nftables_containment import (
     DEFAULT_SSH_PORT,
     NftablesContainmentManager,
@@ -186,6 +188,10 @@ def main() -> int:
     p_host.add_argument("--register-node", action="append", default=[], help="Pre-register a client node_id")
     p_host.add_argument("--pair", action="store_true", help="Print a single-use pairing code for a new client")
     p_host.add_argument("--pair-ttl", type=int, default=300, help="Pairing code TTL in seconds (default: 300)")
+    p_host.add_argument("--tls-port", type=int, default=DEFAULT_MOBILE_TLS_PORT, help="Local HTTPS port for MobileMan PWA & signed mobile API (default: 8791)")
+    p_host.add_argument("--tls-dir", default=DEFAULT_TLS_DIR, help="Directory for local FritShield CA and server cert")
+    p_host.add_argument("--mobileman-dir", default=str(REPO_ROOT / "mobileman"), help="Path to Host-served MobileMan PWA static assets")
+    p_host.add_argument("--no-mobile-tls", action="store_true", help="Disable local TLS MobileMan gateway")
     p_host.add_argument("--configure-network", action="store_true", help="Apply LAN/VPN UFW rule via pkexec")
 
     p_client = sub.add_parser("client", help="Run Tier-1 Fritnet Client AI edge agent")
@@ -212,9 +218,12 @@ def main() -> int:
 
     p_pair = sub.add_parser("pair", help="Generate a single-use pairing code for the active Fritnet Host Hive service")
     p_pair.add_argument("--ttl", type=int, default=600, help="Pairing code TTL in seconds (default: 600)")
+    p_pair.add_argument("--role", default="node", choices=["node", "mobile_operator", "mobile_viewer"], help="Pairing code role (default: node)")
     p_pair.add_argument("--node-id", default="", help="Optional node_id restriction for this pairing code")
     p_pair.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
     p_pair.add_argument("--c2-pubkey", default=DEFAULT_HOST_PUBKEY_PATH)
+    p_pair.add_argument("--tls-dir", default=DEFAULT_TLS_DIR, help="Local FritShield CA directory (for mobile pairing fingerprint)")
+    p_pair.add_argument("--tls-port", type=int, default=DEFAULT_MOBILE_TLS_PORT, help="MobileMan HTTPS port (default: 8791)")
     p_pair.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT, help="Host Hive listening port (default: 8790)")
     p_pair.add_argument("--start-if-inactive", action="store_true", help="Start fritnet-host-hive.service if not already active (requires root)")
 
@@ -340,8 +349,28 @@ def main() -> int:
             args.command_db,
             node_id=args.node_id.strip() or None,
             ttl_sec=args.ttl,
+            role=args.role,
         )
         code = enq["code"]
+        lan_ip = _detect_local_lan_ip()
+        hive_port = int(getattr(args, "port", DEFAULT_HIVE_PORT) or DEFAULT_HIVE_PORT)
+        if str(args.role).startswith("mobile_"):
+            tls_port = int(getattr(args, "tls_port", DEFAULT_MOBILE_TLS_PORT) or DEFAULT_MOBILE_TLS_PORT)
+            ca_fp = ""
+            try:
+                ca_auth = LocalTLSAuthority(tls_dir=args.tls_dir)
+                if os.path.isfile(os.path.join(args.tls_dir, "ca.crt")):
+                    ca_auth.ensure_ca()
+                    ca_fp = ca_auth.ca_fingerprint()[:16]
+            except Exception:
+                ca_fp = ""
+            print(f"[hive] MobileMan pairing code (role={args.role}, valid {enq['ttl_sec']}s): {code}")
+            print(f"[hive] First-time CA setup (Android): http://{lan_ip}:{hive_port}/mobileman")
+            pair_url = f"https://{lan_ip}:{tls_port}/app/#pair={code}" + (f"&fp={ca_fp}" if ca_fp else "")
+            print(f"[hive] MobileMan HTTPS pair URL: {pair_url}")
+            if ca_fp:
+                print(f"[hive] FritShield Local CA fingerprint: {ca_fp}")
+            return 0
         fp = ""
         if args.c2_pubkey and os.path.isfile(args.c2_pubkey) and not os.path.islink(args.c2_pubkey):
             try:
@@ -349,8 +378,6 @@ def main() -> int:
                     fp = hashlib.sha256(pf.read()).hexdigest()[:16]
             except OSError:
                 fp = ""
-        lan_ip = _detect_local_lan_ip()
-        hive_port = int(getattr(args, "port", DEFAULT_HIVE_PORT) or DEFAULT_HIVE_PORT)
         print(f"[hive] Single-use pairing code (valid {enq['ttl_sec']}s): {code}")
         print(f"[hive] Host Hive Endpoint: http://{lan_ip}:{hive_port} (IP: {lan_ip}, Port: {hive_port})")
         if fp:
@@ -402,10 +429,45 @@ def main() -> int:
             print(f"[hive] Single-use pairing code (valid {args.pair_ttl}s): {code}")
             print(f"[hive] Host Hive Endpoint: http://{lan_ip}:{hive_port} (IP: {lan_ip}, Port: {hive_port})")
             print(f"[hive] On your laptop, run: pkexec /opt/sentinel-healer/fritnet_hive.py client --once --pair {code} --token-path /var/lib/fritshield/node.token --host-pubkey /etc/fritshield/host_pubkey.ed25519")
-        srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port)
+        gw = None
+        ssl_ctx = None
+        tls_port_arg = None
+        if not args.no_mobile_tls:
+            try:
+                tls_auth = LocalTLSAuthority(tls_dir=args.tls_dir)
+                tls_auth.ensure_ca()
+                tls_auth.ensure_server_cert()
+                ssl_ctx = tls_auth.server_ssl_context()
+                tls_port_arg = int(args.tls_port)
+                static_dir = args.mobileman_dir if os.path.isdir(args.mobileman_dir) else None
+                state_parent = os.path.dirname(os.path.abspath(args.command_db)) or "/var/lib/sentinel-healer"
+                local_tok_path = "/run/sentinel-healer/hive_chat.token"
+                gw = MobileGateway(
+                    hive,
+                    static_dir=static_dir,
+                    tls_authority=tls_auth,
+                    tls_port=tls_port_arg,
+                    chat_log_path=os.path.join(state_parent, "hive_chat.jsonl"),
+                    lan_state_path=os.path.join(state_parent, "lan_watch.json"),
+                    local_token_path=local_tok_path if os.geteuid() == 0 else None,
+                )
+            except Exception as exc:
+                print(f"[fritnet-host-hive] WARNING: MobileMan TLS gateway disabled: {exc}", file=sys.stderr, flush=True)
+                gw = None
+                ssl_ctx = None
+                tls_port_arg = None
+        srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port, gateway=gw, tls_port=tls_port_arg, ssl_context=ssl_ctx)
         host, port = srv.start()
         hive.export_hud_snapshot()
         print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})", flush=True)
+        if srv.tls_address is not None and gw is not None and gw.tls is not None:
+            lan_ip = _detect_local_lan_ip()
+            print(
+                f"[fritnet-host-hive] MobileMan HTTPS gateway on {srv.tls_address[0]}:{srv.tls_address[1]} "
+                f"(app: https://{lan_ip}:{srv.tls_address[1]}/app/ | bootstrap: http://{lan_ip}:{port}/mobileman | "
+                f"ca_fp={gw.tls.ca_fingerprint()[:16]})",
+                flush=True,
+            )
         stop = False
 
         def _sig(*_a):
@@ -415,6 +477,7 @@ def main() -> int:
         signal.signal(signal.SIGINT, _sig)
         signal.signal(signal.SIGTERM, _sig)
         last_maint = 0.0
+        last_gw_tick = 0.0
         last_host_clam = 0.0
         while not stop:
             now = time.time()
@@ -423,6 +486,12 @@ def main() -> int:
             drained_c2 = hive.drain_local_c2_directives(args.command_db)
             if drained_cmd > 0 or drained_c2 > 0 or drained_pair > 0:
                 hive.export_hud_snapshot()
+            if gw is not None and now - last_gw_tick >= 5.0:
+                last_gw_tick = now
+                try:
+                    gw.tick(now)
+                except Exception:
+                    pass
             if now - last_maint >= 600.0:
                 last_maint = now
                 if (now - last_host_clam >= 3600.0) and hive.is_host_idle():

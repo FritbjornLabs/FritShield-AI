@@ -197,6 +197,12 @@ class FritnetHostHive:
         # node_ids whose cached token is backed by a `<token_dir>/<nid>.token` file;
         # if that file disappears (revocation), the cached token is invalidated.
         self._file_backed_nids: set = set()
+        self.mobile_device_dir: Optional[str] = (
+            os.path.join(os.path.dirname(os.path.abspath(self.token_dir)), "mobile_devices") if self.token_dir else None
+        )
+        self.event_sink: Optional[Any] = None
+        self.on_mobile_revoked: Optional[Any] = None
+        self.mobile_devices_provider: Optional[Any] = None
         self._pairing_codes: Dict[str, Dict[str, Any]] = {}
         self.nodes: Dict[str, Dict[str, Any]] = {}
         self.rule_version: int = 0
@@ -350,6 +356,17 @@ class FritnetHostHive:
                     if os.path.isfile(fpath):
                         os.unlink(fpath)
                         removed_files.append(fpath)
+            mdir = getattr(self, "mobile_device_dir", None)
+            if mdir:
+                fpath = os.path.join(mdir, f"{nid}.json")
+                if os.path.islink(fpath):
+                    raise ValueError(f"Refusing symlink mobile device path: {fpath}")
+                if os.path.isfile(fpath):
+                    os.unlink(fpath)
+                    removed_files.append(fpath)
+                hook = getattr(self, "on_mobile_revoked", None)
+                if callable(hook):
+                    hook(nid)
             self._record_ledger(
                 "hive_node_revoked",
                 "warning",
@@ -529,6 +546,12 @@ class FritnetHostHive:
         return True, f"Paired node {nid}", token
 
     def _record_ledger(self, event_type: str, severity: str, code: str, description: str, metadata: Dict[str, Any]) -> None:
+        sink = getattr(self, "event_sink", None)
+        if callable(sink):
+            try:
+                sink(event_type, severity, code, description, metadata)
+            except Exception:
+                pass
         if self.ledger is not None:
             self.ledger.append(
                 event_type=event_type,
@@ -2918,6 +2941,14 @@ class FritnetHostHive:
                             "resource_metrics": live_info.get("resource_metrics") if live_info else None,
                         })
                 except OSError:
+                    pass
+            for n in registered_nodes:
+                n["kind"] = "mobile_legacy" if (n.get("inference_mode") == "mobile_companion") else "node"
+            mprov = getattr(self, "mobile_devices_provider", None)
+            if callable(mprov):
+                try:
+                    registered_nodes.extend(mprov())
+                except Exception:
                     pass
 
             snapshot = {

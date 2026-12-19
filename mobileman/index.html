@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
+    <meta name="theme-color" content="#10b981" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="MobileMan" />
+    <meta name="description" content="FritShield MobileMan — LAN-only companion PWA for your FritNet Host." />
+    <title>FritShield MobileMan</title>
+    <link rel="manifest" href="/app/manifest.json" />
+    <link rel="icon" type="image/png" href="/app/icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="/app/icons/icon-192.png" />
+    <link rel="stylesheet" href="/app/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="/app/icons/icon-192.png" alt="" />
+        <div>
+          <h1>FritShield MobileMan</h1>
+          <p id="brand-sub">LAN companion</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btn-install" class="btn btn-outline btn-sm hidden" type="button">Install</button>
+        <span id="conn-pill" class="pill"><span id="conn-dot" class="dot"></span><span id="conn-text">Unpaired</span></span>
+      </div>
+    </header>
+
+    <div id="banner-update" class="banner banner-update hidden" role="status">
+      <span id="banner-update-text">Update available</span>
+      <button id="btn-update" class="btn btn-emerald btn-sm" type="button">Update now</button>
+    </div>
+    <div id="banner-offline" class="banner banner-warn hidden" role="status">Offline — showing cached data. Reconnect to your LAN.</div>
+    <div id="banner-auth" class="banner banner-danger hidden" role="alert">
+      <span id="banner-auth-text">This device is no longer authorized.</span>
+      <button id="btn-auth-device" class="btn btn-ghost btn-sm" type="button">Open Device</button>
+    </div>
+
+    <main id="main">
+      <!-- FLEET -->
+      <section id="panel-fleet" class="panel hidden" aria-labelledby="tab-fleet">
+        <div class="needs-pair hidden"></div>
+        <div class="card" id="host-card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">Host</div>
+              <h2 id="host-title">—</h2>
+            </div>
+            <button id="btn-refresh-fleet" class="btn btn-outline btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="host-body"></div>
+        </div>
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">Fleet</div>
+              <h2>Nodes &amp; companions</h2>
+            </div>
+            <span id="node-count" class="pill">0</span>
+          </div>
+          <div id="node-list" class="grid-2"></div>
+        </div>
+      </section>
+
+      <!-- CHAT -->
+      <section id="panel-chat" class="panel hidden">
+        <div class="needs-pair hidden"></div>
+        <div class="card chat-card">
+          <div class="row-between">
+            <div class="seg" role="tablist" aria-label="Chat mode">
+              <button id="mode-room" class="seg-btn active" type="button" role="tab" aria-selected="true">Fleet room</button>
+              <button id="mode-ask" class="seg-btn" type="button" role="tab" aria-selected="false">Ask Host directly</button>
+            </div>
+          </div>
+          <div id="participants" class="participants"></div>
+          <div id="floor" class="floor hidden"></div>
+          <div id="chat-log" class="chat-log" aria-live="polite"></div>
+          <div id="ask-log" class="chat-log hidden" aria-live="polite"></div>
+          <form id="chat-form" class="chat-form" autocomplete="off">
+            <div class="input-wrap">
+              <div id="mention-pop" class="mention-pop hidden" role="listbox"></div>
+              <input id="chat-input" type="text" enterkeyhint="send" placeholder="Message the fleet (@host, @all, @node)…" maxlength="4000" />
+            </div>
+            <button id="btn-chat-send" class="btn btn-emerald" type="submit">Send</button>
+            <button id="btn-ask-stop" class="btn btn-ghost hidden" type="button">Stop</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- ALERTS -->
+      <section id="panel-alerts" class="panel hidden">
+        <div class="needs-pair hidden"></div>
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">Events</div>
+              <h2>Alerts feed</h2>
+            </div>
+            <button id="btn-notif" class="btn btn-cyan btn-sm" type="button">Enable notifications</button>
+          </div>
+          <div class="filters">
+            <div class="seg" id="sev-filter">
+              <button class="seg-btn active" data-sev="all" type="button">All</button>
+              <button class="seg-btn" data-sev="warning" type="button">Warning+</button>
+              <button class="seg-btn" data-sev="critical" type="button">Critical</button>
+            </div>
+            <select id="kind-filter" aria-label="Event kind">
+              <option value="">All kinds</option>
+            </select>
+          </div>
+          <div id="alert-list" class="alert-list"></div>
+        </div>
+      </section>
+
+      <!-- SENSORS -->
+      <section id="panel-sensors" class="panel hidden">
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">This phone</div>
+              <h2>Reported sensors</h2>
+            </div>
+            <button id="btn-heartbeat" class="btn btn-emerald btn-sm" type="button">Send now</button>
+          </div>
+          <p class="muted">Sent to your Host every 60 s while the app is open, and whenever connectivity, visibility or battery changes. Nothing is sent anywhere else.</p>
+          <div id="sensor-table" class="kv"></div>
+          <label class="toggle">
+            <input id="tg-geo" type="checkbox" />
+            <span>Share location with Host</span>
+          </label>
+          <p class="muted small">Off by default. Location is only read while the app is open.</p>
+          <div id="hb-status" class="mono-box">No heartbeat sent yet.</div>
+        </div>
+      </section>
+
+      <!-- DEVICE -->
+      <section id="panel-device" class="panel hidden">
+        <div class="card" id="pair-card">
+          <div class="kicker">Pairing</div>
+          <h2>Pair with your Host</h2>
+          <p class="muted">Generate a code on the Host (<code>fritnet_hive.py pair --role mobile_operator</code> or the HUD) and enter it here. This phone creates a private key that never leaves the device.</p>
+          <form id="pair-form" autocomplete="off">
+            <label for="inp-code">Pairing code</label>
+            <input id="inp-code" type="text" placeholder="FRIT-XXXX-XXXX-XXXX" autocapitalize="characters" spellcheck="false" required />
+            <label for="inp-device">Device ID</label>
+            <input id="inp-device" type="text" pattern="[A-Za-z0-9._\-]{1,64}" spellcheck="false" required />
+            <label for="inp-label">Label</label>
+            <input id="inp-label" type="text" maxlength="64" placeholder="My phone" />
+            <div id="pair-fp-note" class="note hidden"></div>
+            <div class="btn-row mt">
+              <button id="btn-pair" class="btn btn-emerald" type="submit">Pair &amp; connect</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card" id="device-card">
+          <div class="kicker">Identity</div>
+          <h2 id="device-title">This device</h2>
+          <div id="device-kv" class="kv"></div>
+        </div>
+
+        <div class="card" id="settings-card">
+          <div class="kicker">Notifications</div>
+          <h2>Alerts &amp; quiet hours</h2>
+          <label class="toggle">
+            <input id="tg-quiet" type="checkbox" />
+            <span>Quiet hours</span>
+          </label>
+          <div class="time-row">
+            <div><label for="quiet-start">From</label><input id="quiet-start" type="time" value="22:00" /></div>
+            <div><label for="quiet-end">To</label><input id="quiet-end" type="time" value="07:00" /></div>
+          </div>
+          <label class="toggle">
+            <input id="tg-critical-bypass" type="checkbox" checked />
+            <span>Critical alerts ignore quiet hours</span>
+          </label>
+          <div class="btn-row mt">
+            <button id="btn-notif-2" class="btn btn-cyan btn-sm" type="button">Enable notifications</button>
+            <button id="btn-notif-test" class="btn btn-ghost btn-sm" type="button">Test notification</button>
+          </div>
+        </div>
+
+        <div class="card hidden" id="devices-card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">Operator</div>
+              <h2>Paired phones</h2>
+            </div>
+            <button id="btn-devices" class="btn btn-outline btn-sm" type="button">Refresh</button>
+          </div>
+          <div id="devices-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="kicker">Danger zone</div>
+          <h2>Forget this device</h2>
+          <p class="muted">Deletes this phone's private key and local settings. You will need a new pairing code. Ask an operator to revoke the old device ID on the Host.</p>
+          <button id="btn-forget" class="btn btn-danger" type="button">Forget keys &amp; unpair</button>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" role="tablist" aria-label="Sections">
+      <button class="tab" id="tab-fleet" data-tab="fleet" type="button" role="tab"><span class="ti">◈</span><span>Fleet</span></button>
+      <button class="tab" id="tab-chat" data-tab="chat" type="button" role="tab"><span class="ti">✉</span><span>Chat</span></button>
+      <button class="tab" id="tab-alerts" data-tab="alerts" type="button" role="tab"><span class="ti">⚠</span><span>Alerts</span><span id="alert-badge" class="badge hidden">0</span></button>
+      <button class="tab" id="tab-sensors" data-tab="sensors" type="button" role="tab"><span class="ti">◎</span><span>Sensors</span></button>
+      <button class="tab" id="tab-device" data-tab="device" type="button" role="tab"><span class="ti">⚙</span><span>Device</span></button>
+    </nav>
+
+    <!-- Node detail sheet -->
+    <div id="sheet" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet">
+        <div class="row-between">
+          <h2 id="sheet-title">Node</h2>
+          <button id="sheet-close" class="btn btn-ghost btn-sm" type="button" aria-label="Close">✕</button>
+        </div>
+        <div id="sheet-body"></div>
+      </div>
+    </div>
+
+    <!-- Confirm dialog (two-step, 60 s) -->
+    <div id="confirm" class="overlay hidden" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="dialog">
+        <div class="kicker danger-text">Confirmation required</div>
+        <h2 id="confirm-title">Confirm action</h2>
+        <div id="confirm-summary" class="mono-box"></div>
+        <div id="confirm-step" class="muted mt"></div>
+        <div class="countdown"><div id="confirm-bar" class="countdown-bar"></div></div>
+        <div id="confirm-timer" class="small muted"></div>
+        <div class="btn-row mt">
+          <button id="confirm-cancel" class="btn btn-ghost" type="button">Cancel</button>
+          <button id="confirm-next" class="btn btn-danger" type="button">Continue</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toasts" class="toasts" aria-live="assertive"></div>
+
+    <script type="module" src="/app/app.js"></script>
+  </body>
+</html>

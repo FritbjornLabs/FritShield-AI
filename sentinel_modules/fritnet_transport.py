@@ -265,15 +265,26 @@ class FritnetHiveServer:
         hive: FritnetHostHive,
         bind_host: str = "0.0.0.0",
         port: int = DEFAULT_HIVE_PORT,
+        *,
+        gateway: Any = None,
+        tls_port: Optional[int] = None,
+        ssl_context: Any = None,
     ) -> None:
         self.hive = hive
         self.bind_host = bind_host
         self.port = int(port)
+        self.gateway = gateway
+        self.tls_port = tls_port
+        self.ssl_context = ssl_context
+        self.tls_address: Optional[Tuple[str, int]] = None
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+        self._httpd_tls: Optional[ThreadingHTTPServer] = None
+        self._thread_tls: Optional[threading.Thread] = None
 
     def start(self) -> Tuple[str, int]:
         hive = self.hive
+        gateway = self.gateway
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -285,32 +296,9 @@ class FritnetHiveServer:
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
-            def _send_cors_headers(self) -> None:
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Fritnet-Token, X-Fritnet-Node")
-                self.send_header("Access-Control-Allow-Private-Network", "true")
-
-            def _auth_mobile_header(self) -> Optional[str]:
-                raw_nid = (self.headers.get("X-Fritnet-Node") or "").strip()
-                raw_tok = (self.headers.get("X-Fritnet-Token") or "").strip()
-                if not raw_nid or not raw_tok:
-                    return None
-                try:
-                    nid = sanitize_node_id(raw_nid)
-                except ValueError:
-                    return None
-                cands = hive._get_candidate_node_tokens(nid)
-                if not cands:
-                    return None
-                import hmac as _hmac
-                if any(_hmac.compare_digest(raw_tok, tok) for tok in cands):
-                    return nid
-                return None
-
             def do_OPTIONS(self) -> None:
+                # Same-origin MobileMan PWA: no CORS is granted to any foreign origin.
                 self.send_response(HTTPStatus.NO_CONTENT)
-                self._send_cors_headers()
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -322,7 +310,6 @@ class FritnetHiveServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
-                self._send_cors_headers()
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
@@ -343,6 +330,8 @@ class FritnetHiveServer:
                     return None
 
             def do_GET(self) -> None:
+                if gateway is not None and gateway.handle(self, "GET"):
+                    return
                 if self.path == "/hive/v1/discover":
                     self._send_json(
                         HTTPStatus.OK,
@@ -354,17 +343,11 @@ class FritnetHiveServer:
                         },
                     )
                     return
-                if self.path == "/hive/v1/mobile/status":
-                    nid = self._auth_mobile_header()
-                    if not nid:
-                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
-                        return
-                    snap = hive.build_hud_snapshot()
-                    self._send_json(HTTPStatus.OK, {"ok": True, "caller": nid, **snap})
-                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
             def do_POST(self) -> None:
+                if gateway is not None and gateway.handle(self, "POST"):
+                    return
                 body = self._read_json()
                 if body is None:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
@@ -561,176 +544,52 @@ class FritnetHiveServer:
                     self._send_json(status, res)
                     return
 
-                if self.path == "/hive/v1/mobile/command":
-                    caller = self._auth_mobile_header()
-                    if not caller:
-                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
-                        return
-                    action = str(body.get("action") or "").strip().lower()
-                    target = str(body.get("target_node") or "*").strip()
-                    if action == "heartbeat":
-                        now_ep = round(time.time(), 3)
-                        with hive._state_lock:
-                            hive.nodes[caller] = {
-                                "node_id": caller,
-                                "hostname": str(body.get("hostname") or caller)[:64],
-                                "last_seen_epoch": now_ep,
-                                "attestation_score": 100.0,
-                                "inference_mode": "mobile_companion",
-                                "hardware_tier": 0,
-                                "active_model": None,
-                                "software_version": str(body.get("version") or "mobileman-0.2")[:32],
-                                "posture": "NORMAL",
-                                "resource_metrics": {
-                                    "cpu_percent": float(body.get("cpu_percent") or 0.0),
-                                    "ram_percent": float(body.get("ram_percent") or 0.0),
-                                    "mem_available_mb": float(body.get("mem_available_mb") or 0.0),
-                                },
-                            }
-                        hive.export_hud_snapshot()
-                        self._send_json(HTTPStatus.OK, {"ok": True, "action": "heartbeat", "node_id": caller, "snapshot": hive.build_hud_snapshot()})
-                        return
-                    if action in ("endpoint_check", "clam_scan", "suite_update"):
-                        targets = list(hive.nodes.keys()) if target == "*" else [target]
-                        if not targets:
-                            self._send_json(HTTPStatus.OK, {"ok": True, "action": action, "queued": 0, "message": "No online nodes currently active to receive task."})
-                            return
-                        payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if action == "clam_scan" else {}
-                        queued = 0
-                        for tnid in targets:
-                            try:
-                                tid = hive.queue_node_task(tnid, action, payload)
-                                if tid:
-                                    queued += 1
-                            except Exception:
-                                pass
-                        hive.export_hud_snapshot()
-                        self._send_json(HTTPStatus.OK, {"ok": True, "action": action, "target_node": target, "queued": queued})
-                        return
-                    if action == "attest":
-                        try:
-                            res = hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
-                            hive.export_hud_snapshot()
-                            self._send_json(HTTPStatus.OK, {"ok": True, "action": "attest", "target_node": target, "result": res})
-                        except Exception as exc:
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                        return
-                    if action == "revoke_node":
-                        if not target or target == "*":
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Specify a single node_id to revoke."})
-                            return
-                        if target == caller:
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Refusing to revoke the active caller session itself."})
-                            return
-                        try:
-                            res = hive.revoke_node(target)
-                            self._send_json(HTTPStatus.OK, {"ok": True, "action": "revoke_node", "target_node": target, "result": res, "snapshot": hive.build_hud_snapshot()})
-                        except Exception as exc:
-                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
-                        return
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"Unsupported mobile action: {action}"})
-                    return
-
-                if self.path == "/hive/v1/mobile/ask":
-                    caller = self._auth_mobile_header()
-                    if not caller:
-                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_mobile_token"})
-                        return
-                    prompt = str(body.get("prompt") or "").strip()[:1500]
-                    if not prompt:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "empty_prompt"})
-                        return
-                    snap = hive.build_hud_snapshot()
-                    online_cnt = int(snap.get("node_count") or 0)
-                    reg_nodes = snap.get("registered_nodes") or []
-                    node_summary = ", ".join(
-                        f"{n.get('node_id')}({'online' if n.get('online') else 'offline'}:{n.get('posture')})"
-                        for n in reg_nodes[:12]
-                    ) or "none"
-                    sys_msg = (
-                        f"You are the FritShield Host AI assistant on '{snap.get('host', 'host')}'. "
-                        f"Host posture: {(snap.get('posture') or {}).get('host_posture', 'NORMAL')}, "
-                        f"rule_version: {snap.get('rule_version', 0)}, online_nodes: {online_cnt}, "
-                        f"registered_nodes: [{node_summary}]. "
-                        "Answer the operator's question concisely using only verified facts."
-                    )
-                    reply = ""
-                    provider = "host_deterministic"
-                    raw_hist = body.get("history") if isinstance(body.get("history"), list) else []
-                    chat_msgs = [{"role": "system", "content": sys_msg}]
-                    for h in raw_hist[-6:]:
-                        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and str(h.get("content") or "").strip():
-                            chat_msgs.append({"role": h["role"], "content": str(h["content"])[:800]})
-                    chat_msgs.append({"role": "user", "content": prompt})
-                    for model_name, ctx_size in (("gemma4:e2b", 4096), ("gemma4-fast", 8192)):
-                        try:
-                            req = urllib.request.Request(
-                                "http://127.0.0.1:11434/api/chat",
-                                data=json.dumps({
-                                    "model": model_name,
-                                    "stream": False,
-                                    "think": False,
-                                    "keep_alive": "10m",
-                                    "messages": chat_msgs,
-                                    "options": {"num_ctx": ctx_size, "num_predict": 384, "temperature": 0.3},
-                                }).encode("utf-8"),
-                                headers={"Content-Type": "application/json"},
-                                method="POST",
-                            )
-                            with urllib.request.urlopen(req, timeout=60) as resp:
-                                odata = json.loads(resp.read().decode("utf-8"))
-                                content = str(((odata.get("message") or {}).get("content")) or "").strip()
-                                if content:
-                                    reply = content
-                                    provider = f"ollama:{model_name}"
-                                    break
-                        except Exception:
-                            continue
-                    if not reply:
-                        reply = (
-                            f"Host '{snap.get('host', 'host')}' is {(snap.get('posture') or {}).get('host_posture', 'NORMAL')} "
-                            f"(rule v{snap.get('rule_version', 0)}). "
-                            f"Online nodes: {online_cnt}/{len(reg_nodes)} [{node_summary}]."
-                        )
-                    suggested_action = None
-                    low_p = prompt.lower()
-                    m_rev = re.search(r"\b(?:revoke|remove|delete|unpair)\s+(?:node\s+|key\s+(?:for\s+)?)?([A-Za-z0-9._-]+)", low_p)
-                    if m_rev:
-                        cand_node = m_rev.group(1)
-                        matched = next((n.get("node_id") for n in reg_nodes if str(n.get("node_id", "")).lower() == cand_node), None)
-                        target_nid = matched or cand_node
-                        suggested_action = {
-                            "action": "revoke_node",
-                            "target_node": target_nid,
-                            "label": f"Approve & Revoke {target_nid}",
-                        }
-                        if not reply or "cannot" in reply.lower() or "don't have" in reply.lower():
-                            reply = (
-                                f"Ready to revoke node '{target_nid}' (removes its token from /etc/sentinel-healer/hive_tokens/ "
-                                f"and evicts it from the Host Hive). Tap '{suggested_action['label']}' below to confirm."
-                            )
-                    resp_obj: Dict[str, Any] = {"ok": True, "provider": provider, "reply": reply}
-                    if suggested_action is not None:
-                        resp_obj["suggested_action"] = suggested_action
-                    self._send_json(HTTPStatus.OK, resp_obj)
-                    return
-
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
         class _ReusableHTTPServer(ThreadingHTTPServer):
             allow_reuse_address = True
 
+        class _TLSHTTPServer(_ReusableHTTPServer):
+            fs_is_tls = True
+
+            def get_request(self):  # type: ignore[override]
+                sock, addr = super().get_request()
+                sock.settimeout(30.0)
+                return sock, addr
+
+            def finish_request(self, request, client_address):  # type: ignore[override]
+                # TLS handshake happens in the worker thread, so a slow client cannot block accept().
+                try:
+                    tls_sock = ctx.wrap_socket(request, server_side=True)
+                except (OSError, ValueError):
+                    try:
+                        request.close()
+                    except OSError:
+                        pass
+                    return
+                super().finish_request(tls_sock, client_address)
+
+        ctx = self.ssl_context
         self._httpd = _ReusableHTTPServer((self.bind_host, self.port), _Handler)
+        self._httpd.fs_is_tls = False  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self._thread.start()
+        if ctx is not None and self.tls_port is not None:
+            self._httpd_tls = _TLSHTTPServer((self.bind_host, int(self.tls_port)), _Handler)
+            self._thread_tls = threading.Thread(target=self._httpd_tls.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            self._thread_tls.start()
+            taddr = self._httpd_tls.server_address
+            self.tls_address = (str(taddr[0]), int(taddr[1]))
         addr = self._httpd.server_address
         return str(addr[0]), int(addr[1])
 
     def stop(self) -> None:
-        if self._httpd is not None:
-            self._httpd.shutdown()
-            self._httpd.server_close()
-            self._httpd = None
+        for attr in ("_httpd", "_httpd_tls"):
+            srv = getattr(self, attr)
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+                setattr(self, attr, None)
 
 
 def _post_hive_json(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dict[str, Any]:

@@ -1,0 +1,1085 @@
+"""
+MobileMan Gateway — hardened, LAN-only phone + chat surface of the Fritnet Host Hive.
+
+Security model
+--------------
+* Served only over TLS (local FritShield CA, see `mobile_tls`), same-origin PWA -> no CORS.
+* Each phone owns a non-extractable WebCrypto key (Ed25519, or ECDSA P-256 fallback).
+  Pairing (role-scoped single-use code) registers the public key; every request is then
+  signed over `FSv1\\nMETHOD\\nPATH\\nTS\\nNONCE\\nSHA256(body)` with +-120 s skew and a
+  single-use nonce (replay-proof even if TLS were stripped).
+* Roles: `mobile_viewer` (read/ask/chat) and `mobile_operator` (+ fleet commands).
+  Workstation HMAC tokens are NOT accepted on mobile endpoints.
+* Destructive actions need a server-side two-step confirmation (one-time id, 60 s).
+* Per-device rate limits; every mobile action lands in the forensic ledger + event feed.
+* Revocation = deleting `<mobile_device_dir>/<id>.json` (also via `fritnet_hive.py revoke-node`),
+  checked on every request, so it is immediate.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import mimetypes
+import os
+import re
+import secrets
+import threading
+import time
+import urllib.parse
+from collections import deque
+from http import HTTPStatus
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+from .hive_chat import HiveChatRelay
+from .hive_protocol import sanitize_node_id
+from . import host_query_tools
+
+DEFAULT_MOBILE_TLS_PORT = 8791
+SIG_SKEW_MS = 120_000
+NONCE_TTL_SEC = 300
+CONFIRM_TTL_SEC = 60
+ONLINE_WINDOW_SEC = 180
+PHONE_SILENT_SEC = 900
+MAX_BODY = 64 * 1024
+ROLE_RANK = {"mobile_viewer": 1, "mobile_operator": 2}
+DESTRUCTIVE_ACTIONS = {"suite_update", "lockdown", "revoke_node"}
+NODE_TASK_ACTIONS = {"endpoint_check": "endpoint_check", "clam_scan": "clam_scan",
+                     "suite_update": "suite_update", "lockdown": "reapply_tier"}
+ALL_ACTIONS = set(NODE_TASK_ACTIONS) | {"attest", "revoke_node"}
+
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+    "connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+def _b64d(s: str) -> bytes:
+    s = str(s or "").strip().replace("-", "+").replace("_", "/")
+    return base64.b64decode(s + "=" * (-len(s) % 4))
+
+
+# ---------------------------------------------------------------------------
+# Device registry
+# ---------------------------------------------------------------------------
+class MobileDeviceRegistry:
+    def __init__(self, device_dir: str) -> None:
+        self.device_dir = device_dir
+        self._live: Dict[str, Dict[str, Any]] = {}  # device_id -> {last_seen, sensors}
+        self._lock = threading.RLock()
+
+    def _path(self, device_id: str) -> str:
+        return os.path.join(self.device_dir, f"{sanitize_node_id(device_id)}.json")
+
+    def load(self, device_id: str) -> Optional[Dict[str, Any]]:
+        try:
+            path = self._path(device_id)
+        except ValueError:
+            return None
+        if os.path.islink(path) or not os.path.isfile(path):
+            with self._lock:
+                self._live.pop(device_id, None)
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            return rec if isinstance(rec, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def register(self, device_id: str, pubkey_b64: str, alg: str, role: str, label: str, platform: str) -> Dict[str, Any]:
+        did = sanitize_node_id(device_id)
+        raw = _b64d(pubkey_b64)
+        if alg == "Ed25519":
+            ed25519.Ed25519PublicKey.from_public_bytes(raw)
+        elif alg == "ECDSA-P256":
+            ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+        else:
+            raise ValueError("unsupported key algorithm")
+        os.makedirs(self.device_dir, mode=0o700, exist_ok=True)
+        rec = {
+            "device_id": did,
+            "pubkey": base64.b64encode(raw).decode(),
+            "alg": alg,
+            "role": role,
+            "label": str(label or did)[:64],
+            "platform": str(platform or "")[:64],
+            "paired_at": round(time.time(), 3),
+            "key_fingerprint": hashlib.sha256(raw).hexdigest()[:16],
+        }
+        path = self._path(did)
+        if os.path.islink(path):
+            raise ValueError("refusing symlink device path")
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh)
+        os.replace(path + ".tmp", path)
+        return rec
+
+    def verify(self, rec: Dict[str, Any], message: bytes, sig_b64: str) -> bool:
+        try:
+            raw = base64.b64decode(rec["pubkey"])
+            sig = _b64d(sig_b64)
+            if rec.get("alg") == "Ed25519":
+                ed25519.Ed25519PublicKey.from_public_bytes(raw).verify(sig, message)
+                return True
+            if rec.get("alg") == "ECDSA-P256":
+                pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+                if len(sig) == 64:  # WebCrypto P1363 r||s -> DER
+                    sig = encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big"))
+                pub.verify(sig, message, ec.ECDSA(hashes.SHA256()))
+                return True
+        except (InvalidSignature, ValueError, KeyError, TypeError):
+            return False
+        return False
+
+    def touch(self, device_id: str, sensors: Optional[Dict[str, Any]] = None, ip: str = "") -> None:
+        with self._lock:
+            live = self._live.setdefault(device_id, {})
+            live["last_seen"] = time.time()
+            if ip:
+                live["ip"] = ip
+            if sensors is not None:
+                live["sensors"] = sensors
+
+    def live(self, device_id: str) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._live.get(device_id) or {})
+
+    def forget_live(self, device_id: str) -> None:
+        with self._lock:
+            self._live.pop(device_id, None)
+
+    def list(self) -> List[Dict[str, Any]]:
+        out = []
+        if not os.path.isdir(self.device_dir):
+            return out
+        for fname in sorted(os.listdir(self.device_dir)):
+            if not fname.endswith(".json") or fname.startswith("."):
+                continue
+            rec = self.load(fname[:-5])
+            if not rec:
+                continue
+            live = self.live(rec["device_id"])
+            out.append({
+                "device_id": rec["device_id"], "role": rec.get("role"), "label": rec.get("label"),
+                "platform": rec.get("platform"), "paired_at": rec.get("paired_at"),
+                "key_fingerprint": rec.get("key_fingerprint"),
+                "last_seen": live.get("last_seen"), "sensors": live.get("sensors"), "ip": live.get("ip"),
+            })
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Event bus
+# ---------------------------------------------------------------------------
+class EventBus:
+    def __init__(self, maxlen: int = 500) -> None:
+        self._events: Deque[Dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq = 0
+        self._cond = threading.Condition()
+
+    def emit(self, kind: str, severity: str, title: str, detail: str = "", node: Optional[str] = None) -> Dict[str, Any]:
+        with self._cond:
+            self._seq += 1
+            ev = {"seq": self._seq, "ts": round(time.time(), 3), "kind": kind,
+                  "severity": severity if severity in ("info", "warning", "critical") else "info",
+                  "title": str(title)[:200], "detail": str(detail)[:600], "node": node}
+            self._events.append(ev)
+            self._cond.notify_all()
+            return ev
+
+    def since(self, seq: int, wait: float = 0.0) -> Tuple[List[Dict[str, Any]], int]:
+        deadline = time.time() + max(0.0, min(25.0, wait))
+        with self._cond:
+            while True:
+                evs = [e for e in self._events if e["seq"] > seq]
+                rem = deadline - time.time()
+                if evs or rem <= 0:
+                    break
+                self._cond.wait(timeout=min(rem, 5.0))
+            nxt = evs[-1]["seq"] if evs else (self._seq if seq > self._seq else seq)
+            return evs[-100:], nxt
+
+    def recent(self, n: int = 20) -> List[Dict[str, Any]]:
+        with self._cond:
+            return list(self._events)[-n:]
+
+
+# ---------------------------------------------------------------------------
+# LAN neighbour watch (new devices on the network)
+# ---------------------------------------------------------------------------
+class LanWatch:
+    def __init__(self, state_path: Optional[str]) -> None:
+        self.state_path = state_path
+        self.known: Dict[str, Dict[str, Any]] = {}
+        self._baselined = False
+        if state_path and os.path.isfile(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as fh:
+                    self.known = json.load(fh)
+                self._baselined = True
+            except (OSError, ValueError):
+                self.known = {}
+
+    @staticmethod
+    def read_arp(path: str = "/proc/net/arp") -> List[Tuple[str, str, str]]:
+        out = []
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh.readlines()[1:]:
+                    p = line.split()
+                    if len(p) >= 6 and p[3] != "00:00:00:00:00:00" and p[2] != "0x0":
+                        out.append((p[0], p[3].lower(), p[5]))
+        except OSError:
+            pass
+        return out
+
+    def scan(self, arp_path: str = "/proc/net/arp") -> List[Dict[str, Any]]:
+        new = []
+        now = time.time()
+        for ip, mac, dev in self.read_arp(arp_path):
+            if mac not in self.known:
+                self.known[mac] = {"ip": ip, "dev": dev, "first_seen": now}
+                if self._baselined:
+                    new.append({"ip": ip, "mac": mac, "dev": dev})
+            self.known[mac]["ip"] = ip
+            self.known[mac]["last_seen"] = now
+        if not self._baselined:
+            self._baselined = True
+        if self.state_path:
+            try:
+                fd = os.open(self.state_path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(self.known, fh)
+                os.replace(self.state_path + ".tmp", self.state_path)
+            except OSError:
+                pass
+        return new
+
+
+# ---------------------------------------------------------------------------
+# Gateway
+# ---------------------------------------------------------------------------
+class MobileGateway:
+    def __init__(
+        self,
+        hive: Any,
+        *,
+        device_dir: Optional[str] = None,
+        static_dir: Optional[str] = None,
+        tls_authority: Any = None,
+        tls_port: int = DEFAULT_MOBILE_TLS_PORT,
+        chat_log_path: Optional[str] = None,
+        lan_state_path: Optional[str] = None,
+        local_token_path: Optional[str] = None,
+        local_token_gid: Optional[int] = None,
+        ask_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> None:
+        self.hive = hive
+        self.device_dir = device_dir or getattr(hive, "mobile_device_dir", None) or "/etc/sentinel-healer/mobile_devices"
+        hive.mobile_device_dir = self.device_dir
+        self.devices = MobileDeviceRegistry(self.device_dir)
+        self.static_dir = static_dir
+        self.tls = tls_authority
+        self.tls_port = int(tls_port)
+        self.events = EventBus()
+        self.lan = LanWatch(lan_state_path)
+        self.ask_fn = ask_fn or host_query_tools.answer_question
+        self._nonces: Dict[str, float] = {}
+        self._confirms: Dict[str, Dict[str, Any]] = {}
+        self._rate: Dict[str, Deque[float]] = {}
+        self._lock = threading.RLock()
+        self._prev_online: Optional[set] = None
+        self._prev_posture: Dict[str, str] = {}
+        self._prev_alerts = 0
+        self._prev_adv = 0
+        self._silent: Dict[str, bool] = {}
+        self._last_lan_scan = 0.0
+        self._last_cert_check = 0.0
+        self.local_token: Optional[str] = None
+        if local_token_path:
+            self.local_token = self._init_local_token(local_token_path, local_token_gid)
+
+        self.chat = HiveChatRelay(
+            log_path=chat_log_path,
+            host_name=getattr(hive, "hostname", "host"),
+            ai_nodes_provider=self._ai_nodes,
+            on_message=self._on_chat_message,
+        )
+        self.chat.set_host_ai_handler(self._host_ai_chat_reply)
+
+        hive.event_sink = self._on_ledger
+        hive.on_mobile_revoked = self._on_mobile_revoked
+        hive.mobile_devices_provider = self._mobile_registered_nodes
+
+    # ------------------------------------------------------------- wiring
+    def _init_local_token(self, path: str, gid: Optional[int]) -> Optional[str]:
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tok = secrets.token_hex(32)
+            if os.path.islink(path):
+                return None
+            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(tok + "\n")
+            if gid is not None:
+                try:
+                    os.chown(path + ".tmp", 0, int(gid))
+                except OSError:
+                    pass
+            os.chmod(path + ".tmp", 0o640)
+            os.replace(path + ".tmp", path)
+            return tok
+        except OSError:
+            return None
+
+    def _ai_nodes(self) -> List[str]:
+        with self.hive._state_lock:
+            return [nid for nid, info in self.hive.nodes.items() if info.get("inference_mode") != "mobile_companion"]
+
+    def _mobile_registered_nodes(self) -> List[Dict[str, Any]]:
+        out = []
+        now = time.time()
+        for d in self.devices.list():
+            ls = d.get("last_seen")
+            online = bool(ls and now - ls < ONLINE_WINDOW_SEC)
+            out.append({
+                "node_id": d["device_id"], "kind": "mobile", "role": d.get("role"), "label": d.get("label"),
+                "online": online, "posture": "MOBILE" if online else "OFFLINE", "software_version": (d.get("sensors") or {}).get("app_version"),
+                "inference_mode": None, "attestation_score": None, "last_seen_epoch": ls,
+                "resource_metrics": None, "sensors": d.get("sensors"),
+            })
+        return out
+
+    def _on_ledger(self, event_type: str, severity: str, code: str, description: str, metadata: Dict[str, Any]) -> None:
+        kind_map = {"hive_node_revoked": "node_revoked", "hive_node_paired": "node_paired"}
+        sev = {"warning": "warning", "critical": "critical", "error": "critical", "high": "critical"}.get(str(severity).lower(), "info")
+        kind = kind_map.get(event_type, "ledger")
+        if kind == "ledger" and sev == "info" and event_type in ("hive_command_pushed",):
+            kind = "mobile_action" if (metadata or {}).get("via") == "mobile" else "ledger"
+        self.events.emit(kind, sev, description, code, (metadata or {}).get("node_id") or (metadata or {}).get("target_node"))
+
+    def _on_mobile_revoked(self, device_id: str) -> None:
+        self.devices.forget_live(device_id)
+
+    def _on_chat_message(self, msg: Dict[str, Any]) -> None:
+        pass
+
+    def _host_ai_chat_reply(self, trigger: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
+        hist = []
+        for m in history[:-1]:
+            hist.append({"role": "assistant" if m.get("from") == "host" else "user",
+                         "content": f"{m.get('from')}: {m.get('text')}"})
+        res = self.ask_fn(
+            str(trigger.get("text") or ""),
+            role_desc=self._host_role_desc(chat=True),
+            ctx=self._tool_ctx(),
+            history=hist,
+        )
+        return str(res.get("reply") or "")
+
+    def _host_role_desc(self, chat: bool = False) -> str:
+        base = f"You are the FritShield Host AI on '{getattr(self.hive, 'hostname', 'host')}', the hub of a LAN security hive."
+        if chat:
+            base += (" You are in the Hive Chat with humans and other node AIs (addressed with @name). "
+                     "Mention another node AI with @<node_id> only if its local data is genuinely needed.")
+        return base
+
+    def _tool_ctx(self) -> Dict[str, Any]:
+        return {"snapshot": self.hive.build_hud_snapshot, "recent_events": self.events.recent}
+
+    # ------------------------------------------------------------ monitor
+    def tick(self, now: Optional[float] = None) -> None:
+        """Called periodically by the Host main loop: derive events, LAN watch, cert renewal."""
+        now = now or time.time()
+        try:
+            snap = self.hive.build_hud_snapshot()
+        except Exception:
+            return
+        online = {n["node_id"] for n in snap.get("connected_nodes") or []}
+        postures = {k: v for k, v in ((snap.get("posture") or {}).get("node_postures") or {}).items()}
+        if self._prev_online is not None:
+            for nid in sorted(online - self._prev_online):
+                self.events.emit("node_online", "info", f"{nid} came online", node=nid)
+            for nid in sorted(self._prev_online - online):
+                self.events.emit("node_offline", "warning", f"{nid} went offline", node=nid)
+            for nid, p in postures.items():
+                old = self._prev_posture.get(nid)
+                if old and old != p:
+                    sev = "critical" if p in ("CONTAINMENT", "COMPROMISED") else ("warning" if p != "NORMAL" else "info")
+                    self.events.emit("posture_change", sev, f"{nid} posture {old} → {p}", node=nid)
+        self._prev_online, self._prev_posture = online, postures
+        alerts = snap.get("correlation_alerts") or []
+        adv = snap.get("ai_advisories") or []
+        if len(alerts) > self._prev_alerts:
+            for a in alerts[self._prev_alerts:][-5:]:
+                self.events.emit("correlation_alert", "critical", "Cross-node correlation alert", json.dumps(a, default=str)[:400])
+        if len(adv) > self._prev_adv:
+            for a in adv[self._prev_adv:][-5:]:
+                risk = str((a or {}).get("risk_level", "")).lower() if isinstance(a, dict) else ""
+                self.events.emit("ai_advisory", "critical" if risk in ("high", "critical") else "warning",
+                                 "AI advisory", json.dumps(a, default=str)[:400],
+                                 (a or {}).get("node_id") if isinstance(a, dict) else None)
+        self._prev_alerts, self._prev_adv = len(alerts), len(adv)
+
+        for d in self.devices.list():
+            ls = d.get("last_seen")
+            did = d["device_id"]
+            if not ls:
+                continue
+            silent = now - ls > PHONE_SILENT_SEC
+            if silent and not self._silent.get(did) and now - ls < 3 * 3600:
+                self.events.emit("phone_silent", "warning",
+                                 f"{did} not heard from for {int((now - ls) / 60)} min (left LAN or app closed)", node=did)
+            elif not silent and self._silent.get(did):
+                self.events.emit("phone_back", "info", f"{did} is back on the LAN", node=did)
+            self._silent[did] = silent
+
+        if now - self._last_lan_scan >= 60:
+            self._last_lan_scan = now
+            for dev in self.lan.scan():
+                self.events.emit("lan_new_device", "warning", f"New device on LAN: {dev['ip']} ({dev['mac']})",
+                                 f"interface {dev['dev']}")
+                self.hive._record_ledger("lan_new_device", "warning", "LAN_NEW_DEVICE",
+                                         f"New LAN neighbour {dev['ip']} {dev['mac']}", dev)
+        if self.tls is not None and now - self._last_cert_check >= 600:
+            self._last_cert_check = now
+            try:
+                res = self.tls.ensure_server_cert()
+                if res.get("reissued"):
+                    self.events.emit("tls_reissued", "info", "Host TLS certificate re-issued (LAN IPs changed)")
+            except Exception:
+                pass
+
+    # -------------------------------------------------------------- auth
+    def _rate_ok(self, key: str, limit: int, window: float = 60.0) -> bool:
+        now = time.time()
+        with self._lock:
+            dq = self._rate.setdefault(key, deque())
+            while dq and now - dq[0] > window:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
+
+    def authenticate(self, method: str, path: str, headers: Any, body: bytes) -> Tuple[Optional[Dict[str, Any]], str]:
+        did = (headers.get("X-FS-Device") or "").strip()
+        ts = (headers.get("X-FS-Ts") or "").strip()
+        nonce = (headers.get("X-FS-Nonce") or "").strip()
+        sig = (headers.get("X-FS-Sig") or "").strip()
+        if not (did and ts and nonce and sig):
+            return None, "unauthorized"
+        if not re.fullmatch(r"[0-9a-fA-F]{16,64}", nonce) or not ts.isdigit():
+            return None, "unauthorized"
+        if abs(int(time.time() * 1000) - int(ts)) > SIG_SKEW_MS:
+            return None, "stale_timestamp"
+        rec = self.devices.load(did)
+        if not rec:
+            return None, "revoked"
+        canon = f"FSv1\n{method}\n{path}\n{ts}\n{nonce}\n{hashlib.sha256(body or b'').hexdigest()}".encode()
+        if not self.devices.verify(rec, canon, sig):
+            return None, "bad_signature"
+        now = time.time()
+        with self._lock:
+            for k in [k for k, exp in self._nonces.items() if exp < now]:
+                self._nonces.pop(k, None)
+            key = f"{did}:{nonce}"
+            if key in self._nonces:
+                return None, "replay"
+            self._nonces[key] = now + NONCE_TTL_SEC
+        return rec, "ok"
+
+    # ------------------------------------------------------------ routing
+    def handle(self, h: Any, method: str) -> bool:
+        """Returns True if the request was handled. `h` is the BaseHTTPRequestHandler."""
+        is_tls = bool(getattr(h.server, "fs_is_tls", False))
+        parsed = urllib.parse.urlsplit(h.path)
+        path = parsed.path
+        if not is_tls:
+            if path in ("/mobileman", "/mobileman/"):
+                self._bootstrap_page(h)
+                return True
+            if path in ("/mobileman/ca.crt", "/mobileman/ca.pem"):
+                self._serve_ca(h, der=path.endswith(".crt"))
+                return True
+            if path.startswith("/hive/v1/chat/local/") or path == "/hive/v1/local/mobile_info":
+                return self._handle_local(h, method, path, parsed.query)
+            if path.startswith("/hive/v1/chat/node_"):
+                return self._handle_node_chat(h, method, path)
+            if path.startswith("/hive/v1/mobile/") or path.startswith("/app") or path.startswith("/hive/v1/chat/"):
+                self._json(h, HTTPStatus.FORBIDDEN, {"ok": False, "error": "tls_required",
+                                                      "hint": f"Use https://<host>:{self.tls_port}/app/"})
+                return True
+            return False
+
+        # ---- TLS listener ----
+        if method == "GET" and path in ("", "/"):
+            h.send_response(HTTPStatus.FOUND)
+            h.send_header("Location", "/app/")
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return True
+        if method == "GET" and (path == "/app" or path.startswith("/app/")):
+            self._serve_static(h, path)
+            return True
+        if path in ("/mobileman/ca.crt", "/mobileman/ca.pem"):
+            self._serve_ca(h, der=path.endswith(".crt"))
+            return True
+        if path.startswith("/hive/v1/chat/node_"):
+            return self._handle_node_chat(h, method, path)
+        if not (path.startswith("/hive/v1/mobile/") or path.startswith("/hive/v1/chat/")):
+            return False
+
+        body = b""
+        if method == "POST":
+            try:
+                length = int(h.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                self._json(h, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": "body_too_large"})
+                return True
+            body = h.rfile.read(length) if length else b""
+        data: Dict[str, Any] = {}
+        if body:
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError
+            except ValueError:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json"})
+                return True
+        query = urllib.parse.parse_qs(parsed.query)
+        ip = h.client_address[0] if h.client_address else ""
+
+        # ---- public ----
+        if path == "/hive/v1/mobile/hello" and method == "GET":
+            self._json(h, HTTPStatus.OK, {"ok": True, "host": getattr(self.hive, "hostname", "host"),
+                                          "ca_fingerprint": self._ca_fp(), "app_version": self._app_version(),
+                                          "tls": True, "server_ts": int(time.time() * 1000)})
+            return True
+        if path == "/hive/v1/mobile/version" and method == "GET":
+            self._json(h, HTTPStatus.OK, {"ok": True, "app_version": self._app_version(), "assets_sha256": self._assets_hash()})
+            return True
+        if path == "/hive/v1/mobile/pair" and method == "POST":
+            if not self._rate_ok(f"pair:{ip}", 5):
+                self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
+                return True
+            self._pair(h, data, ip)
+            return True
+
+        # ---- signed ----
+        rec, why = self.authenticate(method, h.path, h.headers, body)
+        if rec is None:
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": why})
+            return True
+        did = rec["device_id"]
+        role = rec.get("role", "mobile_viewer")
+        if not self._rate_ok(f"dev:{did}", 240):
+            self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
+            return True
+        self.devices.touch(did, ip=ip)
+
+        def need(min_role: str) -> bool:
+            if ROLE_RANK.get(role, 0) < ROLE_RANK[min_role]:
+                self._json(h, HTTPStatus.FORBIDDEN, {"ok": False, "error": "forbidden_role"})
+                return False
+            return True
+
+        if path == "/hive/v1/mobile/status" and method == "GET":
+            snap = self.hive.build_hud_snapshot()
+            self._json(h, HTTPStatus.OK, {"ok": True, "caller": {"device_id": did, "role": role}, **snap})
+            return True
+        if path == "/hive/v1/mobile/node" and method == "GET":
+            self._node_detail(h, (query.get("id") or [""])[0])
+            return True
+        if path == "/hive/v1/mobile/heartbeat" and method == "POST":
+            sensors = self._clean_sensors(data.get("sensors"))
+            self.devices.touch(did, sensors=sensors, ip=ip)
+            self._json(h, HTTPStatus.OK, {"ok": True, "server_ts": int(time.time() * 1000)})
+            return True
+        if path == "/hive/v1/mobile/events" and method == "GET":
+            since = int((query.get("since") or ["0"])[0] or 0)
+            wait = float((query.get("wait") or ["0"])[0] or 0)
+            evs, nxt = self.events.since(since, wait)
+            self._json(h, HTTPStatus.OK, {"ok": True, "events": evs, "next": nxt})
+            return True
+        if path == "/hive/v1/mobile/devices" and method == "GET":
+            if need("mobile_operator"):
+                self._json(h, HTTPStatus.OK, {"ok": True, "devices": self.devices.list()})
+            return True
+        if path == "/hive/v1/mobile/command" and method == "POST":
+            if need("mobile_operator"):
+                self._command(h, did, data)
+            return True
+        if path == "/hive/v1/mobile/ask" and method == "POST":
+            if not self._rate_ok(f"ask:{did}", 10):
+                self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
+                return True
+            self._ask_stream(h, did, data)
+            return True
+        if path == "/hive/v1/chat/rooms" and method == "GET":
+            self._json(h, HTTPStatus.OK, {"ok": True, "rooms": self.chat.rooms(), "participants": self.chat.participants()})
+            return True
+        if path == "/hive/v1/chat/poll" and method == "GET":
+            room = (query.get("room") or ["fleet"])[0]
+            since = int((query.get("since") or ["0"])[0] or 0)
+            wait = float((query.get("wait") or ["0"])[0] or 0)
+            self._json(h, HTTPStatus.OK, self.chat.poll(room, since, wait, viewer=f"human:{did}"))
+            return True
+        if path == "/hive/v1/chat/post" and method == "POST":
+            if not self._rate_ok(f"chat:{did}", 30):
+                self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
+                return True
+            try:
+                msg = self.chat.post(room=str(data.get("room") or "fleet"), sender=did, sender_type="human",
+                                     text=str(data.get("text") or ""), auth=f"device-sig:{rec.get('alg')}")
+            except ValueError as exc:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return True
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
+            return True
+        self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+        return True
+
+    # ---------------------------------------------------------- handlers
+    def _pair(self, h: Any, data: Dict[str, Any], ip: str) -> None:
+        alg = str(data.get("alg") or "Ed25519")
+        ok, msg, entry = self.hive.consume_pairing_code(
+            str(data.get("pair_code") or ""), str(data.get("device_id") or ""),
+            allowed_roles=("mobile_operator", "mobile_viewer"),
+        )
+        if not ok or entry is None:
+            self.events.emit("pair_rejected", "warning", f"Mobile pairing rejected from {ip}: {msg}")
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": msg})
+            return
+        try:
+            rec = self.devices.register(entry["node_id"], str(data.get("pubkey") or ""), alg, entry["role"],
+                                        str(data.get("label") or ""), str(data.get("platform") or ""))
+        except Exception as exc:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"bad_pubkey: {exc}"})
+            return
+        self.hive._record_ledger("mobile_device_paired", "info", "MOBILE_PAIRED",
+                                 f"Paired mobile device '{rec['device_id']}' as {rec['role']} ({alg})",
+                                 {"node_id": rec["device_id"], "role": rec["role"], "ip": ip, "key_fingerprint": rec["key_fingerprint"]})
+        self.events.emit("device_paired", "info", f"Phone {rec['device_id']} paired as {rec['role']}", node=rec["device_id"])
+        self.hive.export_hud_snapshot()
+        self._json(h, HTTPStatus.OK, {"ok": True, "device_id": rec["device_id"], "role": rec["role"],
+                                      "host": getattr(self.hive, "hostname", "host")})
+
+    def _command(self, h: Any, did: str, data: Dict[str, Any]) -> None:
+        action = str(data.get("action") or "").strip().lower()
+        target = str(data.get("target_node") or "*").strip()
+        if action not in ALL_ACTIONS:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unsupported action '{action}'"})
+            return
+        if target != "*":
+            try:
+                target = sanitize_node_id(target)
+            except ValueError:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid target_node"})
+                return
+        if action in ("revoke_node", "attest") and target == "*":
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "specify a single target_node"})
+            return
+        if action == "revoke_node" and target == did:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "refusing to revoke the calling device"})
+            return
+        with self.hive._state_lock:
+            online_nodes = [n for n, i in self.hive.nodes.items() if i.get("inference_mode") != "mobile_companion"]
+        if action in NODE_TASK_ACTIONS or action == "attest":
+            if target != "*" and target not in online_nodes:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"node '{target}' is not online"})
+                return
+        targets = online_nodes if target == "*" else [target]
+
+        if action in DESTRUCTIVE_ACTIONS:
+            cid = str(data.get("confirm_id") or "")
+            now = time.time()
+            with self._lock:
+                for k in [k for k, v in self._confirms.items() if v["exp"] < now]:
+                    self._confirms.pop(k, None)
+                pending = self._confirms.get(cid) if cid else None
+                if not pending or pending["device"] != did or pending["action"] != action or pending["target"] != target:
+                    cid = secrets.token_hex(12)
+                    summary = {
+                        "revoke_node": f"Revoke '{target}': delete its credentials and evict it from the Hive. It must re-pair to return.",
+                        "suite_update": f"Pull-only FritShield update on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
+                        "lockdown": f"Re-apply security tier (lockdown) on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
+                    }[action]
+                    self._confirms[cid] = {"device": did, "action": action, "target": target, "exp": now + CONFIRM_TTL_SEC}
+                    self._json(h, HTTPStatus.ACCEPTED, {"ok": False, "confirm_required": True, "confirm_id": cid,
+                                                        "expires_in": CONFIRM_TTL_SEC, "summary": summary})
+                    return
+                self._confirms.pop(cid, None)
+
+        try:
+            if action == "revoke_node":
+                result: Any = self.hive.revoke_node(target)
+            elif action == "attest":
+                result = self.hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
+            else:
+                ttype = NODE_TASK_ACTIONS[action]
+                payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if ttype == "clam_scan" else {}
+                for nid in targets:
+                    self.hive.enqueue_task(ttype, payload, priority=1, max_runtime_sec=120, assigned_to=nid)
+                result = {"queued": len(targets), "targets": targets}
+        except Exception as exc:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            return
+        self.hive._record_ledger("mobile_action", "warning" if action in DESTRUCTIVE_ACTIONS else "info",
+                                 f"MOBILE_{action.upper()}", f"Mobile '{did}' ran {action} on {target}",
+                                 {"device_id": did, "action": action, "target_node": target, "via": "mobile"})
+        self.events.emit("mobile_action", "warning" if action in DESTRUCTIVE_ACTIONS else "info",
+                         f"{did}: {action} → {target}", node=None if target == "*" else target)
+        self.hive.export_hud_snapshot()
+        self._json(h, HTTPStatus.OK, {"ok": True, "action": action, "target_node": target, "result": result,
+                                      "queued": (result or {}).get("queued") if isinstance(result, dict) else None})
+
+    def _node_detail(self, h: Any, nid: str) -> None:
+        try:
+            nid = sanitize_node_id(nid)
+        except ValueError:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid id"})
+            return
+        snap = self.hive.build_hud_snapshot()
+        node = next((n for n in snap.get("connected_nodes") or [] if n.get("node_id") == nid), None)
+        if node is None:
+            node = next((n for n in snap.get("registered_nodes") or [] if n.get("node_id") == nid), None)
+        if node is None:
+            self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+            return
+        with self.hive._state_lock:
+            tasks = [
+                {"task_id": t.get("task_id"), "task_type": t.get("task_type"), "status": t.get("status"),
+                 "result": (t.get("result") if isinstance(t.get("result"), dict) else None)}
+                for t in list(self.hive.tasks.values()) if t.get("assigned_to") == nid
+            ][-15:]
+        evs = [e for e in self.events.recent(200) if e.get("node") == nid][-20:]
+        self._json(h, HTTPStatus.OK, {"ok": True, "node": node, "recent_events": evs, "tasks": tasks})
+
+    def _ask_stream(self, h: Any, did: str, data: Dict[str, Any]) -> None:
+        prompt = str(data.get("prompt") or "").strip()[:1500]
+        if not prompt:
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "empty_prompt"})
+            return
+        history = data.get("history") if isinstance(data.get("history"), list) else []
+        h.send_response(HTTPStatus.OK)
+        h.send_header("Content-Type", "application/x-ndjson")
+        h.send_header("Cache-Control", "no-store")
+        h.send_header("X-Accel-Buffering", "no")
+        h.send_header("Connection", "close")
+        self._sec_headers(h)
+        h.end_headers()
+        h.close_connection = True
+        lock = threading.Lock()
+
+        def emit(ev: Dict[str, Any]) -> None:
+            with lock:
+                try:
+                    h.wfile.write((json.dumps(ev, separators=(",", ":")) + "\n").encode())
+                    h.wfile.flush()
+                except OSError:
+                    pass
+
+        try:
+            res = self.ask_fn(prompt, role_desc=self._host_role_desc(), ctx=self._tool_ctx(), history=history, emit=emit)
+            emit({"type": "done", "provider": res.get("provider"), "suggested_actions": self._suggest(prompt)})
+        except Exception as exc:
+            emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+        self.hive._record_ledger("mobile_ask", "info", "MOBILE_ASK", f"Mobile '{did}' asked Host AI",
+                                 {"device_id": did, "chars": len(prompt)})
+
+    def _suggest(self, prompt: str) -> List[Dict[str, str]]:
+        low = prompt.lower()
+        snap_nodes = [n.get("node_id") for n in (self.hive.build_hud_snapshot().get("registered_nodes") or [])]
+        out: List[Dict[str, str]] = []
+        m = re.search(r"\b(?:revoke|remove|unpair)\s+(?:node\s+|device\s+|phone\s+)?([A-Za-z0-9._-]+)", low)
+        if m:
+            tgt = next((n for n in snap_nodes if str(n).lower() == m.group(1)), None)
+            if tgt:
+                out.append({"action": "revoke_node", "target_node": tgt, "label": f"Revoke {tgt}"})
+        if re.search(r"\bscan\b|virus|malware", low):
+            out.append({"action": "clam_scan", "target_node": "*", "label": "ClamAV scan all nodes"})
+        if re.search(r"\bcheck\b|health", low):
+            out.append({"action": "endpoint_check", "target_node": "*", "label": "Endpoint check all nodes"})
+        if re.search(r"\bupdate\b|upgrade", low):
+            out.append({"action": "suite_update", "target_node": "*", "label": "Pull updates on all nodes"})
+        if re.search(r"lock ?down|contain", low):
+            out.append({"action": "lockdown", "target_node": "*", "label": "Lockdown (re-apply tier) all nodes"})
+        return out[:4]
+
+    @staticmethod
+    def _clean_sensors(raw: Any) -> Dict[str, Any]:
+        raw = raw if isinstance(raw, dict) else {}
+
+        def num(k: str, lo: float, hi: float) -> Optional[float]:
+            v = raw.get(k)
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return max(lo, min(hi, f)) if f == f else None
+
+        geo = raw.get("geo") if isinstance(raw.get("geo"), dict) else None
+        return {
+            "battery_level": num("battery_level", 0, 1),
+            "charging": raw.get("charging") if isinstance(raw.get("charging"), bool) else None,
+            "online": bool(raw.get("online", True)),
+            "connection_type": str(raw.get("connection_type") or "")[:24] or None,
+            "effective_type": str(raw.get("effective_type") or "")[:12] or None,
+            "downlink_mbps": num("downlink_mbps", 0, 10000),
+            "rtt_ms": num("rtt_ms", 0, 60000),
+            "visible": bool(raw.get("visible", True)),
+            "platform": str(raw.get("platform") or "")[:64] or None,
+            "user_agent": str(raw.get("user_agent") or "")[:200] or None,
+            "app_version": str(raw.get("app_version") or "")[:24] or None,
+            "geo": {"lat": _f(geo.get("lat"), -90, 90),
+                    "lon": _f(geo.get("lon"), -180, 180), "acc": _f(geo.get("acc"), 0, 1e6)} if geo else None,
+            "reported_at": round(time.time(), 3),
+        }
+
+    # -------------------------------------------------- node chat (HMAC)
+    def _handle_node_chat(self, h: Any, method: str, path: str) -> bool:
+        if method != "POST":
+            self._json(h, HTTPStatus.METHOD_NOT_ALLOWED, {"ok": False, "error": "method"})
+            return True
+        try:
+            length = int(h.headers.get("Content-Length", "0"))
+            body = json.loads(h.rfile.read(length).decode()) if 0 < length <= MAX_BODY else None
+        except (ValueError, OSError):
+            body = None
+        if not isinstance(body, dict):
+            self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json"})
+            return True
+        try:
+            nid = sanitize_node_id(str(body.get("node_id") or ""))
+        except ValueError:
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return True
+        ts = float(body.get("ts") or 0)
+        nonce = str(body.get("nonce") or "")
+        if abs(time.time() - ts) > SIG_SKEW_MS / 1000 or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "stale_or_bad_nonce"})
+            return True
+        if not self.hive._verify_node_token_or_pending(nid, body):
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return True
+        with self._lock:
+            key = f"node:{nid}:{nonce}"
+            if key in self._nonces:
+                self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "replay"})
+                return True
+            self._nonces[key] = time.time() + NONCE_TTL_SEC
+        if path == "/hive/v1/chat/node_inbox":
+            self._json(h, HTTPStatus.OK, self.chat.node_inbox(nid))
+            return True
+        if path == "/hive/v1/chat/node_post":
+            try:
+                msg = self.chat.post(room=str(body.get("room") or "fleet"), sender=nid, sender_type="ai",
+                                     text=str(body.get("text") or ""), auth="node-hmac",
+                                     in_reply_to=str(body.get("in_reply_to") or "") or None)
+            except ValueError as exc:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return True
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
+            return True
+        self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+        return True
+
+    # ----------------------------------------------- local HUD (loopback)
+    def _handle_local(self, h: Any, method: str, path: str, qs: str) -> bool:
+        ip = h.client_address[0] if h.client_address else ""
+        if ip not in ("127.0.0.1", "::1"):
+            self._json(h, HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback_only"})
+            return True
+        if path == "/hive/v1/local/mobile_info":
+            self._json(h, HTTPStatus.OK, self.mobile_info())
+            return True
+        tok = (h.headers.get("X-FS-Local-Token") or "").strip()
+        if not self.local_token or not hmac.compare_digest(tok, self.local_token):
+            self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return True
+        query = urllib.parse.parse_qs(qs)
+        user = re.sub(r"[^A-Za-z0-9._-]", "", (h.headers.get("X-FS-Local-User") or "hud"))[:32] or "hud"
+        if path == "/hive/v1/chat/local/poll" and method == "GET":
+            self._json(h, HTTPStatus.OK, self.chat.poll((query.get("room") or ["fleet"])[0],
+                                                        int((query.get("since") or ["0"])[0] or 0),
+                                                        float((query.get("wait") or ["0"])[0] or 0),
+                                                        viewer=f"human:{user}@hud"))
+            return True
+        if path == "/hive/v1/chat/local/rooms" and method == "GET":
+            self._json(h, HTTPStatus.OK, {"ok": True, "rooms": self.chat.rooms(), "participants": self.chat.participants()})
+            return True
+        if path == "/hive/v1/chat/local/post" and method == "POST":
+            try:
+                length = int(h.headers.get("Content-Length", "0"))
+                body = json.loads(h.rfile.read(length).decode()) if 0 < length <= MAX_BODY else {}
+                msg = self.chat.post(room=str(body.get("room") or "fleet"), sender=f"{user}@hud", sender_type="human",
+                                     text=str(body.get("text") or ""), auth="local-hud-token")
+            except (ValueError, OSError) as exc:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return True
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
+            return True
+        self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+        return True
+
+    def mobile_info(self) -> Dict[str, Any]:
+        ips: List[str] = []
+        try:
+            from .mobile_tls import detect_lan_ipv4s
+            ips = detect_lan_ipv4s()
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "host": getattr(self.hive, "hostname", "host"),
+            "ca_fingerprint": self._ca_fp(),
+            "app_urls": [f"https://{ip}:{self.tls_port}/app/" for ip in ips],
+            "bootstrap_urls": [f"http://{ip}:8790/mobileman" for ip in ips],
+            "devices": self.devices.list(),
+        }
+
+    # ----------------------------------------------------------- static
+    def _app_version(self) -> str:
+        if not self.static_dir:
+            return "0"
+        try:
+            with open(os.path.join(self.static_dir, "version.json"), "r", encoding="utf-8") as fh:
+                return str(json.load(fh).get("app_version") or "0")
+        except (OSError, ValueError):
+            return "0"
+
+    def _assets_hash(self) -> str:
+        if not self.static_dir or not os.path.isdir(self.static_dir):
+            return ""
+        h = hashlib.sha256()
+        for root, _dirs, files in sorted(os.walk(self.static_dir)):
+            for f in sorted(files):
+                p = os.path.join(root, f)
+                h.update(os.path.relpath(p, self.static_dir).encode())
+                try:
+                    with open(p, "rb") as fh:
+                        h.update(fh.read())
+                except OSError:
+                    pass
+        return h.hexdigest()
+
+    def _ca_fp(self) -> str:
+        try:
+            return self.tls.ca_fingerprint() if self.tls is not None else ""
+        except Exception:
+            return ""
+
+    def _serve_static(self, h: Any, path: str) -> None:
+        if not self.static_dir:
+            self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "app_not_installed"})
+            return
+        rel = path[len("/app"):].lstrip("/") or "index.html"
+        if rel.endswith("/"):
+            rel += "index.html"
+        base = os.path.realpath(self.static_dir)
+        full = os.path.realpath(os.path.join(base, rel))
+        if not full.startswith(base + os.sep) or not os.path.isfile(full) or os.path.basename(full) == "bootstrap.html":
+            self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+            return
+        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        if full.endswith(".js"):
+            ctype = "text/javascript"
+        elif full.endswith(".json") and os.path.basename(full) == "manifest.json":
+            ctype = "application/manifest+json"
+        with open(full, "rb") as fh:
+            data = fh.read()
+        h.send_response(HTTPStatus.OK)
+        h.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""))
+        h.send_header("Content-Length", str(len(data)))
+        h.send_header("Cache-Control", "no-cache")
+        if os.path.basename(full) == "sw.js":
+            h.send_header("Service-Worker-Allowed", "/app/")
+        self._sec_headers(h)
+        h.end_headers()
+        h.wfile.write(data)
+
+    def _bootstrap_page(self, h: Any) -> None:
+        tpl = ""
+        if self.static_dir:
+            try:
+                with open(os.path.join(self.static_dir, "bootstrap.html"), "r", encoding="utf-8") as fh:
+                    tpl = fh.read()
+            except OSError:
+                tpl = ""
+        if not tpl:
+            tpl = ("<html><body><h1>FritShield MobileMan</h1><p>CA fingerprint: {{CA_FINGERPRINT}}</p>"
+                   "<p><a href='/mobileman/ca.crt'>Download CA</a> then open "
+                   "<a href='https://{{HOST}}:{{TLS_PORT}}/app/'>https://{{HOST}}:{{TLS_PORT}}/app/</a></p></body></html>")
+        host_hdr = (h.headers.get("Host") or "").split(":")[0]
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host_hdr or ""):
+            host_hdr = getattr(self.hive, "hostname", "localhost")
+        page = (tpl.replace("{{CA_FINGERPRINT}}", self._ca_fp() or "unavailable")
+                .replace("{{HOST}}", host_hdr).replace("{{TLS_PORT}}", str(self.tls_port)))
+        if f":{self.tls_port}" not in page and ":8791" in page:
+            page = page.replace(":8791", f":{self.tls_port}")
+        raw = page.encode()
+        h.send_response(HTTPStatus.OK)
+        h.send_header("Content-Type", "text/html; charset=utf-8")
+        h.send_header("Content-Length", str(len(raw)))
+        h.send_header("Cache-Control", "no-store")
+        h.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+        h.end_headers()
+        h.wfile.write(raw)
+
+    def _serve_ca(self, h: Any, der: bool) -> None:
+        if self.tls is None:
+            self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "tls_disabled"})
+            return
+        data = self.tls.ca_der() if der else self.tls.ca_pem()
+        h.send_response(HTTPStatus.OK)
+        h.send_header("Content-Type", "application/x-x509-ca-cert")
+        h.send_header("Content-Disposition", f'attachment; filename="fritshield-local-ca.{"crt" if der else "pem"}"')
+        h.send_header("Content-Length", str(len(data)))
+        h.send_header("Cache-Control", "no-store")
+        h.end_headers()
+        h.wfile.write(data)
+
+    # ----------------------------------------------------------- output
+    @staticmethod
+    def _sec_headers(h: Any) -> None:
+        h.send_header("Content-Security-Policy", _CSP)
+        h.send_header("X-Content-Type-Options", "nosniff")
+        h.send_header("X-Frame-Options", "DENY")
+        h.send_header("Referrer-Policy", "no-referrer")
+        h.send_header("Permissions-Policy", "geolocation=(self), camera=(), microphone=(self)")
+        h.send_header("Strict-Transport-Security", "max-age=31536000")
+
+    def _json(self, h: Any, status: int, body: Dict[str, Any]) -> None:
+        raw = json.dumps(body, separators=(",", ":"), default=str).encode()
+        h.send_response(status)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(raw)))
+        h.send_header("Cache-Control", "no-store")
+        if getattr(h.server, "fs_is_tls", False):
+            self._sec_headers(h)
+        h.end_headers()
+        h.wfile.write(raw)
+
+
+def _f(v: Any, lo: float, hi: float) -> Optional[float]:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f:
+        return None
+    return max(lo, min(hi, f))
