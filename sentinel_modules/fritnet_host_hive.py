@@ -2806,6 +2806,27 @@ class FritnetHostHive:
                 "total_contradictions": total_contradictions,
             }
 
+            registered_nodes: List[Dict[str, Any]] = []
+            if self.token_dir and os.path.isdir(self.token_dir):
+                try:
+                    for fname in sorted(os.listdir(self.token_dir)):
+                        if not fname.endswith(".token") or fname.startswith("."):
+                            continue
+                        rnid = fname[:-6]
+                        live_info = self.nodes.get(rnid)
+                        registered_nodes.append({
+                            "node_id": rnid,
+                            "online": live_info is not None,
+                            "posture": str(live_info.get("posture", "NORMAL")) if live_info else "OFFLINE",
+                            "software_version": live_info.get("software_version") if live_info else None,
+                            "inference_mode": live_info.get("inference_mode") if live_info else None,
+                            "attestation_score": float(live_info.get("attestation_score") or 0.0) if live_info else None,
+                            "last_seen_epoch": live_info.get("last_seen_epoch") if live_info else None,
+                            "resource_metrics": live_info.get("resource_metrics") if live_info else None,
+                        })
+                except OSError:
+                    pass
+
             snapshot = {
                 "schema_version": HIVE_SCHEMA_VERSION,
                 "collected_at": round(time.time(), 3),
@@ -2817,6 +2838,7 @@ class FritnetHostHive:
                 },
                 "rule_version": self.rule_version,
                 "connected_nodes": connected_nodes,
+                "registered_nodes": registered_nodes,
                 "node_count": len(connected_nodes),
                 "correlation_alerts": self.correlation_alerts[-20:],
                 "ai_advisories": self.ai_advisories[-20:],
