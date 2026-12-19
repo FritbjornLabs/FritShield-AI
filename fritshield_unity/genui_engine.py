@@ -160,6 +160,8 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
             {"id": "w5", "type": "advice_queue", "title": "AI Advice Triage Queue", "col_span": 6},
             {"id": "w6", "type": "doctor_workbench", "title": "Post-Install Doctor", "col_span": 6},
             {"id": "w7", "type": "skill_audit_log", "title": "SHA-256 Skill Audit Trail", "col_span": 6},
+            {"id": "w8", "type": "composed", "title": "System Reporting Log", "col_span": 6, "components": [{"kind": "log_stream", "source": "telemetry.journal_events", "limit": 8}]},
+            {"id": "w9", "type": "composed", "title": "AI Advisory Log", "col_span": 6, "components": [{"kind": "data_table", "source": "telemetry.live_advice", "searchable": True, "columns": [{"key": "timestamp", "label": "Time"}, {"key": "component", "label": "Target"}, {"key": "risk_level", "label": "Risk", "badge": True}, {"key": "status", "label": "Status", "badge": True}]}]},
         ],
     },
     "incident_response": {
