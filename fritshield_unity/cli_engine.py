@@ -107,8 +107,8 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
             "Each node authenticates with a 0600 `fritshield:fritshield` HMAC token and verifies Host\n"
             "commands against the pinned Host Ed25519 public key in `/etc/fritshield/host_pubkey.ed25519`."
         ),
-        "commands": ["fleet status", "fleet query <node>", "fleet message <node> <msg>", "pair generate"],
-        "skills": ["hive_fleet_status", "node_query_status", "generate_pair_code", "pair_with_host"],
+        "commands": ["fleet status", "fleet query <node>", "fleet revoke <node>", "fleet message <node> <msg>", "pair generate"],
+        "skills": ["hive_fleet_status", "node_query_status", "revoke_hive_node", "generate_pair_code", "pair_with_host"],
     },
     "c2": {
         "title": "Ed25519 Signed Command & Control (C2)",
@@ -372,7 +372,7 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "scan": {"category": "Security", "synopsis": "scan [/tmp|/var/tmp|/home]", "desc": "Request ClamAV on-demand scan on an allowlisted directory."},
     "webshield": {"category": "WebShield", "synopsis": "webshield <scan|baseline>", "desc": "Run Host WebShield SFTP integrity scan or seal authorized baseline."},
     "ai": {"category": "AI", "synopsis": "ai <status|engine <provider>|gaps|drills|rebuild|escalate-gaps>", "desc": "Inspect/configure AI engine and run Host Knowledgebank drills."},
-    "fleet": {"category": "Fleet", "synopsis": "fleet <status|query <node>|message <node> <text>|dispatch <node|*> <cmd>>", "desc": "Inspect fleet, query nodes, relay hub messages, or dispatch signed commands."},
+    "fleet": {"category": "Fleet", "synopsis": "fleet <status|query <node>|revoke <node>|message <node> <text>|dispatch <node|*> <cmd>>", "desc": "Inspect fleet, query nodes, revoke node tokens, relay hub messages, or dispatch signed commands."},
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
     "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
@@ -1061,7 +1061,9 @@ class UnityCLIEngine:
                 }
             if sub == "dispatch" and len(args) >= 3:
                 return self._run_skill_for_cli("dispatch_node_command", {"node_id": args[1], "cmd": args[2]}, raw_line=raw_line)
-            return {"ok": False, "reply": "Usage: fleet <status|query <node>|message <node> <text>|dispatch <node|*> <cmd>>", "output": ""}
+            if sub in ("revoke", "remove", "delete") and len(args) >= 2:
+                return self._run_skill_for_cli("revoke_hive_node", {"node_id": args[1]}, raw_line=raw_line)
+            return {"ok": False, "reply": "Usage: fleet <status|query <node>|revoke <node>|message <node> <text>|dispatch <node|*> <cmd>>", "output": ""}
 
         if cmd == "pair":
             sub = args[0].lower() if args else ("generate" if role == "host" else "discover")
@@ -1545,7 +1547,7 @@ class UnityCLIEngine:
             "sentinel": [("status", "Sentinel daemon status"), ("advice", "Pending AI advice queue"), ("escalate", "Escalate advice to Cloud"), ("apply", "Apply approved advice"), ("test-alert", "Send off-box test alert")],
             "webshield": [("scan", "Scan configured SFTP webroots"), ("baseline", "Accept clean SHA-256 baseline")],
             "ai": [("status", "Show AI engine config"), ("engine", "Switch active AI engine"), ("gaps", "Inspect knowledge gaps"), ("drills", "Run 24 Gemma drills"), ("rebuild", "Rebuild Gemma Modelfiles"), ("escalate-gaps", "Escalate gaps to Cloud")],
-            "fleet": [("status", "Show Host Hive fleet snapshot"), ("query", "Query specific paired node"), ("message", "Relay message via Host Hub"), ("dispatch", "Dispatch signed node command")],
+            "fleet": [("status", "Show Host Hive fleet snapshot"), ("query", "Query specific paired node"), ("revoke", "Revoke paired node token & evict"), ("message", "Relay message via Host Hub"), ("dispatch", "Dispatch signed node command")],
             "pair": [("generate", "Issue Host 10m pairing key"), ("discover", "Auto-discover Host on LAN"), ("redeem", "Redeem FRIT-XXXX-XXXX-XXXX key")],
             "c2": [("attest", "Ed25519 integrity attestation"), ("posture", "Enforce NORMAL|ELEVATED|CONTAINMENT"), ("rotate", "Rotate node credentials"), ("purge", "Purge node local AI context")],
             "updates": [("status", "Auto-updater status"), ("pull", "Trigger pull-only update check")],

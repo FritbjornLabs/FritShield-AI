@@ -231,6 +231,12 @@ def main() -> int:
     p_push.add_argument("--cmd", required=True, choices=["suite_update", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup"])
     p_push.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
 
+    p_revoke = sub.add_parser("revoke-node", help="Revoke a paired node's token and remove it from the Host Hive")
+    p_revoke.add_argument("--node", required=True, help="Target node_id to revoke (e.g. laptop-02)")
+    p_revoke.add_argument("--token-dir", default="/etc/sentinel-healer/hive_tokens")
+    p_revoke.add_argument("--snapshot-path", default="/run/sentinel-healer/hive_snapshot.json")
+    p_revoke.add_argument("--ledger-path", default="/var/lib/sentinel-healer/hive_ledger.jsonl")
+
     p_init_keys = sub.add_parser("init-c2-keys", help="Generate Ed25519 Host C2 keypair (0600 privkey, 0644 pubkey)")
     p_init_keys.add_argument("--privkey", default=DEFAULT_HOST_PRIVKEY_PATH)
     p_init_keys.add_argument("--pubkey", default=DEFAULT_HOST_PUBKEY_PATH)
@@ -255,6 +261,17 @@ def main() -> int:
     if args.mode == "push-command":
         row_id = FritnetHostHive.enqueue_local_command(args.command_db, args.node, args.cmd)
         print(json.dumps({"ok": True, "command_id": row_id, "node": args.node, "cmd": args.cmd}))
+        return 0
+
+    if args.mode == "revoke-node":
+        ledger = ForensicLedger(args.ledger_path) if os.access(os.path.dirname(args.ledger_path) or "/", os.W_OK) else None
+        hive = FritnetHostHive(
+            ledger=ledger,
+            token_dir=args.token_dir,
+            snapshot_path=args.snapshot_path,
+        )
+        res = hive.revoke_node(args.node)
+        print(json.dumps(res))
         return 0
 
     if args.mode == "init-c2-keys":

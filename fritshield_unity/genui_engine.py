@@ -662,6 +662,7 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
                                 {"type": "skill", "label": "Enforce ELEVATED", "tone": "gold", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "ELEVATED"}},
                                 {"type": "skill", "label": "CONTAINMENT", "tone": "red", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "CONTAINMENT"}},
                                 {"type": "skill", "label": "Restore NORMAL", "tone": "emerald", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "NORMAL"}},
+                                {"type": "skill", "label": "Revoke Node", "tone": "red", "skill_id": "revoke_hive_node", "params": {"node_id": node_id}},
                             ]
                             if is_host
                             else []
@@ -1295,6 +1296,16 @@ def synthesize_genui_blueprint(
                         "actions": [
                             {"type": "skill", "label": "Attest All Nodes", "tone": "cyan", "skill_id": "c2_attest_node", "params": {"node_id": "*"}},
                             {"type": "skill", "label": "Purge All AI Context", "tone": "red", "skill_id": "c2_purge_context", "params": {"node_id": "*"}},
+                        ],
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Revoke Paired Node & Token",
+                        "skill_id": "revoke_hive_node",
+                        "submit_label": "Revoke Node",
+                        "submit_tone": "red",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node ID", "type": "select", "options_source": "$nodes"},
                         ],
                     },
                 ],

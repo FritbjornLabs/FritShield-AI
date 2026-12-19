@@ -307,6 +307,33 @@ class FritnetHostHive:
                 os.unlink(tmp_path)
             raise
 
+    def revoke_node(self, node_id: str) -> Dict[str, Any]:
+        """Revokes a paired node's token and evicts it from the live Host Hive."""
+        nid = sanitize_node_id(node_id)
+        removed_files: List[str] = []
+        with self._state_lock:
+            self.node_tokens.pop(nid, None)
+            self.nodes.pop(nid, None)
+            self._pending_node_tokens.pop(nid, None)
+            self._node_model_quality.pop(nid, None)
+            if self.token_dir:
+                for suffix in (f"{nid}.token", f"{nid}.token.pending"):
+                    fpath = os.path.join(self.token_dir, suffix)
+                    if os.path.islink(fpath):
+                        raise ValueError(f"Refusing symlink node token path: {fpath}")
+                    if os.path.isfile(fpath):
+                        os.unlink(fpath)
+                        removed_files.append(fpath)
+            self._record_ledger(
+                "hive_node_revoked",
+                "warning",
+                "HIVE_NODE_REVOKED",
+                f"Revoked node '{nid}' and removed {len(removed_files)} token file(s)",
+                {"node_id": nid, "removed_files": removed_files},
+            )
+        self.export_hud_snapshot()
+        return {"ok": True, "node_id": nid, "removed_files": removed_files}
+
     def create_pairing_code(self, node_id: Optional[str] = None, ttl_sec: int = 300) -> str:
         """Creates a single-use, time-limited pairing code for zero-scp node enrollment."""
         raw = secrets.token_hex(6).upper()
@@ -1749,6 +1776,20 @@ class FritnetHostHive:
 
     def drain_local_commands(self, db_path: str) -> int:
         """Drains pending allowlisted Host-to-Workstation commands from `db_path`."""
+        # Reconcile any token files removed externally (e.g., via `fritnet_hive.py revoke-node`)
+        if self.token_dir and os.path.isdir(self.token_dir):
+            evicted = False
+            with self._state_lock:
+                for nid in list(self.nodes.keys()):
+                    tpath = os.path.join(self.token_dir, f"{nid}.token")
+                    if not os.path.exists(tpath):
+                        self.nodes.pop(nid, None)
+                        self.node_tokens.pop(nid, None)
+                        self._pending_node_tokens.pop(nid, None)
+                        evicted = True
+            if evicted:
+                self.export_hud_snapshot()
+
         if not os.path.isfile(db_path):
             return 0
         count = 0
