@@ -1256,7 +1256,7 @@
           <span class="pill pill-cyan">${esc(it.provider)} &bull; ${esc(it.intent)}</span>
         </div>
         <div>${esc(it.reply)}</div>
-        ${it.barcode_svg ? `<div class="barcode-card" style="background:#ffffff;padding:12px;border-radius:8px;display:inline-block;margin:8px 0;box-shadow:0 2px 6px rgba(0,0,0,0.3);">${it.barcode_svg}</div>` : ""}
+        ${it.barcode_svg ? `<div class="barcode-card">${it.barcode_svg}</div>` : ""}
         ${it.pair_url ? `<div style="margin:4px 0;"><a href="${esc(it.pair_url)}" target="_blank" style="color:#06b6d4;text-decoration:underline;word-break:break-all;font-size:0.85em;">${esc(it.pair_url)}</a></div>` : ""}
         ${it.output ? `<pre>${esc(it.output)}</pre>` : ""}
       </div>`
