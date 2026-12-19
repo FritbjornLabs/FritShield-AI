@@ -627,6 +627,17 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             examples=("generate a pairing key", "/pair"),
         ),
         SkillSpec(
+            id="generate_mobile_pair_code",
+            title="Generate MobileMan Phone Pairing Key",
+            category="Fleet",
+            description="Issue a single-use 10-minute MobileMan HTTPS (:8791) pairing key (mobile_operator or mobile_viewer) and print the Android setup URL & local CA fingerprint.",
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={"role": "Optional role: mobile_operator (default) or mobile_viewer"},
+            examples=("generate mobile operator code", "pair phone", "mobileman pairing key"),
+        ),
+        SkillSpec(
             id="dispatch_node_command",
             title="Dispatch Host-Signed Node Command",
             category="Fleet",
@@ -897,6 +908,22 @@ class SkillExecutor:
                 "/usr/bin/python3",
                 "/opt/sentinel-healer/fritnet_hive.py",
                 "pair",
+                "--ttl",
+                "600",
+                "--start-if-inactive",
+            ]
+        elif spec.id == "generate_mobile_pair_code":
+            m_role = str(params.get("role") or "mobile_operator").strip().lower()
+            if m_role not in ("mobile_operator", "mobile_viewer"):
+                raise SkillSecurityError(f"Invalid mobile pairing role {m_role!r}; expected mobile_operator or mobile_viewer")
+            clean["role"] = m_role
+            argv = [
+                "pkexec",
+                "/usr/bin/python3",
+                "/opt/sentinel-healer/fritnet_hive.py",
+                "pair",
+                "--role",
+                m_role,
                 "--ttl",
                 "600",
                 "--start-if-inactive",
@@ -1395,6 +1422,8 @@ class SkillExecutor:
     def _simulate_sandbox_mutation(self, spec: SkillSpec, argv: List[str], params: Dict[str, Any]) -> str:
         if spec.id == "generate_pair_code" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
+        if spec.id == "generate_mobile_pair_code" and self.hive_bus is not None:
+            return json.dumps({"sandbox": True, "role": params.get("role", "mobile_operator"), "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
         if spec.id == "pair_with_host" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "paired": self.hive_bus.redeem_sandbox_pair_code(params["pair_code"])}, indent=2)
         if spec.id == "dispatch_node_command" and self.hive_bus is not None:

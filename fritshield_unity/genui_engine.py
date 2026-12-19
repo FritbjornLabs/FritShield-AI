@@ -817,11 +817,16 @@ def synthesize_genui_blueprint(
                 },
                 {
                     "title": "3. Issue Single-Use 10m Pairing Key",
-                    "detail": "Generate a cryptographic FRIT-XXXX-XXXX-XXXX key (1-click Approval Card).",
-                    "action": {"type": "skill", "label": "Generate Key", "tone": "emerald", "skill_id": "generate_pair_code", "params": {}},
+                    "detail": "Generate a cryptographic FRIT-XXXX-XXXX-XXXX key for a workstation (1-click Approval Card).",
+                    "action": {"type": "skill", "label": "Generate Node Key", "tone": "emerald", "skill_id": "generate_pair_code", "params": {}},
                 },
                 {
-                    "title": "4. Attest Newly Paired Fleet",
+                    "title": "4. Pair MobileMan Phone (Operator)",
+                    "detail": "Issue a single-use mobile_operator key for HTTPS (:8791) and print the Android setup link & CA fingerprint.",
+                    "action": {"type": "skill", "label": "Pair Phone", "tone": "cyan", "skill_id": "generate_mobile_pair_code", "params": {"role": "mobile_operator"}},
+                },
+                {
+                    "title": "5. Attest Newly Paired Fleet",
                     "detail": "Verify Ed25519 pinning and 100% attestation once the node joins.",
                     "action": {"type": "skill", "label": "Attest All", "tone": "gold", "skill_id": "c2_attest_node", "params": {"node_id": "*"}},
                 },

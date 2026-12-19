@@ -978,7 +978,7 @@
         )
         .join("");
       const pairControl = isHost
-        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
+        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-cyan btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}' type="button">Pair MobileMan Phone</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
         : `<div class="inline-form"><input id="node-pair-input" placeholder="FRIT-XXXX-XXXX-XXXX"><button class="btn btn-emerald btn-sm" id="btn-node-pair" type="button">Pair With Host</button></div>`;
       return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
     }

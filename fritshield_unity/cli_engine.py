@@ -108,7 +108,7 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
             "commands against the pinned Host Ed25519 public key in `/etc/fritshield/host_pubkey.ed25519`."
         ),
         "commands": ["fleet status", "fleet query <node>", "fleet revoke <node>", "fleet message <node> <msg>", "pair generate"],
-        "skills": ["hive_fleet_status", "node_query_status", "revoke_hive_node", "generate_pair_code", "pair_with_host"],
+        "skills": ["hive_fleet_status", "node_query_status", "revoke_hive_node", "generate_pair_code", "generate_mobile_pair_code", "pair_with_host"],
     },
     "c2": {
         "title": "Ed25519 Signed Command & Control (C2)",

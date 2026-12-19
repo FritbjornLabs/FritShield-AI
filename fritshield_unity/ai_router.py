@@ -497,6 +497,9 @@ class UnityAIRouter:
         m_pair = re.search(r"\b(FRIT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4})\b", text, re.I)
         if m_pair:
             return {"intent": "run_skill", "skill_id": "pair_with_host", "params": {"pair_code": m_pair.group(1).upper()}}
+        if ("pair" in low or "pairing" in low or "mobileman" in low or "phone" in low) and any(w in low for w in ("mobile", "phone", "android", "mobileman")) and any(w in low for w in ("pair", "pairing", "generate", "create", "new", "code", "key", "operator", "viewer")):
+            role = "mobile_viewer" if "viewer" in low else "mobile_operator"
+            return {"intent": "run_skill", "skill_id": "generate_mobile_pair_code", "params": {"role": role}}
         if ("pair" in low or "pairing" in low) and any(w in low for w in ("generate", "create", "new", "code", "key", "laptop", "node")):
             return {"intent": "run_skill", "skill_id": "generate_pair_code", "params": {}}
 
