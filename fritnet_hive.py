@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -226,6 +227,10 @@ def main() -> int:
     p_pair.add_argument("--tls-port", type=int, default=DEFAULT_MOBILE_TLS_PORT, help="MobileMan HTTPS port (default: 8791)")
     p_pair.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT, help="Host Hive listening port (default: 8790)")
     p_pair.add_argument("--start-if-inactive", action="store_true", help="Start fritnet-host-hive.service if not already active (requires root)")
+    p_pair.add_argument("--qr", "--barcode", action="store_true", dest="qr", help="Print a scannable ANSI QR barcode in the terminal")
+    p_pair.add_argument("--ssh-user", default="", help="Prefill SSH username for mobile login (defaults to current desktop user)")
+    p_pair.add_argument("--ssh-key", default="", help="Prefill SSH public key (string or path) for mobile login")
+    p_pair.add_argument("--ssh-port", type=int, default=22, help="Host SSH port (default: 22)")
 
     p_disc = sub.add_parser("discover", help="Discover Fritnet Host Hive on LAN/Tailscale")
     p_disc.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT)
@@ -364,12 +369,50 @@ def main() -> int:
                     ca_fp = ca_auth.ca_fingerprint()[:16]
             except Exception:
                 ca_fp = ""
+
+            from sentinel_modules.ssh_auth import resolve_ssh_user
+            ssh_user = getattr(args, "ssh_user", "") or resolve_ssh_user()[0]
+            ssh_port = int(getattr(args, "ssh_port", 22) or 22)
+
+            params = [f"pair={code}"]
+            if ca_fp:
+                params.append(f"fp={ca_fp}")
+            if ssh_user:
+                params.append(f"ssh_user={urllib.parse.quote(ssh_user)}")
+            params.append(f"ssh_host={lan_ip}")
+            params.append(f"ssh_port={ssh_port}")
+
+            ssh_key_arg = getattr(args, "ssh_key", "")
+            if ssh_key_arg:
+                key_text = ""
+                if os.path.isfile(ssh_key_arg):
+                    try:
+                        with open(ssh_key_arg, "r", encoding="utf-8") as kf:
+                            key_text = kf.read().strip()
+                    except OSError:
+                        pass
+                else:
+                    key_text = ssh_key_arg.strip()
+                if key_text:
+                    params.append(f"ssh_key={urllib.parse.quote(key_text)}")
+
+            pair_url = f"https://{lan_ip}:{tls_port}/app/#" + "&".join(params)
             print(f"[hive] MobileMan pairing code (role={args.role}, valid {enq['ttl_sec']}s): {code}")
             print(f"[hive] First-time CA setup (Android): http://{lan_ip}:{hive_port}/mobileman")
-            pair_url = f"https://{lan_ip}:{tls_port}/app/#pair={code}" + (f"&fp={ca_fp}" if ca_fp else "")
             print(f"[hive] MobileMan HTTPS pair URL: {pair_url}")
             if ca_fp:
                 print(f"[hive] FritShield Local CA fingerprint: {ca_fp}")
+            print(f"[hive] SSH Login for Phone: ssh {ssh_user}@{lan_ip} -p {ssh_port}")
+
+            should_qr = bool(getattr(args, "qr", False) or sys.stdout.isatty())
+            if should_qr:
+                try:
+                    from sentinel_modules.qr_code import render_terminal_qr
+                    print("\n[hive] Scan with Phone Camera / MobileMan Barcode Reader:")
+                    print(render_terminal_qr(pair_url))
+                    print("")
+                except Exception as qerr:
+                    print(f"[hive] (barcode render skipped: {qerr})")
             return 0
         fp = ""
         if args.c2_pubkey and os.path.isfile(args.c2_pubkey) and not os.path.islink(args.c2_pubkey):
