@@ -210,6 +210,8 @@ class UnityRuntime:
                 "skills": self.executor.list_skills(),
                 "approvals": self.executor.list_approvals(),
                 "fleet": self.hive_bus.get_fleet_snapshot(),
+                "messages": self.hive_bus.get_messages(),
+                "journal": self.telemetry.get_journal(limit=20),
                 "updater": self.hive_bus.get_updater_status(),
                 "audit_verify": self.audit.verify(),
                 "audit_recent": self.audit.recent(25),

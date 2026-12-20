@@ -828,8 +828,6 @@
             </div>`;
         }
         const pendingItems = liveItems.filter((it) => String(it.status || "").toLowerCase() === "pending");
-        const firstPending = pendingItems[0] || null;
-        const idx = firstPending && Number.isFinite(Number(firstPending.index)) ? Number(firstPending.index) : null;
         const displayItems = pendingItems.length ? pendingItems : liveItems;
         return `
           <div>
@@ -837,17 +835,26 @@
               .slice(0, 3)
               .map(
                 (it, i) => `
-              <div class="node-row" style="flex-direction: column; align-items: flex-start; gap: 0.35rem; padding: 0.5rem; background: var(--bg-hover); border-radius: 4px; margin-bottom: 0.5rem;">
-                <div style="display: flex; justify-content: space-between; width: 100%;">
-                  <strong>#${esc(it.index ?? (i + 1))} ${esc(it.component || "Unknown Target")}</strong>
+              <div class="node-row" style="flex-direction: column; align-items: flex-start; gap: 0.45rem; padding: 0.65rem; background: var(--bg-hover); border-radius: 6px; margin-bottom: 0.5rem; border: 1px solid var(--border-color);">
+                <div style="display: flex; justify-content: space-between; width: 100%; align-items: center;">
+                  <strong style="font-size: 1.05em; color: var(--text-color);">#${esc(it.index ?? (i + 1))} ${esc(it.component || "Unknown Target")}</strong>
                   <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk_level || "review").toUpperCase()}</span>
                 </div>
-                <div class="muted" style="font-size: 0.85em; display: flex; gap: 0.5rem;">
-                  <span><strong>Risk:</strong> <span style="color: var(--${String(it.risk_level).toLowerCase() === 'high' ? 'red' : String(it.risk_level).toLowerCase() === 'medium' ? 'gold' : 'cyan'})">${esc(it.risk_level || 'Unknown')}</span></span>
-                  <span><strong>Verdict:</strong> ${esc(it.verdict || 'Unknown')}</span>
+                <div class="muted" style="font-size: 0.85em; display: flex; flex-wrap: wrap; gap: 0.75rem;">
+                  <span><strong>Risk:</strong> <span style="color: var(--${String(it.risk_level).toLowerCase() === 'high' ? 'red' : String(it.risk_level).toLowerCase() === 'medium' ? 'gold' : 'cyan'}); font-weight: 600;">${esc(it.risk_level || 'Unknown')}</span></span>
+                  <span><strong>Verdict:</strong> ${esc(it.verdict || 'Analysis pending')}</span>
                 </div>
-                <div style="font-size: 0.9em; margin-top: 0.15rem; line-height: 1.35;">
-                  ${esc(it.root_cause || it.description || it.title || "No detailed root cause available.")}
+                <div style="font-size: 0.9em; margin-top: 0.25rem; line-height: 1.4; color: var(--text-color);">
+                  <strong>Issue:</strong> ${esc(it.root_cause || it.description || it.title || "No detailed root cause available.")}
+                </div>
+                <div style="font-size: 0.9em; margin-top: 0.15rem; line-height: 1.4; color: var(--emerald);">
+                  <strong>Proposed Fix:</strong> ${esc(it.proposed_fix || it.remediation || it.advice || "Escalate to AI for detailed fix plan.")}
+                </div>
+                <div class="btn-row" style="margin-top: 0.5rem; width: 100%; justify-content: flex-end;">
+                  ${String(it.status || "").toLowerCase() === "pending" ? `
+                    <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: Number(it.index ?? (i + 1)) }))}' type="button">Escalate to AI</button>
+                    <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: Number(it.index ?? (i + 1)) }))}' type="button">Apply Fix</button>
+                  ` : `<span class="muted" style="font-size: 0.85em;">Resolved</span>`}
                 </div>
               </div>`
               )
@@ -856,12 +863,6 @@
           </div>
           <div class="btn-row" style="margin-top:0.45rem;">
             <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-            ${
-              idx !== null
-                ? `<button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
-            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>`
-                : ""
-            }
           </div>`;
       }
       const sandboxIdx = getFirstPendingAdviceIndex(state) ?? 1;
@@ -1464,9 +1465,51 @@
     }
   }
 
+  function renderMessages(messages) {
+    const box = document.getElementById("ai-chat-box");
+    if (!box) return;
+    if (!messages || !messages.length) {
+      box.innerHTML = '<div class="muted">No comms yet...</div>';
+      return;
+    }
+    box.innerHTML = messages.map(m => {
+      const time = new Date(m.ts_epoch * 1000).toLocaleTimeString();
+      let color = "var(--text-color)";
+      if (m.kind === "alert") color = "var(--gold)";
+      if (m.kind === "action") color = "var(--emerald)";
+      return `<div style="margin-bottom: 0.25rem;">
+        <span class="muted">[${time}]</span> 
+        <strong style="color: var(--cyan);">${m.from} &rarr; ${m.to}</strong> 
+        <span style="color: ${color};">[${m.kind}]</span> 
+        ${m.summary}
+      </div>`;
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderJournal(journal) {
+    const box = document.getElementById("system-log-box");
+    if (!box) return;
+    if (!journal || !journal.length) {
+      box.innerHTML = '<div class="muted">No logs available...</div>';
+      return;
+    }
+    box.innerHTML = journal.map(j => {
+      const time = new Date(j.__REALTIME_TIMESTAMP ? parseInt(j.__REALTIME_TIMESTAMP)/1000 : Date.now()).toLocaleTimeString();
+      const msg = j.MESSAGE || JSON.stringify(j);
+      const unit = j._SYSTEMD_UNIT || "kernel";
+      return `<div style="margin-bottom: 0.15rem;">
+        <span class="muted">[${time}] [${unit}]</span> ${msg}
+      </div>`;
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
   async function refreshState() {
     currentState = await apiGet("/api/v1/state");
     renderVitalsBar(currentState.telemetry);
+    renderMessages(currentState.messages);
+    renderJournal(currentState.journal);
     const rolePill = document.getElementById("role-pill");
     rolePill.textContent = currentState.role === "host" ? "HOST EDITION" : "NODE EDITION";
     rolePill.className = `pill ${currentState.role === "host" ? "pill-emerald" : "pill-cyan"}`;

@@ -184,6 +184,33 @@
       <div id="stage-transcript" class="stage-transcript"></div>
     </section>
 
+
+    <!-- System Log and AI Chat Box -->
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; margin-bottom: 1rem;">
+      <section class="panel" style="margin: 0;">
+        <div class="panel-head">
+          <div>
+            <h2>AI Comms Chat</h2>
+            <span class="muted">Live messages between AI, Nodes, and Mobileman</span>
+          </div>
+        </div>
+        <div id="ai-chat-box" style="height: 250px; overflow-y: auto; background: var(--bg-deep); padding: 0.75rem; border-radius: 4px; font-family: monospace; font-size: 0.85em; display: flex; flex-direction: column; gap: 0.5rem;">
+          <div class="muted">No comms yet...</div>
+        </div>
+      </section>
+
+      <section class="panel" style="margin: 0;">
+        <div class="panel-head">
+          <div>
+            <h2>System Reporting Log</h2>
+            <span class="muted">Live system & telemetry events</span>
+          </div>
+        </div>
+        <div id="system-log-box" style="height: 250px; overflow-y: auto; background: var(--bg-deep); padding: 0.75rem; border-radius: 4px; font-family: monospace; font-size: 0.85em; white-space: pre-wrap;">
+          <div class="muted">No logs available...</div>
+        </div>
+      </section>
+    </div>
     <!-- Self-Ordering Dual-Package Setup Pipeline -->
     <section class="panel">
       <div class="panel-head">
