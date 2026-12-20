@@ -442,6 +442,11 @@ def ollama_tool_schemas(include_actions: bool = False) -> List[Dict[str, Any]]:
                 },
             },
         })
+    try:
+        from .bashcraft import bashcraft_tool_schemas
+        out.extend(bashcraft_tool_schemas())
+    except Exception:
+        pass
     return out
 
 
@@ -584,7 +589,19 @@ def answer_question(
                             args = json.loads(args)
                         except ValueError:
                             args = {}
-                    res_txt = _call_tool(name, args if isinstance(args, dict) else {})
+                    if name == "bashcraft_list":
+                        from .bashcraft import list_bashcraft_tools
+                        res_txt = json.dumps(list_bashcraft_tools(), indent=2)
+                    elif name == "bashcraft_run":
+                        from .bashcraft import execute_bashcraft_tool
+                        bc_res = execute_bashcraft_tool(
+                            str((args if isinstance(args, dict) else {}).get("tool_id") or ""),
+                            reason=str((args if isinstance(args, dict) else {}).get("reason") or ""),
+                            allow_privileged=False,
+                        )
+                        res_txt = bc_res.get("output") or bc_res.get("error") or json.dumps(bc_res)
+                    else:
+                        res_txt = _call_tool(name, args if isinstance(args, dict) else {})
                     results.setdefault(name, res_txt)
                     emit({"type": "tool", "name": name, "summary": res_txt.splitlines()[0][:160] if res_txt else ""})
                     msgs.append({"role": "tool", "content": res_txt, "tool_name": name})
