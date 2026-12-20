@@ -485,6 +485,12 @@ def main() -> int:
                 static_dir = args.mobileman_dir if os.path.isdir(args.mobileman_dir) else None
                 state_parent = os.path.dirname(os.path.abspath(args.command_db)) or "/var/lib/sentinel-healer"
                 local_tok_path = "/run/sentinel-healer/hive_chat.token"
+                local_tok_gid = None
+                try:
+                    import grp
+                    local_tok_gid = grp.getgrnam("adm").gr_gid
+                except Exception:
+                    local_tok_gid = None
                 gw = MobileGateway(
                     hive,
                     static_dir=static_dir,
@@ -493,6 +499,7 @@ def main() -> int:
                     chat_log_path=os.path.join(state_parent, "hive_chat.jsonl"),
                     lan_state_path=os.path.join(state_parent, "lan_watch.json"),
                     local_token_path=local_tok_path if os.geteuid() == 0 else None,
+                    local_token_gid=local_tok_gid,
                 )
             except Exception as exc:
                 print(f"[fritnet-host-hive] WARNING: MobileMan TLS gateway disabled: {exc}", file=sys.stderr, flush=True)

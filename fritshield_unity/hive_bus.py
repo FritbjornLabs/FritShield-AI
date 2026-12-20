@@ -20,6 +20,8 @@ import secrets
 import socket
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,10 +35,14 @@ class HubAndSpokeHiveBus:
         sandbox_mode: bool = True,
         live_hive_snapshot: str = "/run/sentinel-healer/hive_snapshot.json",
         live_updater_status: str = "/run/sentinel-healer/updater_status.json",
+        live_chat_token_path: str = "/run/sentinel-healer/hive_chat.token",
+        live_hive_url: str = "http://127.0.0.1:8790",
     ) -> None:
         self.sandbox_mode = bool(sandbox_mode)
         self.live_hive_snapshot = Path(live_hive_snapshot)
         self.live_updater_status = Path(live_updater_status)
+        self.live_chat_token_path = Path(live_chat_token_path)
+        self.live_hive_url = live_hive_url.rstrip("/")
         self._lock = threading.RLock()
         now = time.time()
         self._pair_codes: Dict[str, Dict[str, Any]] = {}
@@ -323,22 +329,188 @@ class HubAndSpokeHiveBus:
             ],
         }
 
+    def _read_local_chat_token(self) -> Optional[str]:
+        try:
+            if self.live_chat_token_path.is_file() and not self.live_chat_token_path.is_symlink():
+                tok = self.live_chat_token_path.read_text(encoding="utf-8").strip()
+                return tok or None
+        except Exception:
+            pass
+        return None
+
+    def _hive_local_request(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+        *,
+        user: str = "hud",
+        timeout: float = 3.0,
+    ) -> Optional[Dict[str, Any]]:
+        tok = self._read_local_chat_token()
+        if not tok:
+            return None
+        url = f"{self.live_hive_url}{path}"
+        headers = {
+            "X-FS-Local-Token": tok,
+            "X-FS-Local-User": user,
+            "Content-Type": "application/json",
+        }
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw else {}
+                return parsed if isinstance(parsed, dict) else None
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw) if raw else {}
+                if isinstance(parsed, dict):
+                    parsed.setdefault("http_status", exc.code)
+                    return parsed
+            except Exception:
+                pass
+            return {"ok": False, "error": f"http_{exc.code}", "http_status": exc.code}
+        except Exception:
+            return None
+
+    def get_chat_room(self, *, room: str = "fleet", since: int = 0) -> Dict[str, Any]:
+        live_poll = self._hive_local_request("GET", f"/hive/v1/chat/local/poll?room={room}&since={int(since)}&wait=0")
+        live_rooms = self._hive_local_request("GET", "/hive/v1/chat/local/rooms")
+        if isinstance(live_poll, dict) and live_poll.get("ok"):
+            msgs = live_poll.get("messages") or []
+            participants = (live_rooms or {}).get("participants") or []
+            return {
+                "ok": True,
+                "live": True,
+                "room": room,
+                "messages": msgs,
+                "next": live_poll.get("next", 0),
+                "floor": live_poll.get("floor") or {},
+                "participants": participants,
+            }
+        with self._lock:
+            msgs = [
+                {
+                    "seq": i + 1,
+                    "id": m["id"],
+                    "room": room,
+                    "ts": m["ts_epoch"],
+                    "from": m["from"],
+                    "from_type": m.get("from_type") or ("system" if m["kind"] in ("policy_sync", "alert", "system_log") else "ai"),
+                    "to": m.get("to", "BROADCAST"),
+                    "kind": m.get("kind", "chat"),
+                    "text": m.get("text") or m.get("summary") or "",
+                    "mentions": m.get("mentions") or [],
+                }
+                for i, m in enumerate(self._messages)
+            ]
+            participants = [{"id": "host", "type": "ai", "online": True}]
+            for nid, nd in self._sandbox_nodes.items():
+                participants.append({"id": nid, "type": "ai", "online": True, "tier": nd.get("hardware_tier", 0)})
+            return {
+                "ok": True,
+                "live": False,
+                "room": room,
+                "messages": [m for m in msgs if m["seq"] > int(since)],
+                "next": len(msgs),
+                "floor": {"holder": None, "queue": [], "hop": 0},
+                "participants": participants,
+            }
+
+    def post_chat_message(self, text: str, *, room: str = "fleet", user: str = "operator") -> Dict[str, Any]:
+        clean = str(text or "").strip()
+        if not clean:
+            return {"ok": False, "error": "empty_message"}
+        live_res = self._hive_local_request(
+            "POST",
+            "/hive/v1/chat/local/post",
+            {"room": room, "text": clean},
+            user=user,
+            timeout=5.0,
+        )
+        if isinstance(live_res, dict) and live_res.get("ok"):
+            return {**live_res, "live": True}
+        if isinstance(live_res, dict) and live_res.get("error"):
+            return live_res
+        entry = self._record_message(
+            sender=f"{user}@hud",
+            recipient="BROADCAST",
+            kind="chat",
+            summary=clean,
+            from_type="human",
+        )
+        return {"ok": True, "live": False, "message": entry}
+
+    def send_live_command(
+        self,
+        *,
+        action: str,
+        target_node: str = "*",
+        cmd: Optional[str] = None,
+        confirm_id: Optional[str] = None,
+        user: str = "operator",
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"action": action, "target_node": target_node}
+        if cmd is not None:
+            payload["cmd"] = cmd
+        if confirm_id is not None:
+            payload["confirm_id"] = confirm_id
+        live_res = self._hive_local_request(
+            "POST",
+            "/hive/v1/chat/local/command",
+            payload,
+            user=user,
+            timeout=5.0,
+        )
+        if isinstance(live_res, dict) and (live_res.get("ok") or live_res.get("confirm_required") or live_res.get("error")):
+            return {**live_res, "live": True}
+        return self.dispatch_hub_command(target_node, f"{action}:{cmd}" if cmd else action)
+
     def get_messages(self) -> List[Dict[str, Any]]:
+        room_data = self.get_chat_room(room="fleet", since=0)
+        if room_data.get("live"):
+            out = []
+            for m in room_data.get("messages") or []:
+                out.append({
+                    "id": m.get("id"),
+                    "seq": m.get("seq"),
+                    "ts_epoch": m.get("ts") or time.time(),
+                    "from": m.get("from") or "system",
+                    "from_type": m.get("from_type") or "system",
+                    "to": ", ".join(m.get("mentions") or []) or "BROADCAST",
+                    "kind": m.get("from_type") or "chat",
+                    "summary": m.get("text") or "",
+                    "text": m.get("text") or "",
+                })
+            return out[-150:]
         with self._lock:
             return list(self._messages)
 
-    def _record_message(self, *, sender: str, recipient: str, kind: str, summary: str) -> Dict[str, Any]:
+    def _record_message(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        kind: str,
+        summary: str,
+        from_type: str = "system",
+    ) -> Dict[str, Any]:
         with self._lock:
             entry = {
                 "id": f"msg-{secrets.token_hex(4)}",
                 "ts_epoch": round(time.time(), 3),
                 "from": sender,
+                "from_type": from_type,
                 "to": recipient,
                 "via": "ed25519-host-hub",
                 "kind": kind,
                 "summary": summary,
+                "text": summary,
             }
             self._messages.append(entry)
-            if len(self._messages) > 100:
-                self._messages = self._messages[-100:]
+            if len(self._messages) > 200:
+                self._messages = self._messages[-200:]
             return entry

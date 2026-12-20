@@ -85,8 +85,12 @@
       <div class="cli-input-wrap">
         <div id="cli-suggest" class="cli-suggest hidden" role="listbox"></div>
         <form id="cli-form" class="cli-form">
+          <select id="cli-target-node" class="compact-select" aria-label="Target node for CLI" title="Run locally or dispatch to any paired node">
+            <option value="local">Target: Local</option>
+            <option value="*">Target: * (All Nodes)</option>
+          </select>
           <span id="cli-prompt-label" class="cli-prompt-label">fritshield [HOST|SANDBOX] $</span>
-          <input id="cli-input" type="text" placeholder="Type any command (e.g. 'man c2', 'ask which services can I restart?', 'skills | grep -i host', 'ui build service manager') — press Tab to autocomplete" autocomplete="off" spellcheck="false">
+          <input id="cli-input" type="text" placeholder="Type any /command, CLI command, or plain English (e.g. '/doctor', 'man c2', 'run malware scan') — Tab to autocomplete" autocomplete="off" spellcheck="false">
           <button class="btn btn-emerald btn-sm" type="submit">Run</button>
         </form>
       </div>
@@ -176,41 +180,44 @@
           <button id="btn-clear-stage" class="btn btn-ghost btn-sm" type="button">Clear Stage</button>
         </div>
       </div>
-      <form id="ai-form" class="ai-input-row">
-        <input id="ai-prompt" type="text" placeholder="Ask Unity AI or type /command (e.g. '/doctor', 'scan /tmp', 'build a USB & malware triage station with charts', 'enforce ELEVATED posture on laptop-tier0-sandbox')..." autocomplete="off">
-        <button class="btn btn-primary" type="submit">Execute on Stage</button>
-      </form>
+      <div class="cli-input-wrap" style="position:relative;">
+        <div id="stage-suggest" class="cli-suggest hidden" role="listbox"></div>
+        <form id="ai-form" class="ai-input-row">
+          <select id="stage-target-node" class="compact-select" aria-label="Target node for Stage command" title="Execute on Local Host or send remotely to any paired node">
+            <option value="local">Local (Host)</option>
+            <option value="*">* (All Nodes)</option>
+          </select>
+          <input id="ai-prompt" type="text" placeholder="Ask Unity AI, type /command for dropdown, or plain English (e.g. '/doctor', 'run malware scan', 'check endpoint health')..." autocomplete="off">
+          <button class="btn btn-primary" type="submit">Execute on Stage</button>
+        </form>
+      </div>
       <div id="quick-chips" class="chips"></div>
       <div id="stage-transcript" class="stage-transcript"></div>
     </section>
 
-
-    <!-- System Log and AI Chat Box -->
-    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1rem; margin-bottom: 1rem;">
-      <section class="panel" style="margin: 0;">
-        <div class="panel-head">
-          <div>
-            <h2>AI Comms Chat</h2>
-            <span class="muted">Live messages between AI, Nodes, and Mobileman</span>
-          </div>
+    <!-- Unified Fleet Chat Room & Integrated System Reporting Log -->
+    <section id="fleet-chat-panel" class="panel chat-room-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Fleet AI Chat Room &amp; System Broadcasts <span id="chat-mode-pill" class="pill pill-cyan">LIVE MESH</span></h2>
+          <span class="muted">Tamper-evident shared room: all AI/human comms + every node &amp; system event broadcast</span>
         </div>
-        <div id="ai-chat-box" style="height: 250px; overflow-y: auto; background: var(--bg-deep); padding: 0.75rem; border-radius: 4px; font-family: monospace; font-size: 0.85em; display: flex; flex-direction: column; gap: 0.5rem;">
-          <div class="muted">No comms yet...</div>
+        <div class="btn-row">
+          <button class="btn btn-sm chat-filter-btn active" data-chat-filter="all" type="button">All Events</button>
+          <button class="btn btn-sm chat-filter-btn" data-chat-filter="chat" type="button">Chat Only</button>
+          <button class="btn btn-sm chat-filter-btn" data-chat-filter="system" type="button">System &amp; Nodes</button>
         </div>
-      </section>
-
-      <section class="panel" style="margin: 0;">
-        <div class="panel-head">
-          <div>
-            <h2>System Reporting Log</h2>
-            <span class="muted">Live system & telemetry events</span>
-          </div>
-        </div>
-        <div id="system-log-box" style="height: 250px; overflow-y: auto; background: var(--bg-deep); padding: 0.75rem; border-radius: 4px; font-family: monospace; font-size: 0.85em; white-space: pre-wrap;">
-          <div class="muted">No logs available...</div>
-        </div>
-      </section>
-    </div>
+      </div>
+      <div id="chat-participants" class="chips" style="margin-bottom:0.6rem;"></div>
+      <div id="ai-chat-box" class="chat-room-log" role="log" aria-live="polite">
+        <div class="muted">Connecting to Fleet Chat Room...</div>
+      </div>
+      <div id="chat-mentions" class="chips" style="margin-top:0.55rem;"></div>
+      <form id="chat-form" class="ai-input-row" style="margin-top:0.5rem;">
+        <input id="chat-input" type="text" placeholder="Message the Fleet Chat Room (use @host, @all, or @<node_id> to address an AI)..." autocomplete="off">
+        <button class="btn btn-emerald" type="submit">Send to Room</button>
+      </form>
+    </section>
     <!-- Self-Ordering Dual-Package Setup Pipeline -->
     <section class="panel">
       <div class="panel-head">

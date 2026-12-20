@@ -324,7 +324,7 @@ class HiveChatRelay:
         return {"ok": True, "messages": msgs[-100:], "next": nxt, "floor": self.floor(room)}
 
     def node_inbox(self, node_id: str, since: int = 0) -> Dict[str, Any]:
-        """Messages a node AI must answer: rooms where it holds the floor (plus recent context)."""
+        """Messages a node AI must answer plus full room feed since `since` for local logging."""
         with self._lock:
             self._seen[participant_id("ai", node_id)] = time.time()
             self._inbox_seen[node_id] = time.time()
@@ -337,7 +337,8 @@ class HiveChatRelay:
                 ctx = list(msgs)[-12:]
                 if ctx:
                     out.append({"room": room, "floor": True, "trigger": ctx[-1], "context": ctx})
-            return {"ok": True, "turns": out, "seq": self._seq}
+            feed = [m for m in self._rooms.get("fleet", []) if m["seq"] > int(since)][-100:]
+            return {"ok": True, "turns": out, "feed": feed, "seq": self._seq}
 
     def rooms(self) -> List[Dict[str, Any]]:
         with self._lock:

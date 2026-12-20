@@ -559,19 +559,36 @@ class UnityTelemetryCollector:
         raw_advice = bridge.get("advice") if isinstance(bridge, dict) and isinstance(bridge.get("advice"), list) else []
         live_advice = []
         for a in raw_advice:
-            anom = a.get("anomaly") or {}
-            adv = a.get("advice") or {}
+            if not isinstance(a, dict):
+                continue
+            anom = a.get("anomaly") if isinstance(a.get("anomaly"), dict) else {}
+            adv = a.get("advice") if isinstance(a.get("advice"), dict) else {}
+            component = str(anom.get("component") or a.get("component") or "").strip() or "System Anomaly"
+            code = str(anom.get("code") or a.get("code") or "").strip()
+            description = str(anom.get("description") or a.get("description") or "").strip()
+            raw_risk = str(adv.get("risk_level") or a.get("risk_level") or a.get("severity") or "info").strip()
+            risk_level = raw_risk.upper() if raw_risk else "INFO"
+            verdict = str(adv.get("verdict") or a.get("verdict") or "").strip()
+            confidence = adv.get("confidence", a.get("confidence"))
+            root_cause = str(adv.get("root_cause") or a.get("root_cause") or description or "").strip()
+            cmds = adv.get("remediation_commands") or a.get("remediation_commands") or []
+            proposed_fix = str(a.get("proposed_fix") or "").strip()
+            if not proposed_fix and isinstance(cmds, list) and cmds:
+                proposed_fix = "; ".join(str(c) for c in cmds)
             live_advice.append({
                 "index": a.get("index"),
                 "status": a.get("status", "unknown"),
                 "timestamp": a.get("timestamp", ""),
-                "component": anom.get("component", "Unknown Target"),
-                "description": anom.get("description", ""),
-                "risk_level": str(adv.get("risk_level", "unknown")).upper(),
-                "verdict": adv.get("verdict", ""),
-                "root_cause": adv.get("root_cause", ""),
-                "proposed_fix": ", ".join(adv.get("remediation_commands", [])),
-                "title": f"[{str(adv.get('risk_level', 'unknown')).upper()}] {anom.get('component', 'Unknown')} - {adv.get('root_cause', '')}"
+                "component": component,
+                "code": code,
+                "description": description,
+                "risk_level": risk_level,
+                "verdict": verdict,
+                "confidence": confidence,
+                "root_cause": root_cause,
+                "remediation_commands": cmds if isinstance(cmds, list) else [],
+                "proposed_fix": proposed_fix,
+                "title": f"[{risk_level}] {component} - {root_cause or 'Pending triage'}"
             })
         bridge_ledger = bridge.get("ledger") if isinstance(bridge, dict) and isinstance(bridge.get("ledger"), dict) else None
         bridge_gaps = bridge.get("knowledge_gaps") if isinstance(bridge, dict) and isinstance(bridge.get("knowledge_gaps"), dict) else None
