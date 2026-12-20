@@ -376,6 +376,7 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
     "remote": {"category": "Fleet C2", "synopsis": "remote <node|*> <command or plain English>", "desc": "Send a governed CLI command or plain-English instruction to any paired node (or * for all)."},
+    "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>>", "desc": "List or run governed BashCraft IT diagnostic & maintenance tools."},
     "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
     "audit": {"category": "Forensics", "synopsis": "audit <verify|tail [n]|search <term>>", "desc": "Cryptographically verify, tail, or search the SHA-256 forensic ledger."},
     "pipeline": {"category": "Deployment", "synopsis": "pipeline <status|next|run-all|reset>", "desc": "Inspect or advance the self-ordering Host/Node setup pipeline."},
@@ -1182,6 +1183,27 @@ class UnityCLIEngine:
             if sub.upper().startswith("FRIT-"):
                 return self._run_skill_for_cli("pair_with_host", {"pair_code": sub.upper()}, raw_line=raw_line)
             return {"ok": False, "reply": "Usage: pair <generate|discover|redeem <FRIT-XXXX-XXXX-XXXX>>", "output": ""}
+
+        if cmd == "bashcraft":
+            from sentinel_modules.bashcraft import execute_bashcraft_tool, list_bashcraft_tools
+            sub = args[0].lower() if args else "list"
+            if sub == "list":
+                tools = list_bashcraft_tools()
+                lines = ["BashCraft Governed Toolset:"] + [
+                    f"  - {t['id']} [{t['category']} | {t['risk']}]: {t['desc']}" for t in tools
+                ]
+                return {"ok": True, "reply": f"{len(tools)} BashCraft tools available.", "output": "\n".join(lines)}
+            if sub == "run" and len(args) >= 2:
+                tid = args[1]
+                res = execute_bashcraft_tool(tid, reason="Unity CLI bashcraft run", allow_privileged=False)
+                if res.get("approval_required"):
+                    return self._run_skill_for_cli("bashcraft_exec", {"cmd": tid, "reason": res.get("reason", tid)}, raw_line=raw_line)
+                return {
+                    "ok": bool(res.get("ok")),
+                    "reply": f"BashCraft `{tid}` completed (rc={res.get('returncode', '?')})." if res.get("ok") else str(res.get("error") or "Failed"),
+                    "output": str(res.get("output") or res.get("error") or ""),
+                }
+            return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>>", "output": ""}
 
         if cmd == "remote":
             if len(args) < 2:
