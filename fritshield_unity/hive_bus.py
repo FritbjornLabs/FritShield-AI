@@ -323,6 +323,10 @@ class HubAndSpokeHiveBus:
             ],
         }
 
+    def get_messages(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._messages)
+
     def _record_message(self, *, sender: str, recipient: str, kind: str, summary: str) -> Dict[str, Any]:
         with self._lock:
             entry = {

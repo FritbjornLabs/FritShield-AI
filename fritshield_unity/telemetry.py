@@ -570,6 +570,7 @@ class UnityTelemetryCollector:
                 "risk_level": str(adv.get("risk_level", "unknown")).upper(),
                 "verdict": adv.get("verdict", ""),
                 "root_cause": adv.get("root_cause", ""),
+                "proposed_fix": ", ".join(adv.get("remediation_commands", [])),
                 "title": f"[{str(adv.get('risk_level', 'unknown')).upper()}] {anom.get('component', 'Unknown')} - {adv.get('root_cause', '')}"
             })
         bridge_ledger = bridge.get("ledger") if isinstance(bridge, dict) and isinstance(bridge.get("ledger"), dict) else None
