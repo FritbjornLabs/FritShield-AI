@@ -375,6 +375,7 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "fleet": {"category": "Fleet", "synopsis": "fleet <status|query <node>|revoke <node>|message <node> <text>|dispatch <node|*> <cmd>>", "desc": "Inspect fleet, query nodes, revoke node tokens, relay hub messages, or dispatch signed commands."},
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
+    "remote": {"category": "Fleet C2", "synopsis": "remote <node|*> <command or plain English>", "desc": "Send a governed CLI command or plain-English instruction to any paired node (or * for all)."},
     "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
     "audit": {"category": "Forensics", "synopsis": "audit <verify|tail [n]|search <term>>", "desc": "Cryptographically verify, tail, or search the SHA-256 forensic ledger."},
     "pipeline": {"category": "Deployment", "synopsis": "pipeline <status|next|run-all|reset>", "desc": "Inspect or advance the self-ordering Host/Node setup pipeline."},
@@ -587,6 +588,111 @@ class UnityCLIEngine:
         res.setdefault("intent", "cli")
         self._record_history(line, res)
         return res
+
+    def execute_remote(
+        self,
+        target_node: str,
+        raw_command: str,
+        *,
+        confirm_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Dispatch a governed CLI command or plain-English instruction to any paired node (or '*')."""
+        target = str(target_node or "*").strip()
+        cmd_text = str(raw_command or "").strip()
+        if not cmd_text:
+            return {"ok": False, "intent": "remote", "reply": "Remote command cannot be empty.", "output": ""}
+        low = cmd_text.lower()
+        for bad in FORBIDDEN_PUBLISH_TOKENS:
+            if bad in low:
+                self.rt.audit.append("cli_blocked", {"command": cmd_text[:200], "target": target, "reason": f"pull_only:{bad}"})
+                return {
+                    "ok": False,
+                    "intent": "blocked",
+                    "reply": f"Blocked by Pull-Only Security Boundary: '{bad}' is forbidden.",
+                    "output": "",
+                    "error": f"Forbidden action: {bad}",
+                }
+        if any(tok in low for tok in ("$(", "`", "&&", "; rm ", "sudo ", "/bin/sh", "bash -c")):
+            self.rt.audit.append("cli_blocked", {"command": cmd_text[:200], "target": target, "reason": "arbitrary_shell_rejected"})
+            return {
+                "ok": False,
+                "intent": "blocked",
+                "reply": "Blocked by Zero-Shell Guardrail: arbitrary shell syntax is disabled.",
+                "output": "",
+                "error": "Arbitrary shell syntax rejected",
+            }
+
+        clean = cmd_text[1:].strip() if cmd_text.startswith("/") else cmd_text
+        clow = clean.lower()
+
+        action: Optional[str] = None
+        if clow in ("clam_scan", "scan", "malware scan") or "clam" in clow or "malware scan" in clow or "virus scan" in clow:
+            action = "clam_scan"
+        elif clow in ("endpoint_check", "check", "doctor", "health", "status") or "endpoint check" in clow or "health check" in clow:
+            action = "endpoint_check"
+        elif clow in ("suite_update", "update", "updates pull") or "update suite" in clow or "pull update" in clow:
+            action = "suite_update"
+        elif clow.startswith("attest") or "attest" in clow:
+            action = "attest"
+        elif "containment" in clow:
+            action = "posture_containment"
+        elif "elevated" in clow:
+            action = "posture_elevated"
+        elif "normal" in clow and "posture" in clow:
+            action = "posture_normal"
+        elif clow in ("lockdown", "reapply_tier") or "lockdown" in clow or "reapply tier" in clow:
+            action = "lockdown"
+
+        if action is not None:
+            res = self.rt.hive_bus.send_live_command(
+                action=action,
+                target_node=target,
+                confirm_id=confirm_id,
+                user="operator",
+            )
+            if res.get("confirm_required"):
+                return {
+                    "ok": False,
+                    "intent": "confirm_required",
+                    "confirm_required": True,
+                    "confirm_id": res.get("confirm_id"),
+                    "action": action,
+                    "target_node": target,
+                    "reply": res.get("summary") or f"Confirmation required for {action} on {target}.",
+                    "output": json.dumps(res, indent=2),
+                }
+            ok = bool(res.get("ok", True))
+            if ok:
+                mention = "@all" if target == "*" else f"@{target}"
+                self.rt.hive_bus.post_chat_message(
+                    f"[REMOTE CLI -> {mention}] Dispatched `{action}` (from: {clean})",
+                    room="fleet",
+                    user="operator",
+                )
+            self.rt.audit.append("remote_cli_exec", {"target": target, "action": action, "ok": ok})
+            return {
+                "ok": ok,
+                "intent": "remote_c2",
+                "provider": "unity_hive_c2",
+                "target_node": target,
+                "action": action,
+                "reply": f"Dispatched `{action}` to `{target}`." if ok else str(res.get("error") or "Remote command failed"),
+                "output": json.dumps(res, indent=2),
+            }
+
+        # Plain-English or general diagnostic query -> route to node AI in the Fleet Chat Room!
+        mention = "@all" if target == "*" else f"@{target}"
+        chat_res = self.rt.hive_bus.post_chat_message(f"{mention} {clean}", room="fleet", user="operator")
+        ok = bool(chat_res.get("ok", False))
+        self.rt.audit.append("remote_chat_exec", {"target": target, "text": clean[:160], "ok": ok})
+        return {
+            "ok": ok,
+            "intent": "remote_chat",
+            "provider": "hive_chat_relay",
+            "target_node": target,
+            "reply": f"Sent to {mention} in Fleet Chat Room (check AI Comms Chat for live response)." if ok else str(chat_res.get("error") or "Failed to send"),
+            "output": json.dumps(chat_res, indent=2),
+        }
 
     def _record_history(self, command: str, res: Dict[str, Any]) -> None:
         entry = {
@@ -1076,6 +1182,11 @@ class UnityCLIEngine:
             if sub.upper().startswith("FRIT-"):
                 return self._run_skill_for_cli("pair_with_host", {"pair_code": sub.upper()}, raw_line=raw_line)
             return {"ok": False, "reply": "Usage: pair <generate|discover|redeem <FRIT-XXXX-XXXX-XXXX>>", "output": ""}
+
+        if cmd == "remote":
+            if len(args) < 2:
+                return {"ok": False, "reply": "Usage: remote <node_id|*> <command or plain English>", "output": ""}
+            return self.execute_remote(args[0], " ".join(args[1:]))
 
         if cmd == "c2":
             if not args:

@@ -223,7 +223,10 @@
     box.scrollTop = box.scrollHeight;
   }
 
-  async function execCliCommand(commandLine, { openDrawer = false } = {}) {
+  let chatFilter = "all";
+  let lastChatData = null;
+
+  async function execCliCommand(commandLine, { openDrawer = false, confirmId = null } = {}) {
     const clean = String(commandLine || "").trim();
     if (!clean) return;
     if (openDrawer && !cliOpen) setCliOpen(true);
@@ -232,13 +235,21 @@
     cliHistoryCursor = cliCmdHistory.length;
     hideCliSuggest();
 
+    const targetNode = document.getElementById("cli-target-node")?.value || "local";
     const promptBefore = currentState?.cli_prompt || "fritshield $";
-    const res = await apiPost("/api/v1/cli/exec", { command: clean });
+    const payload = { command: clean, target_node: targetNode };
+    if (confirmId) payload.confirm_id = confirmId;
+    const res = await apiPost("/api/v1/cli/exec", payload);
+    if (res.confirm_required && res.confirm_id) {
+      if (window.confirm(res.reply || `Confirm remote action on ${targetNode}?`)) {
+        return execCliCommand(clean, { openDrawer, confirmId: res.confirm_id });
+      }
+    }
     if (res.intent === "clear_cli") {
       cliEntries = [];
     } else {
       cliEntries.push({
-        prompt: promptBefore,
+        prompt: targetNode && targetNode !== "local" ? `[${targetNode}]$` : promptBefore,
         command: clean,
         ok: res.ok !== false,
         intent: res.intent || "cli",
@@ -832,32 +843,38 @@
         return `
           <div>
             ${displayItems
-              .slice(0, 3)
-              .map(
-                (it, i) => `
-              <div class="node-row" style="flex-direction: column; align-items: flex-start; gap: 0.45rem; padding: 0.65rem; background: var(--bg-hover); border-radius: 6px; margin-bottom: 0.5rem; border: 1px solid var(--border-color);">
-                <div style="display: flex; justify-content: space-between; width: 100%; align-items: center;">
-                  <strong style="font-size: 1.05em; color: var(--text-color);">#${esc(it.index ?? (i + 1))} ${esc(it.component || "Unknown Target")}</strong>
-                  <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk_level || "review").toUpperCase()}</span>
+              .slice(0, 4)
+              .map((it, i) => {
+                const idx = Number(it.index ?? (i + 1));
+                const riskLow = String(it.risk_level || "info").toLowerCase();
+                const riskColor = (riskLow === "high" || riskLow === "critical") ? "red" : (riskLow === "medium" ? "gold" : "cyan");
+                const isPending = String(it.status || "").toLowerCase() === "pending";
+                const confStr = it.confidence != null ? ` (${Math.round(Number(it.confidence) * 100)}%)` : "";
+                return `
+              <div class="triage-card">
+                <div style="display:flex;justify-content:space-between;width:100%;align-items:center;gap:0.5rem;">
+                  <strong style="font-size:0.95rem;color:var(--text);">#${esc(idx)} ${esc(it.component || "System Anomaly")}${it.code ? ` <span class="muted">(${esc(it.code)})</span>` : ""}</strong>
+                  <span class="pill ${isPending ? "pill-gold" : "pill-emerald"}">${esc(String(it.status || "review").toUpperCase())}</span>
                 </div>
-                <div class="muted" style="font-size: 0.85em; display: flex; flex-wrap: wrap; gap: 0.75rem;">
-                  <span><strong>Risk:</strong> <span style="color: var(--${String(it.risk_level).toLowerCase() === 'high' ? 'red' : String(it.risk_level).toLowerCase() === 'medium' ? 'gold' : 'cyan'}); font-weight: 600;">${esc(it.risk_level || 'Unknown')}</span></span>
-                  <span><strong>Verdict:</strong> ${esc(it.verdict || 'Analysis pending')}</span>
+                <div class="muted" style="font-size:0.8rem;display:flex;flex-wrap:wrap;gap:0.75rem;">
+                  <span><strong>Risk:</strong> <span style="color:var(--${riskColor});font-weight:700;">${esc(String(it.risk_level || "INFO").toUpperCase())}</span></span>
+                  <span><strong>Verdict:</strong> ${esc(it.verdict || "triage")}${esc(confStr)}</span>
+                  ${it.timestamp ? `<span><strong>Time:</strong> ${esc(it.timestamp)}</span>` : ""}
                 </div>
-                <div style="font-size: 0.9em; margin-top: 0.25rem; line-height: 1.4; color: var(--text-color);">
+                <div style="font-size:0.84rem;line-height:1.4;color:var(--text);">
                   <strong>Issue:</strong> ${esc(it.root_cause || it.description || it.title || "No detailed root cause available.")}
                 </div>
-                <div style="font-size: 0.9em; margin-top: 0.15rem; line-height: 1.4; color: var(--emerald);">
-                  <strong>Proposed Fix:</strong> ${esc(it.proposed_fix || it.remediation || it.advice || "Escalate to AI for detailed fix plan.")}
+                <div class="triage-fix">
+                  <strong>Proposed Fix:</strong> ${esc(it.proposed_fix || "No automated command; escalate to AI for analysis.")}
                 </div>
-                <div class="btn-row" style="margin-top: 0.5rem; width: 100%; justify-content: flex-end;">
-                  ${String(it.status || "").toLowerCase() === "pending" ? `
-                    <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: Number(it.index ?? (i + 1)) }))}' type="button">Escalate to AI</button>
-                    <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: Number(it.index ?? (i + 1)) }))}' type="button">Apply Fix</button>
-                  ` : `<span class="muted" style="font-size: 0.85em;">Resolved</span>`}
+                <div class="btn-row" style="width:100%;justify-content:flex-end;">
+                  ${isPending ? `
+                    <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate to AI</button>
+                    <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply Fix</button>
+                  ` : `<span class="muted" style="font-size:0.8rem;">Resolved (${esc(it.status)})</span>`}
                 </div>
-              </div>`
-              )
+              </div>`;
+              })
               .join("")}
             ${!pendingItems.length ? '<div class="muted" style="margin-top:0.35rem;">All listed advice items are already resolved; no pending items to escalate or apply.</div>' : ""}
           </div>
@@ -1398,9 +1415,17 @@
     await refreshState();
   }
 
-  async function submitPrompt(promptText) {
+  async function submitPrompt(promptText, confirmId = null) {
     const provider = document.getElementById("sel-ai-provider").value;
-    await apiPost("/api/v1/ai/ask", { prompt: promptText, provider });
+    const targetNode = document.getElementById("stage-target-node")?.value || "local";
+    const payload = { prompt: promptText, provider, target_node: targetNode };
+    if (confirmId) payload.confirm_id = confirmId;
+    const res = await apiPost("/api/v1/ai/ask", payload);
+    if (res && res.confirm_required && res.confirm_id) {
+      if (window.confirm(res.reply || `Confirm remote action on ${targetNode}?`)) {
+        return submitPrompt(promptText, res.confirm_id);
+      }
+    }
     await refreshState();
   }
 
@@ -1447,7 +1472,14 @@
 
   async function pollTelemetryQuietly() {
     try {
-      const res = await apiGet("/api/v1/telemetry");
+      const [res, chatRes] = await Promise.all([
+        apiGet("/api/v1/telemetry"),
+        apiGet("/api/v1/chat/room?room=fleet&since=0").catch(() => null),
+      ]);
+      if (chatRes && chatRes.ok) {
+        lastChatData = chatRes;
+        renderChatRoom(chatRes, currentState?.journal || [], currentState?.fleet);
+      }
       if (res && res.ok && res.telemetry) {
         renderVitalsBar(res.telemetry);
         if (currentState) {
@@ -1465,51 +1497,141 @@
     }
   }
 
-  function renderMessages(messages) {
-    const box = document.getElementById("ai-chat-box");
-    if (!box) return;
-    if (!messages || !messages.length) {
-      box.innerHTML = '<div class="muted">No comms yet...</div>';
-      return;
-    }
-    box.innerHTML = messages.map(m => {
-      const time = new Date(m.ts_epoch * 1000).toLocaleTimeString();
-      let color = "var(--text-color)";
-      if (m.kind === "alert") color = "var(--gold)";
-      if (m.kind === "action") color = "var(--emerald)";
-      return `<div style="margin-bottom: 0.25rem;">
-        <span class="muted">[${time}]</span> 
-        <strong style="color: var(--cyan);">${m.from} &rarr; ${m.to}</strong> 
-        <span style="color: ${color};">[${m.kind}]</span> 
-        ${m.summary}
-      </div>`;
-    }).join("");
-    box.scrollTop = box.scrollHeight;
+  function syncTargetNodeSelectors(fleet) {
+    const nodes = (fleet && Array.isArray(fleet.nodes)) ? fleet.nodes : [];
+    const ids = ["cli-target-node", "stage-target-node"];
+    ids.forEach((selId) => {
+      const sel = document.getElementById(selId);
+      if (!sel) return;
+      const prev = sel.value || "local";
+      const opts = [
+        `<option value="local">${selId === "cli-target-node" ? "Target: Local" : "Local (Host)"}</option>`,
+        `<option value="*">${selId === "cli-target-node" ? "Target: * (All Nodes)" : "* (All Nodes)"}</option>`,
+      ];
+      nodes.forEach((n) => {
+        const nid = String(n.node_id || "");
+        if (!nid) return;
+        const status = n.online ? (n.posture || "ONLINE") : "OFFLINE";
+        opts.push(`<option value="${esc(nid)}">${esc(nid)} (${esc(status)})</option>`);
+      });
+      sel.innerHTML = opts.join("");
+      if ([...sel.options].some((o) => o.value === prev)) {
+        sel.value = prev;
+      }
+    });
   }
 
-  function renderJournal(journal) {
-    const box = document.getElementById("system-log-box");
+  function renderChatRoom(chatRoom, journal, fleet) {
+    const box = document.getElementById("ai-chat-box");
     if (!box) return;
-    if (!journal || !journal.length) {
-      box.innerHTML = '<div class="muted">No logs available...</div>';
+    const modePill = document.getElementById("chat-mode-pill");
+    if (modePill) {
+      modePill.textContent = chatRoom?.live ? "LIVE MESH" : "SANDBOX ROOM";
+      modePill.className = `pill ${chatRoom?.live ? "pill-emerald" : "pill-cyan"}`;
+    }
+
+    const partEl = document.getElementById("chat-participants");
+    const participants = (chatRoom && Array.isArray(chatRoom.participants)) ? chatRoom.participants : [];
+    if (partEl) {
+      if (participants.length) {
+        partEl.innerHTML = participants.map((p) => {
+          const cls = p.online ? (p.type === "human" ? "pill-cyan" : "pill-emerald") : "pill-muted";
+          return `<span class="pill ${cls}">${esc(p.id)} (${esc(p.type || "ai")})</span>`;
+        }).join("");
+      } else {
+        partEl.innerHTML = '<span class="pill pill-emerald">host (ai)</span>';
+      }
+    }
+
+    const mentionsEl = document.getElementById("chat-mentions");
+    if (mentionsEl) {
+      const nodes = (fleet && Array.isArray(fleet.nodes)) ? fleet.nodes : [];
+      const mentionTargets = ["host", "all"].concat(nodes.map((n) => n.node_id).filter(Boolean));
+      mentionsEl.innerHTML = '<span class="muted" style="align-self:center;font-size:0.76rem;">Quick @mention:</span>' +
+        mentionTargets.slice(0, 8).map((t) =>
+          `<button class="chip" type="button" data-mention="@${esc(t)}">@${esc(t)}</button>`
+        ).join("");
+      mentionsEl.querySelectorAll("[data-mention]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const inp = document.getElementById("chat-input");
+          if (!inp) return;
+          const m = btn.dataset.mention;
+          if (!inp.value.includes(m)) {
+            inp.value = `${m} ${inp.value}`.trimStart();
+          }
+          inp.focus();
+        });
+      });
+    }
+
+    const roomMsgs = (chatRoom && Array.isArray(chatRoom.messages)) ? chatRoom.messages : [];
+    const merged = roomMsgs.map((m) => ({
+      ts: Number(m.ts || m.ts_epoch || 0),
+      sender: String(m.from || "system"),
+      fromType: String(m.from_type || "system"),
+      text: String(m.text || m.summary || ""),
+      mentions: Array.isArray(m.mentions) ? m.mentions : [],
+      seq: m.seq || 0,
+    }));
+
+    // Integrate local journald system reporting events into the unified room feed
+    (Array.isArray(journal) ? journal : []).forEach((j) => {
+      const msgText = String(j.message || j.MESSAGE || "").trim();
+      if (!msgText) return;
+      const ts = Number(j.ts || 0);
+      const unit = String(j.unit || j._SYSTEMD_UNIT || "system");
+      const sev = String(j.severity || "info").toUpperCase();
+      merged.push({
+        ts,
+        sender: unit,
+        fromType: "system",
+        text: `[${sev}] ${msgText}`,
+        mentions: [],
+        seq: 0,
+      });
+    });
+
+    merged.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+    const filtered = merged.filter((m) => {
+      if (chatFilter === "chat") return m.fromType === "human" || m.fromType === "ai";
+      if (chatFilter === "system") return m.fromType === "system";
+      return true;
+    }).slice(-150);
+
+    if (!filtered.length) {
+      box.innerHTML = '<div class="muted">No messages or system events in this view yet...</div>';
       return;
     }
-    box.innerHTML = journal.map(j => {
-      const time = new Date(j.__REALTIME_TIMESTAMP ? parseInt(j.__REALTIME_TIMESTAMP)/1000 : Date.now()).toLocaleTimeString();
-      const msg = j.MESSAGE || JSON.stringify(j);
-      const unit = j._SYSTEMD_UNIT || "kernel";
-      return `<div style="margin-bottom: 0.15rem;">
-        <span class="muted">[${time}] [${unit}]</span> ${msg}
+
+    const wasAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
+    box.innerHTML = filtered.map((m) => {
+      const timeStr = m.ts ? new Date(m.ts * 1000).toLocaleTimeString() : "--:--:--";
+      const isAlert = /\[(WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text);
+      const cls = m.fromType === "human"
+        ? "chat-human"
+        : (m.fromType === "ai" ? "chat-ai" : (isAlert ? "chat-alert" : "chat-system"));
+      const badgeColor = m.fromType === "human"
+        ? "var(--primary)"
+        : (m.fromType === "ai" ? "var(--emerald)" : (isAlert ? "var(--red)" : "var(--gold)"));
+      const mentionStr = m.mentions.length ? ` <span class="muted">&rarr; ${esc(m.mentions.map((x) => "@" + x).join(" "))}</span>` : "";
+      return `<div class="chat-msg ${cls}">
+        <span class="muted">[${esc(timeStr)}]</span>
+        <strong style="color:${badgeColor};">${esc(m.sender)}</strong>${mentionStr}
+        <span class="muted">[${esc(m.fromType.toUpperCase())}]</span>
+        <span style="color:var(--text);white-space:pre-wrap;">${esc(m.text)}</span>
       </div>`;
     }).join("");
-    box.scrollTop = box.scrollHeight;
+    if (wasAtBottom) {
+      box.scrollTop = box.scrollHeight;
+    }
   }
 
   async function refreshState() {
     currentState = await apiGet("/api/v1/state");
     renderVitalsBar(currentState.telemetry);
-    renderMessages(currentState.messages);
-    renderJournal(currentState.journal);
+    syncTargetNodeSelectors(currentState.fleet);
+    lastChatData = currentState.chat_room || { ok: true, live: false, messages: currentState.messages || [], participants: [] };
+    renderChatRoom(lastChatData, currentState.journal, currentState.fleet);
     const rolePill = document.getElementById("role-pill");
     rolePill.textContent = currentState.role === "host" ? "HOST EDITION" : "NODE EDITION";
     rolePill.className = `pill ${currentState.role === "host" ? "pill-emerald" : "pill-cyan"}`;
@@ -1716,14 +1838,84 @@
     }
   });
 
-  // Stage, Engine, Role, Pipeline & Presets
+  // Stage, Chat Room, Engine, Role, Pipeline & Presets
+  const stageInput = document.getElementById("ai-prompt");
+  const stageSuggest = document.getElementById("stage-suggest");
+  function hideStageSuggest() {
+    if (stageSuggest) {
+      stageSuggest.classList.add("hidden");
+      stageSuggest.innerHTML = "";
+    }
+  }
+  stageInput?.addEventListener("input", async () => {
+    const val = stageInput.value || "";
+    if (!val.startsWith("/")) {
+      hideStageSuggest();
+      return;
+    }
+    try {
+      const res = await apiPost("/api/v1/cli/complete", { input: val });
+      const items = res.suggestions || [];
+      if (!items.length) {
+        hideStageSuggest();
+        return;
+      }
+      stageSuggest.innerHTML = items.map((s) => `
+        <div class="cli-suggest-item" data-stage-pick="${esc(s.value)}">
+          <span class="s-val">${esc(s.value)}</span>
+          <span class="s-desc">${esc(s.desc || "")}</span>
+        </div>`).join("");
+      stageSuggest.classList.remove("hidden");
+      stageSuggest.querySelectorAll("[data-stage-pick]").forEach((el) => {
+        el.addEventListener("click", () => {
+          stageInput.value = `${el.dataset.stagePick} `;
+          hideStageSuggest();
+          stageInput.focus();
+        });
+      });
+    } catch (_e) {
+      hideStageSuggest();
+    }
+  });
+  stageInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideStageSuggest();
+  });
+
   document.getElementById("ai-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const input = document.getElementById("ai-prompt");
-    const val = input.value.trim();
+    hideStageSuggest();
+    const val = stageInput.value.trim();
     if (!val) return;
     await submitPrompt(val);
-    input.value = "";
+    stageInput.value = "";
+  });
+
+  document.querySelectorAll(".chat-filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      chatFilter = btn.dataset.chatFilter || "all";
+      document.querySelectorAll(".chat-filter-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      if (currentState) {
+        renderChatRoom(lastChatData || currentState.chat_room, currentState.journal, currentState.fleet);
+      }
+    });
+  });
+
+  document.getElementById("chat-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("chat-input");
+    const text = (inp?.value || "").trim();
+    if (!text) return;
+    inp.value = "";
+    const res = await apiPost("/api/v1/chat/post", { room: "fleet", text, user: "operator" });
+    if (!res.ok) {
+      window.alert(res.error || "Failed to send chat message");
+      return;
+    }
+    const chatRes = await apiGet("/api/v1/chat/room?room=fleet&since=0").catch(() => null);
+    if (chatRes && chatRes.ok) {
+      lastChatData = chatRes;
+      renderChatRoom(chatRes, currentState?.journal || [], currentState?.fleet);
+    }
   });
   document.getElementById("sel-ai-provider").addEventListener("change", async (e) => {
     await apiPost("/api/v1/ai/engine", { provider: e.target.value });

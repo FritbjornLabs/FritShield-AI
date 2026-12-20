@@ -211,6 +211,7 @@ class UnityRuntime:
                 "approvals": self.executor.list_approvals(),
                 "fleet": self.hive_bus.get_fleet_snapshot(),
                 "messages": self.hive_bus.get_messages(),
+                "chat_room": self.hive_bus.get_chat_room(room="fleet", since=0),
                 "journal": self.telemetry.get_journal(limit=20),
                 "updater": self.hive_bus.get_updater_status(),
                 "audit_verify": self.audit.verify(),
@@ -338,6 +339,12 @@ def create_unity_server(
             if path == "/api/v1/cli/knowledge":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
                 return
+            if path == "/api/v1/chat/room":
+                qs = parse_qs(urlparse(self.path).query)
+                room = (qs.get("room") or ["fleet"])[0]
+                since = int((qs.get("since") or ["0"])[0] or 0)
+                self._send_json(HTTPStatus.OK, rt.hive_bus.get_chat_room(room=room, since=since))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_DELETE(self) -> None:
@@ -366,6 +373,16 @@ def create_unity_server(
                 body = self._read_json_body()
                 if path == "/api/v1/ai/ask":
                     prompt_str = str(body.get("prompt") or "")
+                    target_node = str(body.get("target_node") or "local").strip()
+                    if target_node and target_node != "local":
+                        res = rt.cli_engine.execute_remote(
+                            target_node,
+                            prompt_str,
+                            confirm_id=body.get("confirm_id"),
+                        )
+                        rt.record_stage_entry(user_input=f"[{target_node}] {prompt_str}", res=res)
+                        self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                        return
                     res = rt.ai_router.handle_request(
                         prompt_str,
                         provider_override=body.get("provider"),
@@ -378,9 +395,40 @@ def create_unity_server(
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
                     return
 
+                if path == "/api/v1/chat/post":
+                    text = str(body.get("text") or "")
+                    room = str(body.get("room") or "fleet")
+                    user = str(body.get("user") or "operator")
+                    res = rt.hive_bus.post_chat_message(text, room=room, user=user)
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    return
+
+                if path == "/api/v1/remote/exec":
+                    target_node = str(body.get("target_node") or "*").strip()
+                    cmd_str = str(body.get("command") or body.get("prompt") or "")
+                    res = rt.cli_engine.execute_remote(
+                        target_node,
+                        cmd_str,
+                        confirm_id=body.get("confirm_id"),
+                    )
+                    rt.record_stage_entry(user_input=f"[remote:{target_node}] {cmd_str}", res=res)
+                    self._send_json(HTTPStatus.OK if (res.get("ok") or res.get("confirm_required")) else HTTPStatus.BAD_REQUEST, res)
+                    return
+
                 # --- Program-Aware CLI Dropdown APIs ---
                 if path == "/api/v1/cli/exec":
                     cmd_line = str(body.get("command") or "")
+                    target_node = str(body.get("target_node") or "local").strip()
+                    if target_node and target_node != "local":
+                        res = rt.cli_engine.execute_remote(
+                            target_node,
+                            cmd_line,
+                            confirm_id=body.get("confirm_id"),
+                        )
+                        if cmd_line.strip():
+                            rt.record_stage_entry(user_input=f"[{target_node}]$ {cmd_line}", res=res)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
                     res = rt.cli_engine.execute(cmd_line)
                     if cmd_line.strip() and res.get("intent") != "clear_cli":
                         rt.record_stage_entry(user_input=f"$ {cmd_line}", res=res)

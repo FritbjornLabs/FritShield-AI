@@ -380,7 +380,21 @@ class MobileGateway:
         kind = kind_map.get(event_type, "ledger")
         if kind == "ledger" and sev == "info" and event_type in ("hive_command_pushed",):
             kind = "mobile_action" if (metadata or {}).get("via") == "mobile" else "ledger"
-        self.events.emit(kind, sev, description, code, (metadata or {}).get("node_id") or (metadata or {}).get("target_node"))
+        node_id = (metadata or {}).get("node_id") or (metadata or {}).get("target_node")
+        self.events.emit(kind, sev, description, code, node_id)
+        try:
+            sender = f"node:{node_id}" if node_id else "host-system"
+            tag = f"[{sev.upper()}] [{code or event_type}]"
+            self.chat.post(
+                room="fleet",
+                sender=sender,
+                sender_type="system",
+                text=f"{tag} {description}"[:1800],
+                auth="system-ledger",
+                quiet=True,
+            )
+        except Exception:
+            pass
 
     def _on_mobile_revoked(self, device_id: str) -> None:
         self.devices.forget_live(device_id)
@@ -1160,6 +1174,17 @@ class MobileGateway:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
             self._json(h, HTTPStatus.OK, {"ok": True, "message": msg, "approval_executed": bool(approval_note)})
+            return True
+        if path == "/hive/v1/chat/local/command" and method == "POST":
+            try:
+                length = int(h.headers.get("Content-Length", "0"))
+                body = json.loads(h.rfile.read(length).decode()) if 0 < length <= MAX_BODY else {}
+                if not isinstance(body, dict):
+                    body = {}
+            except (ValueError, OSError) as exc:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return True
+            self._command(h, f"{user}@hud", body)
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
         return True

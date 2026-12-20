@@ -549,3 +549,57 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
   .genui-grid { grid-template-columns: 1fr; }
   .widget { grid-column: span 1 !important; }
 }
+
+/* Unified Fleet Chat Room & Triage Cards */
+.chat-room-log {
+  height: 300px;
+  overflow-y: auto;
+  background: #050b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.chat-msg {
+  padding: 0.42rem 0.6rem;
+  border-radius: 6px;
+  background: rgba(19, 32, 54, 0.55);
+  border-left: 3px solid var(--border);
+  line-height: 1.4;
+  word-break: break-word;
+}
+.chat-msg.chat-human { border-left-color: var(--primary); background: rgba(56, 189, 248, 0.08); }
+.chat-msg.chat-ai { border-left-color: var(--emerald); background: rgba(52, 211, 153, 0.08); }
+.chat-msg.chat-system { border-left-color: var(--gold); background: rgba(251, 191, 36, 0.06); }
+.chat-msg.chat-alert { border-left-color: var(--red); background: rgba(248, 113, 113, 0.1); }
+.chat-filter-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--primary);
+  color: var(--text);
+}
+.triage-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.7rem;
+  background: var(--panel-alt);
+  border-radius: 8px;
+  margin-bottom: 0.55rem;
+  border: 1px solid var(--border);
+}
+.triage-fix {
+  width: 100%;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+  background: #050b14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.4rem 0.55rem;
+  color: var(--emerald);
+  word-break: break-word;
+}
