@@ -119,6 +119,9 @@ export const api = {
   status: () => signedJson('GET', '/hive/v1/mobile/status').then((r) => r.data),
   node: (id) => signedJson('GET', `/hive/v1/mobile/node?id=${encodeURIComponent(id)}`).then((r) => r.data),
   heartbeat: (sensors, opts) => signedJson('POST', '/hive/v1/mobile/heartbeat', { sensors }, opts).then((r) => r.data),
+  delegationStatus: (opts) => signedJson('GET', '/hive/v1/delegation/status', null, opts).then((r) => r.data),
+  confirmDelegatedAction: (approvalId, approved, opts) =>
+    signedJson('POST', '/hive/v1/delegation/confirm', { approval_id: approvalId, approved: !!approved }, opts).then((r) => r.data),
   command: (body) => signedJson('POST', '/hive/v1/mobile/command', body),
   devices: () => signedJson('GET', '/hive/v1/mobile/devices').then((r) => r.data),
   rooms: () => signedJson('GET', '/hive/v1/chat/rooms').then((r) => r.data),
