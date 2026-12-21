@@ -26,7 +26,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .ai_router import (
@@ -173,6 +173,8 @@ class UnityRuntime:
             entry["pair_url"] = str(res.get("pair_url"))
         elif isinstance(res.get("execution"), dict) and res["execution"].get("pair_url"):
             entry["pair_url"] = str(res["execution"].get("pair_url"))
+        if isinstance(res.get("suggested_actions"), list) and res["suggested_actions"]:
+            entry["suggested_actions"] = list(res["suggested_actions"])[:6]
         with self._lock:
             self.stage_transcript.append(entry)
             if len(self.stage_transcript) > 40:
@@ -210,6 +212,7 @@ class UnityRuntime:
                 "skills": self.executor.list_skills(),
                 "approvals": self.executor.list_approvals(),
                 "remote_sessions": self._list_bashcraft_remote_sessions(),
+                "bashcraft_tools": self._list_bashcraft_tools(),
                 "fleet": self.hive_bus.get_fleet_snapshot(),
                 "messages": self.hive_bus.get_messages(),
                 "chat_room": self.hive_bus.get_chat_room(room="fleet", since=0),
@@ -238,6 +241,14 @@ class UnityRuntime:
         try:
             from bashcraft.remote_admin import RemoteAdminManager
             return RemoteAdminManager().list_sessions(include_closed=False)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _list_bashcraft_tools() -> List[Dict[str, str]]:
+        try:
+            from sentinel_modules.bashcraft import list_bashcraft_tools
+            return list_bashcraft_tools()
         except Exception:
             return []
 
@@ -343,7 +354,46 @@ def create_unity_server(
                 self._send_json(HTTPStatus.OK, rt.get_state())
                 return
             if path == "/api/v1/telemetry":
-                self._send_json(HTTPStatus.OK, {"ok": True, "telemetry": rt.telemetry.get_snapshot()})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "telemetry": rt.telemetry.get_snapshot(),
+                        "remote_sessions": rt._list_bashcraft_remote_sessions(),
+                    },
+                )
+                return
+            if path == "/api/v1/bashcraft/status":
+                try:
+                    from bashcraft.carrier import CLICarrier
+                    from sentinel_modules.bashcraft import list_bashcraft_tools
+
+                    c = CLICarrier()
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "active_carrier": c.active_carrier.value,
+                            "carriers": c.list_carriers(),
+                            "tools": list_bashcraft_tools(),
+                            "remote_sessions": rt._list_bashcraft_remote_sessions(),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(HTTPStatus.OK, {"ok": False, "error": str(exc), "remote_sessions": []})
+                return
+            if path.startswith("/api/v1/nodes/") and path.endswith("/suggestions"):
+                parts = path.strip("/").split("/")
+                nid = parts[3] if len(parts) >= 5 else ""
+                from .node_advisor import build_node_suggestions
+
+                sug = build_node_suggestions(
+                    nid,
+                    fleet_snapshot=rt.hive_bus.get_fleet_snapshot(),
+                    remote_sessions=rt._list_bashcraft_remote_sessions(),
+                    role=rt.executor.role,
+                )
+                self._send_json(HTTPStatus.OK, sug)
                 return
             if path == "/api/v1/cli/knowledge":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
@@ -532,14 +582,50 @@ def create_unity_server(
 
                 if path == "/api/v1/skills/run":
                     sid = str(body.get("skill_id") or "")
+                    params = dict(body.get("params") or {})
                     res = rt.executor.request_skill(
                         sid,
-                        dict(body.get("params") or {}),
+                        params,
                         requested_by="hud_click",
                         reason=str(body.get("reason") or ""),
                     )
+                    if isinstance(res, dict) and not res.get("suggested_actions"):
+                        if res.get("status") == "executed":
+                            sugs = rt.ai_router._build_contextual_suggested_actions(sid, params, res)
+                            if sugs:
+                                res["suggested_actions"] = sugs
+                        elif res.get("status") == "approval_required" and params.get("node_id") and params.get("node_id") != "*":
+                            nid = str(params["node_id"])
+                            res["suggested_actions"] = [
+                                {"type": "genui", "label": f"Open {nid} War Room", "tone": "primary", "prompt": f"build a containment war room for {nid}"},
+                            ]
                     rt.record_stage_entry(user_input=f"/run {sid}", res=res)
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path.startswith("/api/v1/nodes/") and path.endswith("/suggestions"):
+                    parts = path.strip("/").split("/")
+                    nid = parts[3] if len(parts) >= 5 else ""
+                    from .node_advisor import build_node_suggestions
+
+                    sug = build_node_suggestions(
+                        nid,
+                        fleet_snapshot=rt.hive_bus.get_fleet_snapshot(),
+                        remote_sessions=rt._list_bashcraft_remote_sessions(),
+                        role=rt.executor.role,
+                    )
+                    rt.record_stage_entry(
+                        user_input=f"[advisor] next steps for {nid}",
+                        res={
+                            "ok": True,
+                            "provider": "node_advisor",
+                            "intent": "node_suggestions",
+                            "reply": sug.get("summary") or f"Generated next steps for {nid}.",
+                            "output": "\n".join(f"{i}. {s['title']}: {s['detail']}" for i, s in enumerate(sug.get("steps") or [], 1)),
+                            "suggested_actions": sug.get("suggested_actions") or [],
+                        },
+                    )
+                    self._send_json(HTTPStatus.OK, sug)
                     return
 
                 if path.startswith("/api/v1/approvals/") and path.endswith(("/approve", "/reject")):

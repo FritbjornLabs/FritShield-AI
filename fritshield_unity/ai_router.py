@@ -212,12 +212,18 @@ class UnityAIRouter:
                     allowed_skill_ids=allowed_ids,
                 )
             if bp is None:
+                try:
+                    from bashcraft.remote_admin import RemoteAdminManager
+                    remote_sessions = RemoteAdminManager().list_sessions(include_closed=False)
+                except Exception:
+                    remote_sessions = []
                 bp = synthesize_genui_blueprint(
                     text,
                     role=self.executor.role,
                     fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
                     skills=self.executor.list_skills(),
                     current_blueprint=current_blueprint,
+                    remote_sessions=remote_sessions,
                 )
 
         return {
@@ -372,6 +378,22 @@ class UnityAIRouter:
                 return self._dispatch_intent({"intent": "run_skill", "skill_id": "c2_attest_node", "params": {"node_id": node}}, text=raw, provider="cli_in_ui")
             if sub.upper() in ALLOWED_POSTURES:
                 return self._dispatch_intent({"intent": "run_skill", "skill_id": "c2_set_posture", "params": {"node_id": node, "posture": sub.upper()}}, text=raw, provider="cli_in_ui")
+        if cmd in ("/tunnel", "/remote") and rest:
+            return self._dispatch_intent(
+                {
+                    "intent": "run_skill",
+                    "skill_id": "bashcraft_remote_terminal",
+                    "params": {"node_id": rest[0], "reason": "Slash command BashCraft pop-up tunnel"},
+                },
+                text=raw,
+                provider="cli_in_ui",
+            )
+        if cmd in ("/suggest", "/next") and rest:
+            return self._dispatch_intent(
+                {"intent": "run_skill", "skill_id": "suggest_node_next_steps", "params": {"node_id": rest[0]}},
+                text=raw,
+                provider="cli_in_ui",
+            )
         return {"ok": False, "provider": "cli_in_ui", "error": f"Unknown slash command '{cmd}'. Type /help for available commands."}
 
     def _dispatch_intent(self, intent: Dict[str, Any], *, text: str, provider: str) -> Dict[str, Any]:
@@ -422,6 +444,16 @@ class UnityAIRouter:
 
             if outcome.get("status") == "approval_required":
                 apr = outcome["approval"]
+                suggested: List[Dict[str, Any]] = []
+                target_nid = params.get("node_id")
+                if target_nid and target_nid != "*":
+                    suggested.append(
+                        {"type": "genui", "label": f"Open {target_nid} War Room", "tone": "primary", "prompt": f"build a containment war room for {target_nid}"}
+                    )
+                if skill_id == "bashcraft_remote_terminal":
+                    suggested.append(
+                        {"type": "cli", "label": "View Remote Leases", "tone": "cyan", "command": "bashcraft sessions"}
+                    )
                 return {
                     "ok": True,
                     "provider": provider,
@@ -431,15 +463,26 @@ class UnityAIRouter:
                         "Review the exact command preview and click Approve & Run in the HUD."
                     ),
                     "approval": apr,
+                    "suggested_actions": suggested,
                 }
 
             first_line = (outcome.get("output") or "").splitlines()[0] if outcome.get("output") else "completed"
+            suggested = self._build_contextual_suggested_actions(skill_id, params, outcome)
+            reply_msg = f"Ran '{outcome['title']}' ({outcome['duration_ms']} ms): {first_line[:180]}"
+            if skill_id == "suggest_node_next_steps":
+                try:
+                    parsed_sug = json.loads(outcome.get("output") or "{}")
+                    if isinstance(parsed_sug, dict) and parsed_sug.get("summary"):
+                        reply_msg = str(parsed_sug["summary"])
+                except Exception:
+                    pass
             return {
                 "ok": True,
                 "provider": provider,
                 "intent": "skill_executed",
-                "reply": f"Ran '{outcome['title']}' ({outcome['duration_ms']} ms): {first_line[:180]}",
+                "reply": reply_msg,
                 "execution": outcome,
+                "suggested_actions": suggested,
             }
 
         custom_reply = intent.get("reply")
@@ -503,17 +546,59 @@ class UnityAIRouter:
         if ("pair" in low or "pairing" in low) and any(w in low for w in ("generate", "create", "new", "code", "key", "laptop", "node")):
             return {"intent": "run_skill", "skill_id": "generate_pair_code", "params": {}}
 
-        # BashCraft Remote Admin Terminal Intervention (always stages human approval)
-        if any(p in low for p in ("remote terminal", "terminal into", "ssh into", "remote admin", "intervene on")):
+        # BashCraft Remote Admin Terminal / Pop-Up Tunnel Intervention (always stages human approval)
+        if any(
+            p in low
+            for p in (
+                "remote terminal",
+                "terminal into",
+                "ssh into",
+                "remote admin",
+                "intervene on",
+                "tunnel into",
+                "remote tunnel",
+                "remote shell",
+                "remote cmd",
+                "pop up terminal",
+                "popup terminal",
+            )
+        ):
             m_node = re.search(r"(?:to|into|on|for)\s+([A-Za-z0-9._-]+)", text, re.I)
-            if m_node and m_node.group(1).lower() not in ("all", "nodes", "fleet", "node", "a", "the"):
+            chosen_nid = None
+            if m_node and m_node.group(1).lower() not in ("all", "nodes", "fleet", "node", "a", "the", "my"):
+                chosen_nid = m_node.group(1)
+            else:
+                for node in self.hive_bus.get_fleet_snapshot().get("nodes", []):
+                    nid = str(node.get("node_id") or "")
+                    if nid and nid.lower() in low:
+                        chosen_nid = nid
+                        break
+            if chosen_nid:
                 return {
                     "intent": "run_skill",
                     "skill_id": "bashcraft_remote_terminal",
                     "params": {
-                        "node_id": m_node.group(1),
+                        "node_id": chosen_nid,
                         "reason": "Human operator remote admin terminal intervention",
                     },
+                }
+
+        # AI Suggested Next Steps for a specific node
+        if any(p in low for p in ("next step", "suggest step", "suggest action", "recommend", "what should i do", "triage ")):
+            for node in self.hive_bus.get_fleet_snapshot().get("nodes", []):
+                nid = str(node.get("node_id") or "")
+                if nid and nid.lower() in low:
+                    return {
+                        "intent": "run_skill",
+                        "skill_id": "suggest_node_next_steps",
+                        "params": {"node_id": nid},
+                    }
+            m_sug = re.search(r"(?:for|on|about)\s+([A-Za-z0-9._-]+)", text, re.I)
+            if m_sug and m_sug.group(1).lower() not in ("all", "nodes", "fleet", "node", "a", "the", "this"):
+                return {
+                    "intent": "run_skill",
+                    "skill_id": "suggest_node_next_steps",
+                    "params": {"node_id": m_sug.group(1)},
                 }
 
         # C2 posture & directives
@@ -635,6 +720,82 @@ class UnityAIRouter:
             return {"intent": "run_skill", "skill_id": "system_health", "params": {}}
 
         return {"intent": "chat"}
+
+    def _build_contextual_suggested_actions(
+        self,
+        skill_id: str,
+        params: Dict[str, Any],
+        outcome: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """Generate immediately clickable next-step buttons after a skill runs on the Stage."""
+        is_host = self.executor.role == "host"
+        if skill_id == "suggest_node_next_steps":
+            try:
+                parsed = json.loads(outcome.get("output") or "{}")
+                if isinstance(parsed, dict) and isinstance(parsed.get("suggested_actions"), list):
+                    actions = list(parsed["suggested_actions"])[:5]
+                    nid = params.get("node_id")
+                    if nid:
+                        actions.insert(
+                            0,
+                            {"type": "genui", "label": f"Open {nid} War Room", "tone": "primary", "prompt": f"build a containment war room for {nid}"},
+                        )
+                    return actions[:6]
+            except Exception:
+                pass
+            return []
+
+        if skill_id == "node_query_status" and params.get("node_id"):
+            nid = str(params["node_id"])
+            actions: List[Dict[str, Any]] = [
+                {"type": "genui", "label": f"Open {nid} War Room", "tone": "primary", "prompt": f"build a containment war room for {nid}"},
+                {"type": "skill", "label": "AI Next Steps", "tone": "cyan", "skill_id": "suggest_node_next_steps", "params": {"node_id": nid}},
+            ]
+            if is_host:
+                actions.append(
+                    {
+                        "type": "skill",
+                        "label": "Open BashCraft Pop-Up Tunnel",
+                        "tone": "emerald",
+                        "skill_id": "bashcraft_remote_terminal",
+                        "params": {"node_id": nid, "reason": f"Hands-on admin tunnel to {nid}"},
+                    }
+                )
+                actions.append(
+                    {"type": "skill", "label": "Attest Integrity", "tone": "gold", "skill_id": "c2_attest_node", "params": {"node_id": nid}}
+                )
+            return actions
+
+        if skill_id == "hive_fleet_status":
+            nodes = [
+                n for n in (self.hive_bus.get_fleet_snapshot().get("nodes") or [])
+                if str(n.get("kind") or "node") != "mobile"
+            ]
+            actions = []
+            if nodes:
+                first_id = str(nodes[0]["node_id"])
+                actions.append({"type": "genui", "label": f"War Room: {first_id}", "tone": "primary", "prompt": f"build a containment war room for {first_id}"})
+                if is_host:
+                    actions.append(
+                        {
+                            "type": "skill",
+                            "label": f"Pop-Up Tunnel: {first_id}",
+                            "tone": "emerald",
+                            "skill_id": "bashcraft_remote_terminal",
+                            "params": {"node_id": first_id, "reason": f"Direct BashCraft tunnel to {first_id}"},
+                        }
+                    )
+            if is_host:
+                actions.append({"type": "preset", "label": "BashCraft Cockpit", "tone": "cyan", "preset": "bashcraft_ops"})
+            return actions
+
+        if not outcome.get("ok"):
+            actions = [{"type": "skill", "label": "Run Doctor Check", "tone": "cyan", "skill_id": "doctor_check", "params": {}}]
+            if is_host:
+                actions.append({"type": "cli", "label": "BashCraft Tools", "tone": "emerald", "command": "bashcraft list"})
+            return actions
+
+        return []
 
     def _build_planner_system_prompt(self) -> str:
         skills_brief = [
