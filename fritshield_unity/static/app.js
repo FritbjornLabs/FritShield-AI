@@ -1417,8 +1417,13 @@
 
     list.querySelectorAll("[data-approve]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await apiPost(`/api/v1/approvals/${btn.dataset.approve}/approve`);
-        await refreshState();
+        btn.disabled = true;
+        btn.textContent = "Running / Transferring...";
+        try {
+          await apiPost(`/api/v1/approvals/${btn.dataset.approve}/approve`);
+        } finally {
+          await refreshState();
+        }
       });
     });
     list.querySelectorAll("[data-reject]").forEach((btn) => {

@@ -776,8 +776,9 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             title="BashCraft: Send File to Node (Host -> Node Only)",
             category="IT Carrier",
             description=(
-                "Transfer a local Host file or directory to a paired node over the active BashCraft key-only LAN SSH "
-                "connection (strictly one-way Host -> Node; Node -> Host downloads/pulls are forbidden). "
+                "Transfer a local Host file, folder, or multi-GB backup archive to a paired node over the active "
+                "BashCraft key-only LAN SSH connection with no wall-clock timeout (strictly one-way Host -> Node; "
+                "Node -> Host downloads/pulls are forbidden). Supports resumable rsync (--resume). "
                 "Strictly human-operator approved and pkexec-gated."
             ),
             role="host",
@@ -791,9 +792,10 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
                 "ssh_user": "Optional remote SSH username (auto-inferred if omitted)",
                 "host_target": "Optional LAN IP or .local mDNS hostname (auto-resolved from Hive if omitted)",
                 "recursive": "Recursively upload directories (auto-enabled for directories)",
+                "resume": "Optional boolean: use resumable rsync (--partial) for multi-GB backup transfers",
                 "reason": "Operational justification for Host -> Node file transfer",
             },
-            examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Downloads/pkg.deb /tmp/",),
+            examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Backups/drive_backup.zip ~/backups/ --resume",),
         ),
         # --- NODE-ONLY SKILLS (only exposed on Workstation/Node packages) ---
         SkillSpec(
@@ -1256,6 +1258,7 @@ class SkillExecutor:
                 resolved_local = validate_local_transfer_source(str(params.get("local_path") or ""))
                 clean_dest = validate_remote_transfer_dest(str(params.get("remote_dest") or "") or ".")
                 recursive = bool(params.get("recursive")) or resolved_local.is_dir()
+                resume = bool(params.get("resume"))
             except (RemoteAdminError, ValueError, TypeError) as exc:
                 raise SkillSecurityError(str(exc)) from exc
 
@@ -1269,6 +1272,7 @@ class SkillExecutor:
             clean["local_path"] = str(resolved_local)
             clean["remote_dest"] = clean_dest
             clean["recursive"] = recursive
+            clean["resume"] = resume
             clean["reason"] = clean_reason
             target_node = nid
             argv = [
@@ -1280,6 +1284,8 @@ class SkillExecutor:
             ]
             if recursive:
                 argv.append("-r")
+            if resume:
+                argv.append("--resume")
             if raw_sid:
                 argv.extend(["--session", raw_sid])
         elif spec.id == "pair_with_host":
@@ -1762,6 +1768,8 @@ class SkillExecutor:
                 "local_path": params.get("local_path"),
                 "remote_dest": params.get("remote_dest"),
                 "recursive": bool(params.get("recursive")),
+                "resumable": bool(params.get("resume")),
+                "timeout_sec": None,
                 "target": f"{params.get('ssh_user')}@{params.get('host_target')}:{params.get('ssh_port', 22)}",
                 "reuses_existing_ssh_tunnel": True,
                 "auth_mode": "pkexec_gate + key_only_lan_ssh_one_way",
@@ -1862,7 +1870,7 @@ class SkillExecutor:
                     host_target=str(params.get("host_target") or ""),
                     ssh_user=str(params.get("ssh_user") or ""),
                     ssh_port=int(params.get("ssh_port") or 22),
-                    ttl_minutes=5,
+                    ttl_minutes=60,
                     reason=str(params.get("reason") or f"One-way Host -> Node transfer to {node_id}"),
                     requested_by=requested_by,
                 )
@@ -1875,6 +1883,8 @@ class SkillExecutor:
                     str(params["local_path"]),
                     str(params.get("remote_dest") or "."),
                     recursive=bool(params.get("recursive")),
+                    resume=bool(params.get("resume")),
+                    timeout_sec=None,
                 )
             finally:
                 if created_ephemeral and lease is not None:
