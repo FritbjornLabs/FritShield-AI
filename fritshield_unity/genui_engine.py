@@ -90,9 +90,11 @@ ALLOWED_OPTION_SOURCES: Set[str] = {
     "$c2_actions",
     "$role_skills",
     "$ai_providers",
+    "$bashcraft_tools",
 }
 ALLOWED_TABLE_SOURCES: Set[str] = {
     "fleet.nodes",
+    "remote_sessions",
     "skills",
     "audit_recent",
     "approvals",
@@ -186,6 +188,106 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
             {"id": "w2", "type": "c2_command_panel", "title": "Host Ed25519 C2 Console", "col_span": 6},
             {"id": "w3", "type": "service_matrix", "title": "Managed Security Daemons", "col_span": 6},
             {"id": "w4", "type": "updater_card", "title": "Pull-Only 15m Auto-Updater", "col_span": 6},
+        ],
+    },
+    "bashcraft_ops": {
+        "schema_version": 2,
+        "name": "BashCraft IT Carrier & Remote Tunnel Cockpit",
+        "description": "Launch ephemeral pop-up CMD remote tunnels to paired nodes, run governed BashCraft diagnostics, and manage active SSH leases.",
+        "widgets": [
+            {
+                "id": "w1",
+                "type": "composed",
+                "title": "BashCraft Ephemeral Pop-Up Remote Tunnel",
+                "subtitle": "Standalone CMD window: key-only LAN SSH + remote kernel commands + local CLI + AI Co-Pilot",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "callout",
+                        "tone": "emerald",
+                        "title": "Specialized Pop-Up Command Prompt (pkexec + Key-Only LAN SSH)",
+                        "text": "Approving launches an actual standalone terminal window tunnelled into the node with remote kernel presets (:kernel, :sudo, :shell), local CLI (:local, :unity, :bc, :carrier), and :ai Co-Pilot.",
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Stage Ephemeral Remote Admin Tunnel",
+                        "description": "Leave 'One-Shot Remote Command' blank to open the interactive specialized pop-up CMD window.",
+                        "skill_id": "bashcraft_remote_terminal",
+                        "submit_label": "Stage Pop-Up Tunnel (Approval + pkexec)",
+                        "submit_tone": "emerald",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Paired Node", "type": "select", "options_source": "$fleet_nodes"},
+                            {"name": "ssh_user", "label": "Remote SSH User (auto-inferred if blank)", "type": "text", "placeholder": "e.g. aaron"},
+                            {"name": "host_target", "label": "LAN IP / .local (auto-resolved if blank)", "type": "text", "placeholder": "auto from Hive peer_ip"},
+                            {"name": "ttl_minutes", "label": "Lease TTL (minutes, 1-60)", "type": "number", "default": 15},
+                            {"name": "remote_cmd", "label": "Optional One-Shot Command (blank = Pop-Up Tunnel)", "type": "text", "placeholder": "Leave blank for pop-up BashCraft Tunnel window"},
+                            {"name": "reason", "label": "Operational Reason", "type": "text", "default": "Interactive remote admin intervention via BashCraft"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w2",
+                "type": "composed",
+                "title": "Paired Nodes & Instant Target Actions",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "data_table",
+                        "source": "fleet.nodes",
+                        "searchable": True,
+                        "columns": [
+                            {"key": "node_id", "label": "Node ID"},
+                            {"key": "peer_ip", "label": "LAN IP"},
+                            {"key": "posture", "label": "Posture", "badge": True},
+                            {"key": "attestation_score", "label": "Score"},
+                        ],
+                        "row_actions": [
+                            {"type": "genui", "label": "War Room", "tone": "primary", "prompt": "build a containment war room for {node_id}"},
+                            {"type": "skill", "label": "Pop-Up Tunnel", "tone": "emerald", "skill_id": "bashcraft_remote_terminal", "param_map": {"node_id": "node_id"}},
+                            {"type": "skill", "label": "AI Steps", "tone": "cyan", "skill_id": "suggest_node_next_steps", "param_map": {"node_id": "node_id"}},
+                        ],
+                    },
+                    {
+                        "kind": "cli_snippet",
+                        "title": "BashCraft Governed CLI Shortcuts",
+                        "commands": [
+                            {"label": "bashcraft list", "command": "bashcraft list"},
+                            {"label": "bashcraft sessions", "command": "bashcraft sessions"},
+                            {"label": "bashcraft run systemd_failed", "command": "bashcraft run systemd_failed"},
+                            {"label": "bashcraft run hive_journal", "command": "bashcraft run hive_journal"},
+                            {"label": "bashcraft run net_sockets", "command": "bashcraft run net_sockets"},
+                            {"label": "bashcraft run df_health", "command": "bashcraft run df_health"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w3",
+                "type": "composed",
+                "title": "Active BashCraft Remote Tunnel Leases",
+                "col_span": 12,
+                "components": [
+                    {
+                        "kind": "data_table",
+                        "source": "remote_sessions",
+                        "searchable": True,
+                        "limit": 12,
+                        "columns": [
+                            {"key": "session_id", "label": "Session"},
+                            {"key": "node_id", "label": "Node"},
+                            {"key": "host_target", "label": "LAN Target"},
+                            {"key": "ssh_user", "label": "User"},
+                            {"key": "status", "label": "Status", "badge": True},
+                            {"key": "remaining_seconds", "label": "TTL (s)"},
+                            {"key": "reason", "label": "Reason"},
+                        ],
+                        "row_actions": [
+                            {"type": "cli", "label": "Revoke & Close", "tone": "red", "command": "bashcraft revoke {session_id}"},
+                        ],
+                    }
+                ],
+            },
         ],
     },
     "ai_lab": {
@@ -628,12 +730,37 @@ def _composed_panel(
     return panel
 
 
-def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _build_node_warroom(
+    node_id: str,
+    role: str,
+    fleet_nodes: List[Dict[str, Any]],
+    remote_sessions: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    from .node_advisor import build_node_suggestions
+
     node = next((n for n in fleet_nodes if n["node_id"] == node_id), None)
     posture = node["posture"] if node else "UNKNOWN"
     tier = node["hardware_tier"] if node else 0
-    score = node["attestation_score"] if node else 0.0
+    score = float(node["attestation_score"]) if node else 0.0
+    peer_ip = str((node or {}).get("peer_ip") or "").strip()
+    online = bool((node or {}).get("online", False))
     is_host = role == "host"
+
+    advisory = build_node_suggestions(
+        node_id,
+        fleet_snapshot={"nodes": fleet_nodes},
+        remote_sessions=remote_sessions or [],
+        role=role,
+    )
+    ssh_user = advisory.get("suggested_ssh_user") or ""
+    tunnel_params: Dict[str, Any] = {
+        "node_id": node_id,
+        "ssh_user": ssh_user,
+        "ttl_minutes": 15,
+        "reason": f"War Room interactive BashCraft pop-up tunnel to {node_id}",
+    }
+    if peer_ip:
+        tunnel_params["host_target"] = peer_ip
 
     widgets: List[Dict[str, Any]] = [
         _composed_panel(
@@ -641,16 +768,17 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
             [
                 {
                     "kind": "callout",
-                    "tone": "gold" if posture != "NORMAL" else "cyan",
-                    "title": f"Focused Operations on {node_id}",
-                    "text": f"Tier-{tier} workstation routed via Host Hub. Live posture={posture}, attestation={score}.",
+                    "tone": "red" if advisory.get("risk_level") == "high" else ("gold" if advisory.get("risk_level") == "medium" or posture != "NORMAL" else "cyan"),
+                    "title": f"Focused Operations on {node_id} ({'ONLINE' if online else 'OFFLINE'})",
+                    "text": advisory.get("summary") or f"Tier-{tier} workstation routed via Host Hub. Live posture={posture}, attestation={score}.",
                 },
                 {
                     "kind": "kpi_strip",
                     "items": [
                         {"label": "Node ID", "value": node_id, "tone": "cyan"},
+                        {"label": "LAN Target", "value": peer_ip or f"{node_id}.local", "tone": "primary"},
                         {"label": "Posture", "value": posture, "tone": "emerald" if posture == "NORMAL" else "gold"},
-                        {"label": "Attestation", "value": f"{score:.0f}%", "tone": "emerald"},
+                        {"label": "Attestation", "value": f"{score:.0f}%", "tone": "emerald" if score >= 90 else "gold"},
                         {"label": "Hardware Tier", "value": f"Tier {tier}", "tone": "cyan"},
                     ],
                 },
@@ -658,12 +786,15 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
                     "kind": "action_bar",
                     "actions": [
                         {"type": "skill", "label": "Query Live Telemetry", "tone": "primary", "skill_id": "node_query_status", "params": {"node_id": node_id}},
+                        {"type": "skill", "label": "AI Suggest Next Steps", "tone": "cyan", "skill_id": "suggest_node_next_steps", "params": {"node_id": node_id}},
                         *(
                             [
+                                {"type": "skill", "label": "Open BashCraft Pop-Up Tunnel", "tone": "emerald", "skill_id": "bashcraft_remote_terminal", "params": tunnel_params},
                                 {"type": "skill", "label": "Attest Integrity", "tone": "cyan", "skill_id": "c2_attest_node", "params": {"node_id": node_id}},
                                 {"type": "skill", "label": "Enforce ELEVATED", "tone": "gold", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "ELEVATED"}},
                                 {"type": "skill", "label": "CONTAINMENT", "tone": "red", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "CONTAINMENT"}},
                                 {"type": "skill", "label": "Restore NORMAL", "tone": "emerald", "skill_id": "c2_set_posture", "params": {"node_id": node_id, "posture": "NORMAL"}},
+                                {"type": "skill", "label": "Purge AI Context", "tone": "gold", "skill_id": "c2_purge_context", "params": {"node_id": node_id}},
                                 {"type": "skill", "label": "Revoke Node", "tone": "red", "skill_id": "revoke_hive_node", "params": {"node_id": node_id}},
                             ]
                             if is_host
@@ -673,11 +804,81 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
                 },
             ],
             col_span=12,
-            subtitle="Dynamically generated node war room",
+            subtitle="Dynamically generated node war room with immediate controls & BashCraft remote tunnel",
         )
     ]
 
+    # AI-Suggested Next Steps Panel (telemetry-aware, every step immediately clickable)
+    widgets.append(
+        _composed_panel(
+            f"AI-Suggested Next Steps for {node_id}",
+            [
+                {
+                    "kind": "callout",
+                    "tone": "emerald" if advisory.get("risk_level") == "low" else "gold",
+                    "title": f"Contextual Recommendations (Risk: {str(advisory.get('risk_level', 'low')).upper()})",
+                    "text": " ".join(advisory.get("findings") or [])[:320],
+                },
+                {
+                    "kind": "stepper",
+                    "steps": [
+                        {
+                            "title": f"{idx}. {st['title']}",
+                            "detail": st["detail"],
+                            "action": st.get("action"),
+                        }
+                        for idx, st in enumerate(advisory.get("steps") or [], start=1)
+                    ],
+                },
+            ],
+            col_span=6,
+            subtitle="Live telemetry-driven actions + 1-click BashCraft tunnel staging",
+        )
+    )
+
     if is_host:
+        widgets.append(
+            _composed_panel(
+                f"BashCraft Ephemeral Remote Tunnel -> {node_id}",
+                [
+                    {
+                        "kind": "callout",
+                        "tone": "emerald",
+                        "title": "Pop-Up CMD Window Tunnel (Remote Kernel + Local CLI + AI Co-Pilot)",
+                        "text": "Approving opens a standalone terminal window tunnelled via key-only LAN SSH with :kernel, :sudo, :shell, :local, :unity, :bc, :carrier, and :ai commands.",
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Launch Specialized Pop-Up Tunnel or One-Shot Probe",
+                        "description": "Leave 'Optional One-Shot Command' blank to open the interactive pop-up CMD window.",
+                        "skill_id": "bashcraft_remote_terminal",
+                        "submit_label": "Stage Pop-Up Tunnel (Approval + pkexec)",
+                        "submit_tone": "emerald",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node", "type": "select", "default": node_id, "options_source": "$fleet_nodes"},
+                            {"name": "ssh_user", "label": "Remote SSH Username", "type": "text", "default": ssh_user, "placeholder": "e.g. aaron"},
+                            {"name": "host_target", "label": "LAN IP / .local Target", "type": "text", "default": peer_ip, "placeholder": f"{node_id}.local"},
+                            {"name": "ttl_minutes", "label": "Lease TTL (minutes, 1-60)", "type": "number", "default": 15},
+                            {"name": "remote_cmd", "label": "Optional One-Shot Command (blank = Pop-Up CMD Window)", "type": "text", "placeholder": "Leave blank for interactive pop-up tunnel"},
+                            {"name": "reason", "label": "Audit Justification", "type": "text", "default": f"War Room admin intervention on {node_id}"},
+                        ],
+                    },
+                    {
+                        "kind": "cli_snippet",
+                        "title": "BashCraft Tunnel & Node CLI Shortcuts",
+                        "commands": [
+                            {"label": f"bashcraft tunnel {node_id}", "command": f"bashcraft tunnel {node_id}"},
+                            {"label": f"bashcraft suggest {node_id}", "command": f"bashcraft suggest {node_id}"},
+                            {"label": "bashcraft sessions", "command": "bashcraft sessions"},
+                            {"label": "bashcraft list", "command": "bashcraft list"},
+                        ],
+                    },
+                ],
+                col_span=6,
+                subtitle="Human-approved, pkexec-gated, time-boxed & SHA-256 audited",
+            )
+        )
+
         widgets.append(
             _composed_panel(
                 f"Dispatch Signed Directive -> {node_id}",
@@ -696,7 +897,7 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
                     },
                     {
                         "kind": "cli_snippet",
-                        "title": "Direct CLI Shortcuts",
+                        "title": "Direct C2 CLI Shortcuts",
                         "commands": [
                             {"label": f"fleet query {node_id}", "command": f"fleet query {node_id}"},
                             {"label": f"c2 attest {node_id}", "command": f"c2 attest {node_id}"},
@@ -708,51 +909,30 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
             )
         )
 
-    widgets.append(
-        _composed_panel(
-            "Containment & Verification Runbook",
-            [
-                {
-                    "kind": "stepper",
-                    "steps": [
-                        {
-                            "title": "1. Query Node Telemetry",
-                            "detail": f"Confirm last check-in, auditd state, and Ed25519 pin for {node_id}.",
-                            "action": {"type": "skill", "label": "Query Node", "tone": "cyan", "skill_id": "node_query_status", "params": {"node_id": node_id}},
-                        },
-                        *(
-                            [
-                                {
-                                    "title": "2. Run Ed25519 Integrity Attestation",
-                                    "detail": "Challenge node attestation score via signed Hub directive.",
-                                    "action": {"type": "skill", "label": "Attest", "tone": "gold", "skill_id": "c2_attest_node", "params": {"node_id": node_id}},
-                                },
-                                {
-                                    "title": "3. Purge Local AI Context (If Poisoned)",
-                                    "detail": "Clear local AI context window and revert to safe baseline.",
-                                    "action": {"type": "skill", "label": "Purge Context", "tone": "red", "skill_id": "c2_purge_context", "params": {"node_id": node_id}},
-                                },
-                                {
-                                    "title": "4. Verify SHA-256 Forensic Ledger",
-                                    "detail": "Ensure every response action is cryptographically chained.",
-                                    "action": {"type": "skill", "label": "Verify Ledger", "tone": "emerald", "skill_id": "verify_ledger", "params": {}},
-                                },
-                            ]
-                            if is_host
-                            else [
-                                {
-                                    "title": "2. Run Local Diagnostics",
-                                    "detail": "Verify local auditd, UFW, and ClamAV readiness.",
-                                    "action": {"type": "skill", "label": "Run Doctor", "tone": "emerald", "skill_id": "doctor_check", "params": {}},
-                                }
-                            ]
-                        ),
-                    ],
-                }
-            ],
-            col_span=6,
+        widgets.append(
+            _composed_panel(
+                "Active BashCraft Remote Tunnel Leases",
+                [
+                    {
+                        "kind": "data_table",
+                        "source": "remote_sessions",
+                        "searchable": True,
+                        "limit": 8,
+                        "columns": [
+                            {"key": "session_id", "label": "Session"},
+                            {"key": "node_id", "label": "Node"},
+                            {"key": "host_target", "label": "Target"},
+                            {"key": "status", "label": "Status", "badge": True},
+                            {"key": "remaining_seconds", "label": "TTL (s)"},
+                        ],
+                        "row_actions": [
+                            {"type": "cli", "label": "Revoke", "tone": "red", "command": "bashcraft revoke {session_id}"},
+                        ],
+                    }
+                ],
+                col_span=6,
+            )
         )
-    )
 
     widgets.append(
         _composed_panel(
@@ -761,17 +941,18 @@ def _build_node_warroom(node_id: str, role: str, fleet_nodes: List[Dict[str, Any
                 {"kind": "mini_chart", "chart_type": "horizontal_bar", "title": "Fleet Attestation Scores (%)", "source": "fleet_attestation"},
                 {"kind": "log_stream", "source": "fleet.recent_messages", "limit": 6, "title": "Recent Hub-and-Spoke Traffic"},
             ],
-            col_span=12 if not is_host else 12,
+            col_span=12,
         )
     )
 
     return {
         "name": f"Node War Room: {node_id}",
-        "description": f"Dynamically synthesized target operations workspace for {node_id}.",
-        "rationale": f"Synthesized a targeted war room with live controls, C2 form, and step-by-step runbook for {node_id}.",
+        "description": f"Dynamically synthesized target operations workspace for {node_id} with AI next steps & BashCraft remote tunnel.",
+        "rationale": f"Synthesized a targeted war room for {node_id} with live telemetry next steps, BashCraft pop-up tunnel controls, and signed C2 directives.",
         "suggested_followups": [
             "add an audit log table",
             "add a clamav scan form",
+            "switch to bashcraft_ops",
             "switch to command center",
         ],
         "widgets": widgets,
@@ -785,6 +966,7 @@ def synthesize_genui_blueprint(
     fleet_snapshot: Dict[str, Any],
     skills: List[Dict[str, Any]],
     current_blueprint: Optional[Dict[str, Any]] = None,
+    remote_sessions: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     True generative synthesizer: reads the operator's prompt + live role/fleet/skill state
@@ -800,8 +982,12 @@ def synthesize_genui_blueprint(
     for node in fleet_nodes:
         nid = node["node_id"]
         if nid.lower() in low:
-            raw = _build_node_warroom(nid, role, fleet_nodes)
+            raw = _build_node_warroom(nid, role, fleet_nodes, remote_sessions=remote_sessions)
             return validate_genui_blueprint(raw, allowed_skill_ids=allowed_ids)
+
+    # 1b. BashCraft & Remote Admin Tunnel Cockpit
+    if is_host and any(tok in low for tok in ("bashcraft", "remote tunnel", "remote admin", "ssh tunnel", "pop-up tunnel", "popup tunnel")):
+        return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["bashcraft_ops"]), allowed_skill_ids=allowed_ids)
 
     # 2. Onboarding / Pairing interactive wizard
     if any(tok in low for tok in ("onboard", "wizard", "enroll", "pair a new", "setup workstation", "new laptop", "pairing workflow")):
@@ -1312,7 +1498,7 @@ def synthesize_genui_blueprint(
                         "submit_label": "Revoke Node",
                         "submit_tone": "red",
                         "fields": [
-                            {"name": "node_id", "label": "Target Node ID", "type": "select", "options_source": "$nodes"},
+                            {"name": "node_id", "label": "Target Node ID", "type": "select", "options_source": "$fleet_nodes"},
                         ],
                     },
                 ],

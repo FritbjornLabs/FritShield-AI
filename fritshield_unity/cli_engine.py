@@ -376,7 +376,7 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
     "remote": {"category": "Fleet C2", "synopsis": "remote <node|*> <command or plain English>", "desc": "Send a governed CLI command or plain-English instruction to any paired node (or * for all)."},
-    "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>|remote <node> [user] [--ttl N] [--cmd ...]|sessions|revoke <id>>", "desc": "List/run governed BashCraft tools or open an audited, time-boxed remote admin terminal to a paired node."},
+    "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>|tunnel <node>|remote <node> [user] [--ttl N] [--cmd ...]|suggest <node>|sessions|revoke <id>>", "desc": "List/run governed BashCraft tools, get AI next steps, or open a specialized pop-up CMD remote admin tunnel to a paired node."},
     "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
     "audit": {"category": "Forensics", "synopsis": "audit <verify|tail [n]|search <term>>", "desc": "Cryptographically verify, tail, or search the SHA-256 forensic ledger."},
     "pipeline": {"category": "Deployment", "synopsis": "pipeline <status|next|run-all|reset>", "desc": "Inspect or advance the self-ordering Host/Node setup pipeline."},
@@ -732,13 +732,25 @@ class UnityCLIEngine:
                 "approval": apr,
                 "suggested_commands": [f"approve {apr['approval_id']}", f"reject {apr['approval_id']}", "approvals"],
             }
-        return {
+        sugs = self.rt.ai_router._build_contextual_suggested_actions(skill_id, params or {}, outcome)
+        reply = f"Executed '{outcome['title']}' in {outcome['duration_ms']} ms [{outcome['mode']}]."
+        if skill_id == "suggest_node_next_steps":
+            try:
+                parsed = json.loads(outcome.get("output") or "{}")
+                if isinstance(parsed, dict) and parsed.get("summary"):
+                    reply = str(parsed["summary"])
+            except Exception:
+                pass
+        res_dict: Dict[str, Any] = {
             "ok": bool(outcome.get("ok", True)),
             "intent": "skill_executed",
-            "reply": f"Executed '{outcome['title']}' in {outcome['duration_ms']} ms [{outcome['mode']}].",
+            "reply": reply,
             "output": str(outcome.get("output") or ""),
             "execution": outcome,
         }
+        if sugs:
+            res_dict["suggested_actions"] = sugs
+        return res_dict
 
     def _dispatch_command(self, cmd: str, args: List[str], *, raw_line: str) -> Dict[str, Any]:
         role = self.rt.executor.role
@@ -1192,9 +1204,13 @@ class UnityCLIEngine:
                 lines = ["BashCraft Governed Toolset:"] + [
                     f"  - {t['id']} [{t['category']} | {t['risk']}]: {t['desc']}" for t in tools
                 ]
-                lines.append("  - remote <node_id> [user] [--ttl N] [--cmd \"...\"] [IT Carrier | privileged]: Open time-boxed key-only LAN SSH admin terminal")
+                lines.append("  - tunnel <node_id> [user] [--ttl N] [--reason ...] [IT Carrier | privileged]: Open specialized pop-up CMD tunnel (remote kernel + local CLI + AI)")
+                lines.append("  - remote <node_id> [user] [--ttl N] [--cmd \"...\"] [IT Carrier | privileged]: Open pop-up tunnel or run one-shot key-only LAN SSH recovery command")
+                lines.append("  - suggest <node_id> [AI & Triage | read_only]: Generate live telemetry-aware suggested next steps for a node")
                 lines.append("  - sessions / revoke <session_id> [IT Carrier | control]: Manage active remote admin intervention leases")
-                return {"ok": True, "reply": f"{len(tools)} BashCraft tools + Remote Admin Intervention available.", "output": "\n".join(lines)}
+                return {"ok": True, "reply": f"{len(tools)} BashCraft tools + Remote Admin Tunnel available.", "output": "\n".join(lines)}
+            if sub in ("suggest", "next", "triage") and len(args) >= 2:
+                return self._run_skill_for_cli("suggest_node_next_steps", {"node_id": args[1]}, raw_line=raw_line)
             if sub == "run" and len(args) >= 2:
                 tid = args[1]
                 res = execute_bashcraft_tool(tid, reason="Unity CLI bashcraft run", allow_privileged=False)
@@ -1205,7 +1221,7 @@ class UnityCLIEngine:
                     "reply": f"BashCraft `{tid}` completed (rc={res.get('returncode', '?')})." if res.get("ok") else str(res.get("error") or "Failed"),
                     "output": str(res.get("output") or res.get("error") or ""),
                 }
-            if sub in ("remote", "ssh", "terminal") and len(args) >= 2:
+            if sub in ("remote", "ssh", "terminal", "tunnel") and len(args) >= 2:
                 node_id = args[1]
                 params: Dict[str, Any] = {"node_id": node_id}
                 idx = 2
@@ -1739,6 +1755,7 @@ class UnityCLIEngine:
             "webshield": [("scan", "Scan configured SFTP webroots"), ("baseline", "Accept clean SHA-256 baseline")],
             "ai": [("status", "Show AI engine config"), ("engine", "Switch active AI engine"), ("gaps", "Inspect knowledge gaps"), ("drills", "Run 24 Gemma drills"), ("rebuild", "Rebuild Gemma Modelfiles"), ("escalate-gaps", "Escalate gaps to Cloud")],
             "fleet": [("status", "Show Host Hive fleet snapshot"), ("query", "Query specific paired node"), ("revoke", "Revoke paired node token & evict"), ("message", "Relay message via Host Hub"), ("dispatch", "Dispatch signed node command")],
+            "bashcraft": [("list", "List governed BashCraft diagnostic tools"), ("run", "Run a governed BashCraft diagnostic tool"), ("tunnel", "Open specialized pop-up CMD remote tunnel to a node"), ("remote", "Open remote tunnel or run one-shot SSH recovery command"), ("suggest", "AI-suggested next steps for a paired node"), ("sessions", "List active BashCraft remote tunnel leases"), ("revoke", "Revoke & close an active remote tunnel session")],
             "pair": [("generate", "Issue Host 10m pairing key"), ("discover", "Auto-discover Host on LAN"), ("redeem", "Redeem FRIT-XXXX-XXXX-XXXX key")],
             "c2": [("attest", "Ed25519 integrity attestation"), ("posture", "Enforce NORMAL|ELEVATED|CONTAINMENT"), ("rotate", "Rotate node credentials"), ("purge", "Purge node local AI context")],
             "updates": [("status", "Auto-updater status"), ("pull", "Trigger pull-only update check")],
@@ -1799,12 +1816,25 @@ class UnityCLIEngine:
                 for p in ALLOWED_POSTURES:
                     if p.lower().startswith(cur_low):
                         add(p, "Fleet security posture", "posture")
-            elif (cmd == "c2" and sub in ("attest", "rotate", "purge")) or (cmd == "c2" and sub == "posture" and arg_idx == 2) or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1):
-                if "*".startswith(cur) and sub != "rotate" and sub != "query":
+            elif (cmd == "c2" and sub in ("attest", "rotate", "purge")) or (cmd == "c2" and sub == "posture" and arg_idx == 2) or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1) or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest") and arg_idx == 1):
+                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest"):
                     add("*", "All paired nodes (BROADCAST)", "node")
                 for nid in nodes:
                     if nid.lower().startswith(cur_low):
                         add(nid, "Paired workstation", "node")
+            elif cmd == "bashcraft" and sub == "run" and arg_idx == 1:
+                try:
+                    from sentinel_modules.bashcraft import list_bashcraft_tools
+                    for t in list_bashcraft_tools():
+                        if t["id"].startswith(cur_low):
+                            add(t["id"], f"[{t['risk']}] {t['desc']}", "bashcraft")
+                except Exception:
+                    pass
+            elif cmd == "bashcraft" and sub == "revoke" and arg_idx == 1:
+                for sess in self.rt._list_bashcraft_remote_sessions():
+                    sid = str(sess.get("session_id") or "")
+                    if sid.lower().startswith(cur_low):
+                        add(sid, f"{sess.get('node_id')} ({sess.get('status')})", "session")
             elif cmd == "fleet" and sub == "dispatch" and arg_idx == 2:
                 for act in ALLOWED_NODE_C2_ACTIONS:
                     if act.startswith(cur_low):

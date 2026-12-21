@@ -189,6 +189,12 @@
                 .map((c) => `<button class="cli-pill" data-cli-run-inline="${esc(c)}" type="button">${esc(c)}</button>`)
                 .join("")}</div>`
             : "";
+        const sugActBtns =
+          entry.suggested_actions && entry.suggested_actions.length
+            ? `<div class="cli-inline-actions"><span class="muted" style="align-self:center;font-size:0.72rem;">Next steps:</span>${entry.suggested_actions
+                .map((a) => renderActionButton(a))
+                .join("")}</div>`
+            : "";
         return `
         <div class="cli-entry ${entry.ok === false ? "err" : ""}">
           <div class="cli-entry-cmd">
@@ -200,6 +206,7 @@
           ${aprBtns}
           ${uiBtn}
           ${sugChips}
+          ${sugActBtns}
         </div>`;
       })
       .join("");
@@ -212,6 +219,12 @@
     });
     box.querySelectorAll("[data-cli-run-inline]").forEach((btn) => {
       btn.addEventListener("click", () => execCliCommand(btn.dataset.cliRunInline));
+    });
+    box.querySelectorAll("[data-gen-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setCliOpen(false);
+        executeGenAction(JSON.parse(btn.dataset.genAction));
+      });
     });
     box.querySelectorAll("[data-cli-view-ui]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -258,6 +271,7 @@
         approval: res.approval || null,
         blueprint: res.blueprint || null,
         suggested_commands: res.suggested_commands || [],
+        suggested_actions: res.suggested_actions || [],
       });
       if (cliEntries.length > 60) cliEntries = cliEntries.slice(-60);
     }
@@ -294,6 +308,9 @@
     }
     if (source === "$ai_providers") {
       return (state.ai_engine?.available_providers || []).map((p) => ({ value: p, label: p }));
+    }
+    if (source === "$bashcraft_tools") {
+      return (state.bashcraft_tools || []).map((t) => ({ value: t.id, label: `${t.id} [${t.risk}] — ${t.desc}` }));
     }
     return [];
   }
@@ -457,6 +474,7 @@
   function resolveTableRows(comp, state) {
     let rows = [];
     if (comp.source === "fleet.nodes") rows = state.fleet?.nodes || [];
+    else if (comp.source === "remote_sessions") rows = state.remote_sessions || [];
     else if (comp.source === "skills") rows = state.skills || [];
     else if (comp.source === "audit_recent") rows = state.audit_recent || [];
     else if (comp.source === "approvals") rows = state.approvals || [];
@@ -630,6 +648,9 @@
                             }
                             if (bound.type === "cli" && bound.command) {
                               bound.command = bound.command.replace(/\{([A-Za-z0-9_]+)\}/g, (_, k) => String(r[k] ?? ""));
+                            }
+                            if (bound.type === "genui" && bound.prompt) {
+                              bound.prompt = bound.prompt.replace(/\{([A-Za-z0-9_]+)\}/g, (_, k) => String(r[k] ?? ""));
                             }
                             return renderActionButton(bound);
                           })
@@ -897,7 +918,7 @@
     if (w.type === "c2_command_panel") {
       if (!isHost) return '<div class="muted">Ed25519 C2 Console is Host-only and never exposed on Node packages.</div>';
       const opts = ['<option value="*">ALL NODES (BROADCAST)</option>']
-        .concat((state.fleet.nodes || []).map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)}</option>`))
+        .concat((state.fleet.nodes || []).map((n) => `<option value="${esc(n.node_id)}">${esc(n.node_id)}${n.peer_ip ? ` (${esc(n.peer_ip)})` : ""}</option>`))
         .join("");
       return `
         <div class="inline-form"><select id="sel-c2-node">${opts}</select></div>
@@ -907,6 +928,8 @@
           <button class="btn btn-danger btn-sm" id="btn-c2-contain" type="button">CONTAINMENT</button>
           <button class="btn btn-emerald btn-sm" id="btn-c2-normal" type="button">Restore NORMAL</button>
           <button class="btn btn-sm" id="btn-c2-purge" type="button">Purge AI Context</button>
+          <button class="btn btn-primary btn-sm" id="btn-c2-warroom" type="button">War Room</button>
+          <button class="btn btn-emerald btn-sm" id="btn-c2-tunnel" type="button">Pop-Up Tunnel</button>
         </div>`;
     }
     if (w.type === "doctor_workbench") {
@@ -993,19 +1016,28 @@
     if (w.type === "fleet_map") {
       const nodes = state.fleet.nodes || [];
       const rows = nodes
-        .map(
-          (n) => `
+        .map((n) => {
+          const isMobile = String(n.kind || "node") === "mobile";
+          const pillTone = !n.online ? "pill-muted" : (n.posture === "NORMAL" ? "pill-emerald" : "pill-gold");
+          const ipLabel = n.peer_ip ? ` &bull; <code>${esc(n.peer_ip)}</code>` : "";
+          const tunnelBtn = (isHost && !isMobile)
+            ? `<button class="btn btn-emerald btn-xs" data-tunnel-node="${esc(n.node_id)}" data-tunnel-ip="${esc(n.peer_ip || "")}" type="button" title="Stage ephemeral BashCraft pop-up CMD tunnel">Pop-Up Tunnel</button>`
+            : "";
+          const suggestBtn = `<button class="btn btn-cyan btn-xs" data-suggest-node="${esc(n.node_id)}" type="button" title="AI-suggested next steps for this node">AI Steps</button>`;
+          return `
           <div class="node-row">
-            <div><strong>${esc(n.node_id)}</strong><div class="muted">Tier ${esc(n.hardware_tier)} &bull; ${esc(n.ai_mode)}</div></div>
+            <div><strong>${esc(n.node_id)}</strong><div class="muted">Tier ${esc(n.hardware_tier)} &bull; ${esc(n.ai_mode)}${ipLabel}</div></div>
             <div class="btn-row">
-              <span class="pill pill-emerald">${esc(n.posture)} &bull; ${esc(n.attestation_score)}</span>
-              <button class="btn btn-ghost btn-xs" data-warroom-node="${esc(n.node_id)}" type="button">War Room</button>
+              <span class="pill ${pillTone}">${esc(n.posture)}${n.online ? ` &bull; ${esc(n.attestation_score)}` : ""}</span>
+              <button class="btn btn-primary btn-xs" data-warroom-node="${esc(n.node_id)}" type="button">War Room</button>
+              ${tunnelBtn}
+              ${suggestBtn}
             </div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
       const pairControl = isHost
-        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-cyan btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}' type="button">Pair MobileMan Phone</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
+        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-cyan btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}' type="button">Pair MobileMan Phone</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button><button class="btn btn-ghost btn-sm" data-switch-preset="bashcraft_ops" type="button">BashCraft Cockpit</button></div>`
         : `<div class="inline-form"><input id="node-pair-input" placeholder="FRIT-XXXX-XXXX-XXXX"><button class="btn btn-emerald btn-sm" id="btn-node-pair" type="button">Pair With Host</button></div>`;
       return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
     }
@@ -1064,14 +1096,15 @@
     }
 
     // Generative idea chips
+    const primaryWorkstation = (state.fleet?.nodes || []).find((n) => String(n.kind || "node") !== "mobile")?.node_id || "laptop-tier0-sandbox";
     const ideaChips = state.role === "host"
       ? [
+          `build a containment war room for ${primaryWorkstation}`,
+          "open bashcraft remote tunnel cockpit",
           "build a live system monitor with CPU, RAM sparklines & journal",
           "build an all-in-one tabbed admin cockpit",
-          "build a containment war room for laptop-tier0-sandbox",
           "build a service manager with restart form",
           "build an interactive workstation onboarding wizard",
-          "build a USB & malware triage station with charts and audit table",
         ]
       : [
           "build a live system monitor with CPU, RAM sparklines & journal",
@@ -1210,6 +1243,26 @@
     grid.querySelectorAll("[data-warroom-node]").forEach((btn) => {
       btn.addEventListener("click", () => composeGenUI(`build a containment war room for ${btn.dataset.warroomNode}`, "generate"));
     });
+    grid.querySelectorAll("[data-tunnel-node]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nid = btn.dataset.tunnelNode;
+        const params = {
+          node_id: nid,
+          ttl_minutes: 15,
+          reason: `HUD quick pop-up BashCraft tunnel to ${nid}`,
+        };
+        if (btn.dataset.tunnelIp) params.host_target = btn.dataset.tunnelIp;
+        runSkill("bashcraft_remote_terminal", params);
+      });
+    });
+    grid.querySelectorAll("[data-suggest-node]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nid = btn.dataset.suggestNode;
+        await apiPost(`/api/v1/nodes/${encodeURIComponent(nid)}/suggestions`, {});
+        await refreshState();
+        document.getElementById("stage-transcript")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
+    });
 
     document.getElementById("btn-save-cloud-key")?.addEventListener("click", async () => {
       const key = document.getElementById("inp-cloud-key")?.value || "";
@@ -1231,11 +1284,36 @@
     });
 
     const getC2Node = () => document.getElementById("sel-c2-node")?.value || "*";
+    const getSingleTargetNode = () => {
+      const sel = getC2Node();
+      if (sel && sel !== "*") return sel;
+      const first = (currentState?.fleet?.nodes || []).find((n) => String(n.kind || "node") !== "mobile");
+      return first ? first.node_id : null;
+    };
     document.getElementById("btn-c2-attest")?.addEventListener("click", () => runSkill("c2_attest_node", { node_id: getC2Node() }));
     document.getElementById("btn-c2-elevated")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "ELEVATED" }));
     document.getElementById("btn-c2-contain")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "CONTAINMENT" }));
     document.getElementById("btn-c2-normal")?.addEventListener("click", () => runSkill("c2_set_posture", { node_id: getC2Node(), posture: "NORMAL" }));
     document.getElementById("btn-c2-purge")?.addEventListener("click", () => runSkill("c2_purge_context", { node_id: getC2Node() }));
+    document.getElementById("btn-c2-warroom")?.addEventListener("click", () => {
+      const nid = getSingleTargetNode();
+      if (!nid) {
+        window.alert("Select a specific paired workstation first.");
+        return;
+      }
+      composeGenUI(`build a containment war room for ${nid}`, "generate");
+    });
+    document.getElementById("btn-c2-tunnel")?.addEventListener("click", () => {
+      const nid = getSingleTargetNode();
+      if (!nid) {
+        window.alert("Select a specific paired workstation to open a BashCraft pop-up tunnel.");
+        return;
+      }
+      const nodeObj = (currentState?.fleet?.nodes || []).find((n) => n.node_id === nid);
+      const params = { node_id: nid, ttl_minutes: 15, reason: `C2 Console pop-up BashCraft tunnel to ${nid}` };
+      if (nodeObj?.peer_ip) params.host_target = nodeObj.peer_ip;
+      runSkill("bashcraft_remote_terminal", params);
+    });
   }
 
   // =========================================================================
@@ -1286,9 +1364,19 @@
         ${it.barcode_svg ? `<div class="barcode-card">${it.barcode_svg}</div>` : ""}
         ${it.pair_url ? `<div style="margin:4px 0;"><a href="${esc(it.pair_url)}" target="_blank" style="color:#06b6d4;text-decoration:underline;word-break:break-all;font-size:0.85em;">${esc(it.pair_url)}</a></div>` : ""}
         ${it.output ? `<pre>${esc(it.output)}</pre>` : ""}
+        ${
+          it.suggested_actions && it.suggested_actions.length
+            ? `<div class="stage-suggested-actions"><span class="muted" style="font-size:0.74rem;">Suggested Next Steps:</span>${it.suggested_actions
+                .map((act) => renderActionButton(act))
+                .join("")}</div>`
+            : ""
+        }
       </div>`
       )
       .join("");
+    box.querySelectorAll("[data-gen-action]").forEach((btn) => {
+      btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
+    });
   }
 
   function renderApprovals(approvals) {
@@ -1301,21 +1389,30 @@
     }
     sec.classList.remove("hidden");
     list.innerHTML = approvals
-      .map(
-        (a) => `
+      .map((a) => {
+        const isTunnel = a.skill_id === "bashcraft_remote_terminal";
+        const isPopup = isTunnel && !(a.params && a.params.remote_cmd);
+        const badgeText = isTunnel
+          ? (isPopup ? "POP-UP CMD TUNNEL &bull; PKEXEC" : "ONE-SHOT LAN SSH &bull; PKEXEC")
+          : `${esc(a.risk.toUpperCase())}${a.requires_root ? " &bull; PKEXEC" : ""}`;
+        const tunnelSummary = isTunnel && a.params
+          ? `<div class="muted" style="margin-top:0.2rem;color:var(--emerald);">Target: <code>${esc(a.params.ssh_user || "")}@${esc(a.params.host_target || "")}:${esc(a.params.ssh_port || 22)}</code> &bull; TTL: <strong>${esc(a.params.ttl_minutes || 15)}m</strong> &bull; ${isPopup ? "Opens standalone pop-up CMD window (remote kernel + local CLI + AI)" : `One-shot command: ${esc(a.params.remote_cmd)}`}</div>`
+          : "";
+        return `
       <div class="approval-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
           <strong>${esc(a.title)}</strong>
-          <span class="pill pill-gold">${esc(a.risk.toUpperCase())}${a.requires_root ? " &bull; PKEXEC" : ""}</span>
+          <span class="pill ${isPopup ? "pill-emerald" : "pill-gold"}">${badgeText}</span>
         </div>
         <div class="muted" style="margin-top:0.25rem;">Requested by ${esc(a.requested_by)} &mdash; ${esc(a.reason)}</div>
+        ${tunnelSummary}
         <code>${esc(a.command_preview)}</code>
         <div class="btn-row">
-          <button class="btn btn-emerald btn-sm" data-approve="${esc(a.approval_id)}" type="button">Approve &amp; Run</button>
+          <button class="btn btn-emerald btn-sm" data-approve="${esc(a.approval_id)}" type="button">${isPopup ? "Approve &amp; Launch Pop-Up Window" : "Approve &amp; Run"}</button>
           <button class="btn btn-danger btn-sm" data-reject="${esc(a.approval_id)}" type="button">Reject</button>
         </div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
 
     list.querySelectorAll("[data-approve]").forEach((btn) => {
@@ -1327,6 +1424,49 @@
     list.querySelectorAll("[data-reject]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await apiPost(`/api/v1/approvals/${btn.dataset.reject}/reject`);
+        await refreshState();
+      });
+    });
+  }
+
+  function renderRemoteSessions(sessions) {
+    const sec = document.getElementById("remote-sessions-section");
+    const list = document.getElementById("remote-sessions-list");
+    if (!sec || !list) return;
+    const active = Array.isArray(sessions) ? sessions : [];
+    if (!active.length) {
+      sec.classList.add("hidden");
+      list.innerHTML = "";
+      return;
+    }
+    sec.classList.remove("hidden");
+    list.innerHTML = active
+      .map((s) => {
+        const rem = Number(s.remaining_seconds || 0);
+        const mm = Math.floor(rem / 60);
+        const ss = String(rem % 60).padStart(2, "0");
+        const ttlText = s.status === "active" ? `${mm}m ${ss}s left` : String(s.status || "pending").toUpperCase();
+        return `
+      <div class="remote-session-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+          <strong>${esc(s.node_id)} <span class="muted">(${esc(s.session_id)})</span></strong>
+          <span class="pill ${s.status === "active" ? "pill-emerald" : "pill-gold"}">${esc(ttlText)}</span>
+        </div>
+        <div class="muted">Tunnel: <code>${esc(s.ssh_user)}@${esc(s.host_target)}:${esc(s.ssh_port || 22)}</code>${s.pid ? ` &bull; PID ${esc(s.pid)}` : ""} &bull; ${esc(s.reason || "")}</div>
+        <div class="btn-row">
+          <button class="btn btn-primary btn-xs" data-session-warroom="${esc(s.node_id)}" type="button">Node War Room</button>
+          <button class="btn btn-danger btn-xs" data-revoke-session="${esc(s.session_id)}" type="button">Revoke &amp; Close Window</button>
+        </div>
+      </div>`;
+      })
+      .join("");
+
+    list.querySelectorAll("[data-session-warroom]").forEach((btn) => {
+      btn.addEventListener("click", () => composeGenUI(`build a containment war room for ${btn.dataset.sessionWarroom}`, "generate"));
+    });
+    list.querySelectorAll("[data-revoke-session]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await apiPost(`/api/v1/bashcraft/sessions/${encodeURIComponent(btn.dataset.revokeSession)}/revoke`, { reason: "Revoked from Unity HUD active tunnel banner" });
         await refreshState();
       });
     });
@@ -1387,9 +1527,13 @@
         if (sid === "dispatch_node_command") { defaults.node_id = "*"; defaults.cmd = "endpoint_check"; }
         if (sid === "c2_set_posture") { defaults.node_id = "*"; defaults.posture = "ELEVATED"; }
         if (sid === "c2_attest_node" || sid === "c2_purge_context") defaults.node_id = "*";
-        if (sid === "c2_rotate_keys" || sid === "node_query_status") {
-          const first = (currentState.fleet.nodes || [])[0];
+        if (sid === "c2_rotate_keys" || sid === "node_query_status" || sid === "suggest_node_next_steps" || sid === "bashcraft_remote_terminal" || sid === "revoke_hive_node") {
+          const first = (currentState.fleet.nodes || []).find((n) => String(n.kind || "node") !== "mobile") || (currentState.fleet.nodes || [])[0];
           defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
+          if (sid === "bashcraft_remote_terminal" && first?.peer_ip) {
+            defaults.host_target = first.peer_ip;
+            defaults.ttl_minutes = 15;
+          }
         }
         if (sid === "escalate_advice" || sid === "apply_advice") {
           const pendingIdx = getFirstPendingAdviceIndex(currentState);
@@ -1482,8 +1626,14 @@
       }
       if (res && res.ok && res.telemetry) {
         renderVitalsBar(res.telemetry);
+        if (Array.isArray(res.remote_sessions)) {
+          renderRemoteSessions(res.remote_sessions);
+        }
         if (currentState) {
           currentState.telemetry = res.telemetry;
+          if (Array.isArray(res.remote_sessions)) {
+            currentState.remote_sessions = res.remote_sessions;
+          }
           // Refresh GenUI grid cleanly only when user isn't typing inside a widget form/search
           const activeTag = document.activeElement?.tagName?.toLowerCase() || "";
           const insideGrid = Boolean(document.activeElement?.closest?.("#genui-grid"));
@@ -1651,6 +1801,7 @@
     renderChips(currentState.role);
     renderTranscript(currentState.stage_transcript);
     renderApprovals(currentState.approvals);
+    renderRemoteSessions(currentState.remote_sessions);
     renderGenUI(currentState);
     renderPipeline(currentState.pipeline);
     renderSkills(currentState.skills);

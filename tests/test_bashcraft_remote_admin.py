@@ -107,6 +107,123 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
             self.assertEqual(len(nodes), 1)
             self.assertEqual(nodes[0]["peer_ip"], "192.168.1.88")
 
+    def test_warroom_includes_bashcraft_popup_tunnel_and_ai_suggested_next_steps(self) -> None:
+        from fritshield_unity.genui_engine import DEFAULT_GENUI_PRESETS, synthesize_genui_blueprint
+        from fritshield_unity.node_advisor import build_node_suggestions, infer_node_ssh_user
+
+        with tempfile.TemporaryDirectory() as empty_td:
+            self.assertEqual(
+                infer_node_ssh_user("aaron-HP-Laptop-14-fq0xxx", state_file_path=Path(empty_td) / "none.json"),
+                "aaron",
+            )
+
+        rt = UnityRuntime(role="host", sandbox_mode=True)
+        fleet_snap = {
+            "nodes": [
+                {
+                    "node_id": "aaron-HP-Laptop-14-fq0xxx",
+                    "peer_ip": "192.168.12.115",
+                    "online": True,
+                    "hardware_tier": 0,
+                    "posture": "NORMAL",
+                    "attestation_score": 100.0,
+                    "security_telemetry": {"last_clam_status": "error", "exposed_ports_count": 2},
+                    "service_health": {"ufw.service": "active", "auditd.service": "active"},
+                }
+            ]
+        }
+
+        # Advisor detects real ClamAV error and suggests BashCraft pop-up tunnel
+        sug = build_node_suggestions(
+            "aaron-HP-Laptop-14-fq0xxx",
+            fleet_snapshot=fleet_snap,
+            remote_sessions=[],
+            role="host",
+        )
+        self.assertTrue(sug["ok"])
+        self.assertEqual(sug["risk_level"], "medium")
+        self.assertEqual(sug["suggested_ssh_user"], "aaron")
+        self.assertTrue(any(a.get("skill_id") == "bashcraft_remote_terminal" for a in sug["suggested_actions"]))
+        self.assertTrue(any("ClamAV" in st["title"] for st in sug["steps"]))
+
+        # Synthesized Node War Room embeds immediate BashCraft Pop-Up Tunnel button,
+        # AI-Suggested Next Steps stepper, interactive tunnel launch form, and active leases table
+        bp = synthesize_genui_blueprint(
+            "build a containment war room for aaron-HP-Laptop-14-fq0xxx",
+            role="host",
+            fleet_snapshot=fleet_snap,
+            skills=rt.executor.list_skills(),
+            remote_sessions=[],
+        )
+        bp_json = json.dumps(bp)
+        self.assertIn("bashcraft_remote_terminal", bp_json)
+        self.assertIn("suggest_node_next_steps", bp_json)
+        self.assertIn("AI-Suggested Next Steps", bp_json)
+        self.assertIn("remote_sessions", bp_json)
+        self.assertIn("192.168.12.115", bp_json)
+
+        # BashCraft Ops preset is registered and validates cleanly
+        self.assertIn("bashcraft_ops", DEFAULT_GENUI_PRESETS)
+        bc_bp = synthesize_genui_blueprint(
+            "open bashcraft remote tunnel cockpit",
+            role="host",
+            fleet_snapshot=fleet_snap,
+            skills=rt.executor.list_skills(),
+        )
+        self.assertIn("BashCraft", bc_bp["name"])
+
+        # Node role War Room must NOT expose Host-only bashcraft_remote_terminal
+        rt_node = UnityRuntime(role="node", sandbox_mode=True)
+        node_bp = synthesize_genui_blueprint(
+            "build a containment war room for aaron-HP-Laptop-14-fq0xxx",
+            role="node",
+            fleet_snapshot=fleet_snap,
+            skills=rt_node.executor.list_skills(),
+        )
+        self.assertNotIn("bashcraft_remote_terminal", json.dumps(node_bp))
+
+    def test_cli_tunnel_suggest_and_ai_router_contextual_next_steps(self) -> None:
+        rt = UnityRuntime(role="host", sandbox_mode=True)
+
+        # `bashcraft tunnel <node>` stages pop-up CMD tunnel approval
+        res = rt.cli_engine.execute("bashcraft tunnel laptop-tier0-sandbox --ttl 10")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res.get("intent"), "approval_required")
+        self.assertEqual(res["approval"]["skill_id"], "bashcraft_remote_terminal")
+        self.assertIn("--popup-tunnel-window", res["approval"]["command_preview"])
+
+        # Approving in sandbox reports popup_tunnel_window mode
+        decided = rt.executor.decide_approval(res["approval"]["approval_id"], approve=True)
+        self.assertTrue(decided["ok"])
+        payload = json.loads(decided["output"])
+        self.assertEqual(payload["mode"], "popup_tunnel_window")
+
+        # `bashcraft suggest <node>` returns clickable next-step actions
+        sug_cli = rt.cli_engine.execute("bashcraft suggest laptop-tier0-sandbox")
+        self.assertTrue(sug_cli["ok"])
+        self.assertTrue(sug_cli.get("suggested_actions"))
+        self.assertTrue(any(a.get("skill_id") == "bashcraft_remote_terminal" for a in sug_cli["suggested_actions"]))
+
+        # AI router recognizes natural language tunnel and next-steps intents
+        res_tunnel = rt.ai_router.handle_request("tunnel into laptop-tier0-sandbox")
+        self.assertTrue(res_tunnel["ok"])
+        self.assertEqual(res_tunnel["intent"], "approval_required")
+        self.assertEqual(res_tunnel["approval"]["skill_id"], "bashcraft_remote_terminal")
+
+        res_steps = rt.ai_router.handle_request("suggest next steps for laptop-tier0-sandbox")
+        self.assertTrue(res_steps["ok"])
+        self.assertEqual(res_steps["intent"], "skill_executed")
+        self.assertTrue(res_steps.get("suggested_actions"))
+
+        # CLI tab completion includes bashcraft subcommands and paired nodes
+        comp_sub = rt.cli_engine.complete("bashcraft ")
+        vals = {s["value"] for s in comp_sub["suggestions"]}
+        self.assertTrue({"tunnel", "remote", "suggest", "sessions", "revoke"}.issubset(vals))
+
+        comp_node = rt.cli_engine.complete("bashcraft tunnel ")
+        node_vals = {s["value"] for s in comp_node["suggestions"]}
+        self.assertIn("laptop-tier0-sandbox", node_vals)
+
 
 if __name__ == "__main__":
     unittest.main()

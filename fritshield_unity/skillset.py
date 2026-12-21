@@ -521,6 +521,16 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             risk="read_only",
             examples=("run website sentinel scan", "/webscan"),
         ),
+        SkillSpec(
+            id="suggest_node_next_steps",
+            title="AI Suggested Next Steps for Node",
+            category="AI & Triage",
+            description="Inspect live telemetry for a paired node and generate prioritized, 1-click next steps including BashCraft pop-up remote tunnel intervention.",
+            role="shared",
+            risk="read_only",
+            params_schema={"node_id": "Target paired node_id"},
+            examples=("suggest next steps for aaron-HP-Laptop-14-fq0xxx", "bashcraft suggest aaron-HP-Laptop-14-fq0xxx"),
+        ),
         # --- HOST-ONLY MUTATING / PRIVILEGED SKILLS (1-click HUD approval required) ---
         SkillSpec(
             id="escalate_advice",
@@ -873,6 +883,11 @@ class SkillExecutor:
             clean["node_id"] = nid
             target_node = nid
             argv = ["unity-hive-bus", "query-node", nid]
+        elif spec.id == "suggest_node_next_steps":
+            nid = _validate_node_id(params.get("node_id"))
+            clean["node_id"] = nid
+            target_node = nid
+            argv = ["unity-hive-bus", "node-suggestions", nid]
         elif spec.id == "updater_status":
             argv = ["unity-hive-bus", "updater-status"]
         elif spec.id == "doctor_check":
@@ -1114,8 +1129,11 @@ class SkillExecutor:
             except ImportError as exc:
                 raise SkillSecurityError(f"BashCraft remote_admin plugin not installed: {exc}") from exc
             try:
+                from .node_advisor import infer_node_ssh_user
+
                 nid = validate_node_id(str(params.get("node_id") or ""))
-                ssh_user = validate_ssh_user(params.get("ssh_user"))
+                raw_user = str(params.get("ssh_user") or "").strip()
+                ssh_user = validate_ssh_user(raw_user if raw_user else infer_node_ssh_user(nid))
                 ssh_port = validate_ssh_port(params.get("ssh_port", 22))
                 ttl_min = max(1, min(60, int(params.get("ttl_minutes") or DEFAULT_TTL_MINUTES)))
                 raw_host = str(params.get("host_target") or "").strip()
@@ -1156,6 +1174,8 @@ class SkillExecutor:
             ]
             if remote_cmd:
                 argv.extend(["--cmd", remote_cmd])
+            else:
+                argv.append("--popup-tunnel-window")
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
@@ -1370,6 +1390,21 @@ class SkillExecutor:
             return json.dumps(self.hive_bus.get_fleet_snapshot(), indent=2)
         if action == "query-node":
             return json.dumps(self.hive_bus.query_node(params["node_id"]), indent=2)
+        if action == "node-suggestions":
+            from .node_advisor import build_node_suggestions
+
+            try:
+                from bashcraft.remote_admin import RemoteAdminManager
+                remote_sessions = RemoteAdminManager().list_sessions(include_closed=False)
+            except Exception:
+                remote_sessions = []
+            sug = build_node_suggestions(
+                params["node_id"],
+                fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
+                remote_sessions=remote_sessions,
+                role=self.role,
+            )
+            return json.dumps(sug, indent=2)
         if action == "updater-status":
             return json.dumps(self.hive_bus.get_updater_status(), indent=2)
         if action == "discover-host":
@@ -1605,6 +1640,7 @@ class SkillExecutor:
                 "target": f"{params.get('ssh_user')}@{params.get('host_target')}:{params.get('ssh_port', 22)}",
                 "ttl_minutes": params.get("ttl_minutes", 15),
                 "remote_cmd": params.get("remote_cmd"),
+                "mode": "one_shot_ssh" if params.get("remote_cmd") else "popup_tunnel_window",
                 "auth_mode": "pkexec_gate + key_only_lan_ssh",
                 "status": "simulated_approved_lease",
             }, indent=2)
@@ -1656,7 +1692,7 @@ class SkillExecutor:
             if lease.remote_cmd:
                 res = mgr.execute_remote_command(lease.session_id, lease.remote_cmd)
             else:
-                res = mgr.launch_interactive_terminal(lease.session_id)
+                res = mgr.launch_tunnel_console(lease.session_id)
             return (0 if res.get("ok") else 1), json.dumps(res, indent=2), "live_approved"
         except Exception as exc:
             return 1, f"Remote admin intervention failed: {exc}", "live_error"

@@ -108,9 +108,28 @@ class HubAndSpokeHiveBus:
                 for n in live.get("connected_nodes") or []:
                     if not isinstance(n, dict) or not n.get("node_id"):
                         continue
+                    raw_sec = n.get("security_telemetry") if isinstance(n.get("security_telemetry"), dict) else {}
+                    sec_summary = {
+                        k: raw_sec.get(k)
+                        for k in (
+                            "posture_state",
+                            "containment_active",
+                            "exposed_ports_count",
+                            "auth_failures_5m",
+                            "sudo_events_5m",
+                            "quarantine_count",
+                            "clamscan_installed",
+                            "last_clam_status",
+                            "usb_count",
+                        )
+                        if k in raw_sec
+                    }
+                    raw_ai = n.get("ai_report") if isinstance(n.get("ai_report"), dict) else {}
                     nodes.append(
                         {
                             "node_id": str(n["node_id"]),
+                            "hostname": str(n.get("hostname") or n["node_id"]),
+                            "kind": "node",
                             "peer_ip": n.get("peer_ip"),
                             "online": True,
                             "hardware_tier": n.get("hardware_tier", 0),
@@ -122,6 +141,15 @@ class HubAndSpokeHiveBus:
                             "ed25519_pinned": True,
                             "version": str(n.get("software_version") or n.get("version") or "live"),
                             "last_seen_epoch": float(n.get("last_seen_epoch") or now),
+                            "security_telemetry": sec_summary,
+                            "service_health": n.get("service_health") if isinstance(n.get("service_health"), dict) else {},
+                            "resource_metrics": n.get("resource_metrics") if isinstance(n.get("resource_metrics"), dict) else {},
+                            "ai_report": {
+                                "risk_level": raw_ai.get("risk_level"),
+                                "summary": raw_ai.get("summary"),
+                            }
+                            if raw_ai
+                            else {},
                             "source": "live_hive_bridge",
                         }
                     )
