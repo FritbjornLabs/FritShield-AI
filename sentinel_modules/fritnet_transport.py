@@ -376,7 +376,8 @@ class FritnetHiveServer:
                     if _has_non_finite_float(body):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "non_finite_float"})
                         return
-                    ok, msg, broadcast = hive.ingest_client_digest(body)
+                    peer_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else None
+                    ok, msg, broadcast = hive.ingest_client_digest(body, peer_ip=peer_ip)
                     if not ok:
                         status = HTTPStatus.UNAUTHORIZED if "signature" in msg.lower() or "unregistered" in msg.lower() else HTTPStatus.BAD_REQUEST
                         self._send_json(status, {"ok": False, "error": msg})

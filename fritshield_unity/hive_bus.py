@@ -111,6 +111,7 @@ class HubAndSpokeHiveBus:
                     nodes.append(
                         {
                             "node_id": str(n["node_id"]),
+                            "peer_ip": n.get("peer_ip"),
                             "online": True,
                             "hardware_tier": n.get("hardware_tier", 0),
                             "ai_mode": str(n.get("inference_mode") or "deterministic_only"),

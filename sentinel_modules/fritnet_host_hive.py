@@ -562,7 +562,12 @@ class FritnetHostHive:
                 metadata=metadata,
             )
 
-    def ingest_client_digest(self, digest: Dict[str, Any]) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    def ingest_client_digest(
+        self,
+        digest: Dict[str, Any],
+        *,
+        peer_ip: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
         Verifies and ingests a `client_telemetry_digest`, runs cross-node correlation,
         and returns `(ok, message, optional_host_rule_broadcast)`.
@@ -607,6 +612,7 @@ class FritnetHostHive:
             node_record: Dict[str, Any] = {
                 "node_id": nid,
                 "hostname": digest.get("hostname", nid),
+                "peer_ip": str(peer_ip).strip() if peer_ip else prev_node.get("peer_ip"),
                 "last_seen_epoch": round(now, 3),
                 "attestation_score": float(digest.get("attestation_score", 0.0)),
                 "inference_mode": digest.get("inference_mode", "deterministic_fallback"),

@@ -209,6 +209,7 @@ class UnityRuntime:
                 "pipeline": self.orchestrator.get_pipeline(),
                 "skills": self.executor.list_skills(),
                 "approvals": self.executor.list_approvals(),
+                "remote_sessions": self._list_bashcraft_remote_sessions(),
                 "fleet": self.hive_bus.get_fleet_snapshot(),
                 "messages": self.hive_bus.get_messages(),
                 "chat_room": self.hive_bus.get_chat_room(room="fleet", since=0),
@@ -231,6 +232,14 @@ class UnityRuntime:
                 "telemetry": self.telemetry.get_snapshot(),
                 "stage_transcript": list(reversed(self.stage_transcript[-20:])),
             }
+
+    @staticmethod
+    def _list_bashcraft_remote_sessions() -> List[Dict[str, Any]]:
+        try:
+            from bashcraft.remote_admin import RemoteAdminManager
+            return RemoteAdminManager().list_sessions(include_closed=False)
+        except Exception:
+            return []
 
 
 def create_unity_server(
@@ -543,6 +552,19 @@ def create_unity_server(
                         res=res,
                     )
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path.startswith("/api/v1/bashcraft/sessions/") and path.endswith("/revoke"):
+                    parts = path.strip("/").split("/")
+                    session_id = parts[4]
+                    from bashcraft.remote_admin import RemoteAdminManager
+                    lease = RemoteAdminManager().revoke_session(
+                        session_id,
+                        revoked_by="hud_operator",
+                        reason=str(body.get("reason") or "Revoked from Unity HUD"),
+                    )
+                    rt.audit.append("bashcraft_remote_revoked", {"session_id": lease.session_id, "node_id": lease.node_id})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "session": lease.to_dict()})
                     return
 
                 if path == "/api/v1/genui/preset":
