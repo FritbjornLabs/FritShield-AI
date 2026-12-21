@@ -753,8 +753,9 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             title="BashCraft: Remote Admin Terminal Intervention",
             category="IT Carrier",
             description=(
-                "Open an ephemeral, time-boxed (1-60m), key-only LAN SSH admin terminal (or audited recovery command) "
-                "to a paired node when automated AI recovery fails. Strictly human-operator approved and pkexec-gated."
+                "Open an ephemeral, time-boxed (1-60m), key-only LAN SSH admin terminal (with one-way Host -> Node "
+                "`:send` file transfer over the multiplexed tunnel) to a paired node when automated AI recovery fails. "
+                "Strictly human-operator approved and pkexec-gated."
             ),
             role="host",
             risk="privileged",
@@ -769,6 +770,30 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
                 "reason": "Operational justification for remote admin intervention",
             },
             examples=("bashcraft remote aaron-HP-Laptop-14-fq0xxx", "open remote terminal to node"),
+        ),
+        SkillSpec(
+            id="bashcraft_send_file",
+            title="BashCraft: Send File to Node (Host -> Node Only)",
+            category="IT Carrier",
+            description=(
+                "Transfer a local Host file or directory to a paired node over the active BashCraft key-only LAN SSH "
+                "connection (strictly one-way Host -> Node; Node -> Host downloads/pulls are forbidden). "
+                "Strictly human-operator approved and pkexec-gated."
+            ),
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={
+                "node_id": "Target paired node_id",
+                "session_id": "Optional active BashCraft tunnel session_id to reuse (auto-detected if open)",
+                "local_path": "Local Host file or folder path to transfer to the node",
+                "remote_dest": "Optional destination path on the target node (default: remote home '.')",
+                "ssh_user": "Optional remote SSH username (auto-inferred if omitted)",
+                "host_target": "Optional LAN IP or .local mDNS hostname (auto-resolved from Hive if omitted)",
+                "recursive": "Recursively upload directories (auto-enabled for directories)",
+                "reason": "Operational justification for Host -> Node file transfer",
+            },
+            examples=("bashcraft send aaron-HP-Laptop-14-fq0xxx ~/Downloads/pkg.deb /tmp/",),
         ),
         # --- NODE-ONLY SKILLS (only exposed on Workstation/Node packages) ---
         SkillSpec(
@@ -1176,6 +1201,87 @@ class SkillExecutor:
                 argv.extend(["--cmd", remote_cmd])
             else:
                 argv.append("--popup-tunnel-window")
+        elif spec.id == "bashcraft_send_file":
+            try:
+                from bashcraft.remote_admin import (
+                    RemoteAdminError,
+                    RemoteAdminManager,
+                    resolve_node_target,
+                    validate_lan_target,
+                    validate_local_transfer_source,
+                    validate_node_id,
+                    validate_remote_transfer_dest,
+                    validate_ssh_port,
+                    validate_ssh_user,
+                )
+            except ImportError as exc:
+                raise SkillSecurityError(f"BashCraft remote_admin plugin not installed: {exc}") from exc
+
+            try:
+                from .node_advisor import infer_node_ssh_user
+
+                raw_sid = str(params.get("session_id") or "").strip()
+                raw_nid = str(params.get("node_id") or "").strip()
+                raw_user = str(params.get("ssh_user") or "").strip()
+                raw_host = str(params.get("host_target") or "").strip()
+                ssh_port = validate_ssh_port(params.get("ssh_port", 22))
+
+                if raw_sid and not raw_nid:
+                    sess = RemoteAdminManager().get_session(raw_sid)
+                    if sess is None:
+                        raise RemoteAdminError(f"Unknown BashCraft session_id: {raw_sid}")
+                    raw_nid = sess.node_id
+                    if not raw_user:
+                        raw_user = sess.ssh_user
+                    if not raw_host:
+                        raw_host = sess.host_target
+                    ssh_port = sess.ssh_port
+
+                nid = validate_node_id(raw_nid)
+                ssh_user = validate_ssh_user(raw_user if raw_user else infer_node_ssh_user(nid))
+                if raw_host:
+                    host_target = validate_lan_target(raw_host)
+                else:
+                    known_ip = None
+                    if self.hive_bus is not None:
+                        for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
+                            if str(node.get("node_id") or "") == nid and node.get("peer_ip"):
+                                known_ip = str(node["peer_ip"])
+                                break
+                    if known_ip:
+                        host_target = validate_lan_target(known_ip)
+                    else:
+                        host_target, _src = resolve_node_target(nid)
+
+                resolved_local = validate_local_transfer_source(str(params.get("local_path") or ""))
+                clean_dest = validate_remote_transfer_dest(str(params.get("remote_dest") or "") or ".")
+                recursive = bool(params.get("recursive")) or resolved_local.is_dir()
+            except (RemoteAdminError, ValueError, TypeError) as exc:
+                raise SkillSecurityError(str(exc)) from exc
+
+            clean_reason = str(params.get("reason") or f"One-way Host -> Node file transfer to {nid}").strip()[:200]
+            clean["node_id"] = nid
+            if raw_sid:
+                clean["session_id"] = raw_sid
+            clean["host_target"] = host_target
+            clean["ssh_user"] = ssh_user
+            clean["ssh_port"] = ssh_port
+            clean["local_path"] = str(resolved_local)
+            clean["remote_dest"] = clean_dest
+            clean["recursive"] = recursive
+            clean["reason"] = clean_reason
+            target_node = nid
+            argv = [
+                "bashcraft-send-file",
+                nid,
+                str(resolved_local),
+                f"{ssh_user}@{host_target}:{clean_dest}",
+                "--one-way-host-to-node",
+            ]
+            if recursive:
+                argv.append("-r")
+            if raw_sid:
+                argv.extend(["--session", raw_sid])
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
@@ -1319,6 +1425,8 @@ class SkillExecutor:
             mode = "sandbox_simulated"
         elif argv[0] == "bashcraft-remote-admin":
             rc, output, mode = self._run_bashcraft_remote_admin(params, requested_by=requested_by)
+        elif argv[0] == "bashcraft-send-file":
+            rc, output, mode = self._run_bashcraft_send_file(params, requested_by=requested_by)
         else:
             try:
                 proc = subprocess.run(
@@ -1644,6 +1752,21 @@ class SkillExecutor:
                 "auth_mode": "pkexec_gate + key_only_lan_ssh",
                 "status": "simulated_approved_lease",
             }, indent=2)
+        if spec.id == "bashcraft_send_file":
+            return json.dumps({
+                "sandbox": True,
+                "skill": "bashcraft_send_file",
+                "direction": "host_to_node",
+                "node_id": params.get("node_id"),
+                "session_id": params.get("session_id"),
+                "local_path": params.get("local_path"),
+                "remote_dest": params.get("remote_dest"),
+                "recursive": bool(params.get("recursive")),
+                "target": f"{params.get('ssh_user')}@{params.get('host_target')}:{params.get('ssh_port', 22)}",
+                "reuses_existing_ssh_tunnel": True,
+                "auth_mode": "pkexec_gate + key_only_lan_ssh_one_way",
+                "status": "simulated_host_to_node_transfer",
+            }, indent=2)
         return (
             f"[SANDBOX DRY-RUN APPROVED] Would execute: {' '.join(argv)}\n"
             f"No live system files, firewall rules, or daemons were modified."
@@ -1696,3 +1819,69 @@ class SkillExecutor:
             return (0 if res.get("ok") else 1), json.dumps(res, indent=2), "live_approved"
         except Exception as exc:
             return 1, f"Remote admin intervention failed: {exc}", "live_error"
+
+    def _run_bashcraft_send_file(
+        self,
+        params: Dict[str, Any],
+        *,
+        requested_by: str,
+    ) -> Tuple[int, str, str]:
+        """
+        Execute an approved one-way Host -> Node file transfer in live mode:
+        1. Verify local admin password via `pkexec /usr/bin/true` (fail-closed).
+        2. Reuse an existing active BashCraft SSH tunnel lease (and its live
+           ControlMaster socket) if open, otherwise stage & approve an ephemeral
+           5-minute lease and close it immediately after transfer.
+        3. Run strictly Host -> Node `send_file_to_node()` (Node -> Host forbidden).
+        """
+        try:
+            gate = subprocess.run(["pkexec", "/usr/bin/true"], shell=False, capture_output=True, text=True, timeout=60)
+            if gate.returncode != 0:
+                err = (gate.stderr or "").strip() or "pkexec authorization failed or was cancelled."
+                return gate.returncode, f"[BLOCKED] {err}", "live_auth_denied"
+        except FileNotFoundError:
+            return 127, "[BLOCKED] pkexec binary not installed.", "live_missing_binary"
+        except subprocess.TimeoutExpired:
+            return 124, "[BLOCKED] pkexec password prompt timed out.", "timeout"
+
+        try:
+            from bashcraft.remote_admin import RemoteAdminError, RemoteAdminManager
+
+            mgr = RemoteAdminManager(
+                audit_callback=lambda ev, payload: self.audit.append(f"bashcraft_transfer_{ev}", payload)
+            )
+            created_ephemeral = False
+            lease = None
+            raw_sid = str(params.get("session_id") or "").strip() or None
+            node_id = str(params["node_id"])
+            try:
+                lease = mgr.find_active_session(session_id=raw_sid, node_id=node_id)
+            except RemoteAdminError:
+                lease = mgr.request_intervention(
+                    node_id,
+                    host_target=str(params.get("host_target") or ""),
+                    ssh_user=str(params.get("ssh_user") or ""),
+                    ssh_port=int(params.get("ssh_port") or 22),
+                    ttl_minutes=5,
+                    reason=str(params.get("reason") or f"One-way Host -> Node transfer to {node_id}"),
+                    requested_by=requested_by,
+                )
+                mgr.approve_session(lease.session_id, approved_by="hud_operator_pkexec")
+                created_ephemeral = True
+
+            try:
+                res = mgr.send_file_to_node(
+                    lease.session_id,
+                    str(params["local_path"]),
+                    str(params.get("remote_dest") or "."),
+                    recursive=bool(params.get("recursive")),
+                )
+            finally:
+                if created_ephemeral and lease is not None:
+                    try:
+                        mgr.close_session(lease.session_id)
+                    except Exception:
+                        pass
+            return (0 if res.get("ok") else 1), json.dumps(res, indent=2), "live_approved"
+        except Exception as exc:
+            return 1, f"Host -> Node file transfer failed: {exc}", "live_error"
