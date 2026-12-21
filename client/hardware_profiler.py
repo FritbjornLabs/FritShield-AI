@@ -16,15 +16,57 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Dict, Optional
+import urllib.request
+from typing import Any, Dict, List, Optional
 
 SUPPORTED_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
 DEFAULT_TIER_CONFIG_PATH = "/etc/fritnet/client_tier.json"
 DEFAULT_OLLAMA_DROPIN_PATH = "/etc/systemd/system/ollama.service.d/fritnet-limits.conf"
+DEFAULT_OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
+OLLAMA_UNIT_PATHS = (
+    "/etc/systemd/system/ollama.service",
+    "/usr/lib/systemd/system/ollama.service",
+    "/lib/systemd/system/ollama.service",
+)
+LIVE_SYSTEMD_UNIT_PREFIXES = (
+    "/etc/systemd/system/",
+    "/run/systemd/system/",
+    "/usr/lib/systemd/system/",
+    "/lib/systemd/system/",
+)
 MIN_FREE_RAM_MB = 512.0
+
+
+def is_ollama_service_installed(unit_paths: tuple[str, ...] = OLLAMA_UNIT_PATHS) -> bool:
+    """Returns True when both the `ollama` binary and `ollama.service` systemd unit exist."""
+    has_bin = bool(shutil.which("ollama") or os.path.isfile("/usr/local/bin/ollama") or os.path.isfile("/usr/bin/ollama"))
+    has_unit = any(os.path.isfile(p) for p in unit_paths)
+    return has_bin and has_unit
+
+
+def _is_live_systemd_path(path: str) -> bool:
+    abs_path = os.path.abspath(path)
+    return any(abs_path.startswith(prefix) for prefix in LIVE_SYSTEMD_UNIT_PREFIXES)
+
+
+def reload_systemd_daemon() -> bool:
+    """Runs `systemctl daemon-reload` when `systemctl` is available."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "daemon-reload"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
 
 
 def validate_64bit_architecture(arch: Optional[str] = None) -> str:
@@ -261,8 +303,10 @@ def load_tier_config(config_path: str = DEFAULT_TIER_CONFIG_PATH) -> Optional[Di
 def write_ollama_systemd_dropin(
     profile: Dict[str, Any],
     dropin_path: str = DEFAULT_OLLAMA_DROPIN_PATH,
+    *,
+    reload_daemon: Optional[bool] = None,
 ) -> str:
-    """Writes `/etc/systemd/system/ollama.service.d/fritnet-limits.conf` for tier resource limits."""
+    """Writes `/etc/systemd/system/ollama.service.d/fritnet-limits.conf` for tier resource limits and runs `systemctl daemon-reload`."""
     if os.path.islink(dropin_path):
         raise ValueError(f"Refusing symlink drop-in path: {dropin_path}")
     parent = os.path.dirname(os.path.abspath(dropin_path))
@@ -270,7 +314,8 @@ def write_ollama_systemd_dropin(
         os.makedirs(parent, mode=0o755, exist_ok=True)
 
     threads = max(1, int(profile.get("num_threads") or 1))
-    keep_alive = str(profile.get("keep_alive") or "90s")
+    raw_keep_alive = str(profile.get("keep_alive") or "").strip()
+    keep_alive = "90s" if raw_keep_alive in ("", "0", "0s") else raw_keep_alive
     tier_num = int(profile.get("tier", 1))
     if tier_num <= 1:
         mem_high, mem_max = "1G", "1536M"
@@ -301,7 +346,198 @@ def write_ollama_systemd_dropin(
         except OSError:
             pass
         raise
+
+    should_reload = (
+        bool(reload_daemon)
+        if reload_daemon is not None
+        else (os.geteuid() == 0 and _is_live_systemd_path(dropin_path))
+    )
+    if should_reload:
+        reload_systemd_daemon()
     return dropin_path
+
+
+def check_ollama_health(
+    *,
+    tags_url: str = DEFAULT_OLLAMA_TAGS_URL,
+    timeout_sec: int = 3,
+    retries: int = 1,
+    retry_delay_sec: float = 1.0,
+    unit_paths: tuple[str, ...] = OLLAMA_UNIT_PATHS,
+) -> Dict[str, Any]:
+    """
+    Verifies `ollama.service` enabled/active state, pending daemon-reload state,
+    and `http://127.0.0.1:11434/api/tags` reachability.
+    """
+    installed = is_ollama_service_installed(unit_paths=unit_paths)
+    enabled_state = "unknown"
+    is_enabled = False
+    need_reload = False
+    service_active = False
+    api_reachable = False
+
+    has_systemctl = bool(shutil.which("systemctl"))
+    if has_systemctl:
+        try:
+            en_res = subprocess.run(
+                ["systemctl", "is-enabled", "ollama.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            enabled_state = (en_res.stdout or en_res.stderr or "").strip().splitlines()[0] if (en_res.stdout or en_res.stderr) else "unknown"
+            is_enabled = en_res.returncode == 0
+        except Exception:
+            enabled_state = "unknown"
+
+        try:
+            rel_res = subprocess.run(
+                ["systemctl", "show", "-p", "NeedDaemonReload", "--value", "ollama.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            need_reload = (rel_res.stdout or "").strip().lower() == "yes"
+        except Exception:
+            need_reload = False
+
+    curl_bin = shutil.which("curl")
+    attempts = max(1, int(retries))
+    for attempt in range(attempts):
+        if has_systemctl:
+            try:
+                act_res = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "ollama.service"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                service_active = act_res.returncode == 0
+            except Exception:
+                service_active = False
+
+        if curl_bin:
+            try:
+                curl_res = subprocess.run(
+                    [curl_bin, "-sf", "--max-time", str(max(1, int(timeout_sec))), tags_url],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(2, int(timeout_sec) + 2),
+                )
+                api_reachable = curl_res.returncode == 0
+            except Exception:
+                api_reachable = False
+        else:
+            try:
+                with urllib.request.urlopen(tags_url, timeout=max(1, int(timeout_sec))) as resp:
+                    api_reachable = int(getattr(resp, "status", 200)) == 200
+            except Exception:
+                api_reachable = False
+
+        if service_active and api_reachable:
+            break
+        if attempt + 1 < attempts:
+            time.sleep(max(0.1, float(retry_delay_sec)))
+
+    issues: List[str] = []
+    if not is_enabled:
+        issues.append(f"ollama.service is {enabled_state or 'disabled'}")
+    if not service_active:
+        issues.append("ollama.service is inactive/stopped")
+    if need_reload:
+        issues.append("ollama.service has pending unit/drop-in changes on disk (NeedDaemonReload=yes)")
+    if not api_reachable:
+        issues.append(f"Ollama API unreachable at {tags_url}")
+
+    return {
+        "ok": bool(is_enabled and service_active and api_reachable and not need_reload),
+        "installed": installed,
+        "enabled": is_enabled,
+        "enabled_state": enabled_state,
+        "active": service_active,
+        "need_daemon_reload": need_reload,
+        "api_reachable": api_reachable,
+        "tags_url": tags_url,
+        "issues": issues,
+    }
+
+
+def ensure_ollama_service_active(
+    *,
+    tags_url: str = DEFAULT_OLLAMA_TAGS_URL,
+    timeout_sec: int = 3,
+    retries: int = 5,
+    retry_delay_sec: float = 1.0,
+    unit_paths: tuple[str, ...] = OLLAMA_UNIT_PATHS,
+) -> Dict[str, Any]:
+    """
+    Ensures `systemctl daemon-reload` and `systemctl enable --now ollama.service`
+    have been applied on nodes where Ollama is installed (unless explicitly masked),
+    then verifies health via `systemctl is-active` and `127.0.0.1:11434/api/tags`.
+    """
+    if not is_ollama_service_installed(unit_paths=unit_paths):
+        return {
+            "ok": True,
+            "installed": False,
+            "enabled": False,
+            "enabled_state": "not-found",
+            "active": False,
+            "need_daemon_reload": False,
+            "api_reachable": False,
+            "tags_url": tags_url,
+            "remediated": False,
+            "issues": [],
+        }
+
+    remediated = False
+    if os.geteuid() == 0 and shutil.which("systemctl"):
+        reload_systemd_daemon()
+        try:
+            en_res = subprocess.run(
+                ["systemctl", "is-enabled", "ollama.service"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            en_state = (en_res.stdout or en_res.stderr or "").strip().lower()
+            is_en = en_res.returncode == 0
+        except Exception:
+            en_state = "unknown"
+            is_en = False
+
+        if "masked" not in en_state:
+            try:
+                act_res = subprocess.run(
+                    ["systemctl", "is-active", "--quiet", "ollama.service"],
+                    capture_output=True,
+                    timeout=5,
+                )
+                is_act = act_res.returncode == 0
+            except Exception:
+                is_act = False
+
+            if not is_en or not is_act:
+                subprocess.run(
+                    ["systemctl", "reset-failed", "ollama.service"],
+                    capture_output=True,
+                    timeout=10,
+                )
+                subprocess.run(
+                    ["systemctl", "enable", "--now", "ollama.service"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                remediated = True
+
+    health = check_ollama_health(
+        tags_url=tags_url,
+        timeout_sec=timeout_sec,
+        retries=retries,
+        retry_delay_sec=retry_delay_sec,
+        unit_paths=unit_paths,
+    )
+    health["remediated"] = remediated
+    return health
 
 
 def should_auto_downgrade(consecutive_timeouts: int, available_ram_mb: Optional[float] = None) -> bool:
@@ -329,7 +565,11 @@ def downgrade_tier(
         vram_gb=float(current.get("vram_gb", 0.0)),
     )
     write_tier_config(downgraded, config_path=config_path)
-    if dropin_path and downgraded["ai_mode"] == "ollama":
+    if dropin_path and (
+        downgraded["ai_mode"] == "ollama"
+        or os.path.isfile(dropin_path)
+        or (dropin_path == DEFAULT_OLLAMA_DROPIN_PATH and is_ollama_service_installed())
+    ):
         write_ollama_systemd_dropin(downgraded, dropin_path=dropin_path)
     return downgraded
 
@@ -341,11 +581,21 @@ def main() -> int:
     parser.add_argument("--write-config", action="store_true", help="Write client_tier.json (0640)")
     parser.add_argument("--apply-systemd", action="store_true", help="Write Ollama systemd drop-in limits")
     parser.add_argument("--downgrade", action="store_true", help="Step down one tier in client_tier.json")
+    parser.add_argument("--check-ollama-health", action="store_true", help="Verify ollama.service active state and 127.0.0.1:11434/api/tags")
+    parser.add_argument("--ensure-ollama", action="store_true", help="Reload systemd, enable --now ollama.service if installed, and verify health")
     parser.add_argument("--config-path", default=DEFAULT_TIER_CONFIG_PATH)
     parser.add_argument("--dropin-path", default=DEFAULT_OLLAMA_DROPIN_PATH)
     args = parser.parse_args()
 
     try:
+        if args.ensure_ollama:
+            health = ensure_ollama_service_active()
+            print(json.dumps(health, indent=2, sort_keys=True))
+            return 0 if health.get("ok") else 1
+        if args.check_ollama_health:
+            health = check_ollama_health()
+            print(json.dumps(health, indent=2, sort_keys=True))
+            return 0 if health.get("ok") else 1
         if args.downgrade:
             profile = downgrade_tier(
                 config_path=args.config_path,
@@ -355,7 +605,11 @@ def main() -> int:
             profile = detect_hardware_profile(tier_override=args.tier, model_override=args.model)
             if args.write_config:
                 write_tier_config(profile, config_path=args.config_path)
-            if args.apply_systemd and profile.get("ai_mode") == "ollama":
+            if args.apply_systemd and (
+                profile.get("ai_mode") == "ollama"
+                or os.path.isfile(args.dropin_path)
+                or (args.dropin_path == DEFAULT_OLLAMA_DROPIN_PATH and is_ollama_service_installed())
+            ):
                 write_ollama_systemd_dropin(profile, dropin_path=args.dropin_path)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)

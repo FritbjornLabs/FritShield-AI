@@ -826,6 +826,115 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertEqual(by_name_err["sentinel-stack"]["status"], "up_to_date")
         self.assertEqual(by_name_err["fritshield-unity"]["status"], "fetch_error")
 
+    def test_ollama_dropin_daemon_reload_enable_now_and_health_check(self) -> None:
+        from unittest import mock
+        from client.hardware_profiler import (
+            check_ollama_health,
+            ensure_ollama_service_active,
+        )
+        from fritshield_unity.skillset import ALLOWED_RESTART_SERVICES_NODE
+        from updater.suite_updater import _reconcile_and_verify_ollama
+
+        self.assertIn("ollama.service", ALLOWED_RESTART_SERVICES_NODE)
+
+        # 1. Writing drop-in with reload_daemon=True (or Tier-0 profile with installed Ollama)
+        # triggers `systemctl daemon-reload` and preserves 90s keep_alive instead of 0s.
+        t0 = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=3.2, vram_gb=0.0)
+        self.assertEqual(t0["tier"], 0)
+        self.assertEqual(t0["keep_alive"], "0s")
+
+        dropin_path = str(self.root / "fritnet-limits.conf")
+        reload_calls: list[list[str]] = []
+
+        def _fake_reload_run(cmd, **kwargs):
+            reload_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("client.hardware_profiler.shutil.which", return_value="/usr/bin/systemctl"),
+            mock.patch("client.hardware_profiler.subprocess.run", side_effect=_fake_reload_run),
+        ):
+            write_ollama_systemd_dropin(t0, dropin_path=dropin_path, reload_daemon=True)
+
+        dropin_txt = Path(dropin_path).read_text(encoding="utf-8")
+        self.assertIn('Environment="OLLAMA_NUM_THREADS=1"', dropin_txt)
+        self.assertIn('Environment="OLLAMA_KEEP_ALIVE=90s"', dropin_txt)
+        self.assertIn("MemoryHigh=1G", dropin_txt)
+        self.assertIn("MemoryMax=1536M", dropin_txt)
+        self.assertIn(["systemctl", "daemon-reload"], reload_calls)
+
+        # 2. ensure_ollama_service_active runs daemon-reload + enable --now when disabled/stopped,
+        # then verifies systemctl is-active and curl http://127.0.0.1:11434/api/tags.
+        fake_unit = self.root / "ollama.service"
+        fake_unit.write_text("[Unit]\nDescription=Ollama\n", encoding="utf-8")
+        svc_state = {"enabled": False, "active": False, "need_reload": True}
+        sys_calls: list[list[str]] = []
+
+        def _fake_sys_run(cmd, **kwargs):
+            argv = list(cmd)
+            sys_calls.append(argv)
+            if argv == ["systemctl", "daemon-reload"]:
+                svc_state["need_reload"] = False
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv == ["systemctl", "is-enabled", "ollama.service"]:
+                if svc_state["enabled"]:
+                    return subprocess.CompletedProcess(argv, 0, "enabled\n", "")
+                return subprocess.CompletedProcess(argv, 1, "disabled\n", "")
+            if argv[:3] == ["systemctl", "show", "-p"]:
+                return subprocess.CompletedProcess(argv, 0, "yes\n" if svc_state["need_reload"] else "no\n", "")
+            if argv == ["systemctl", "is-active", "--quiet", "ollama.service"]:
+                return subprocess.CompletedProcess(argv, 0 if svc_state["active"] else 3, "", "")
+            if argv == ["systemctl", "enable", "--now", "ollama.service"]:
+                svc_state["enabled"] = True
+                svc_state["active"] = True
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv[0].endswith("curl"):
+                return subprocess.CompletedProcess(argv, 0 if svc_state["active"] else 7, '{"models":[]}', "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            mock.patch("client.hardware_profiler.os.geteuid", return_value=0),
+            mock.patch("client.hardware_profiler.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch("client.hardware_profiler.subprocess.run", side_effect=_fake_sys_run),
+        ):
+            recovered = ensure_ollama_service_active(
+                retries=1,
+                unit_paths=(str(fake_unit),),
+            )
+
+        self.assertTrue(recovered["ok"])
+        self.assertTrue(recovered["remediated"])
+        self.assertIn(["systemctl", "daemon-reload"], sys_calls)
+        self.assertIn(["systemctl", "enable", "--now", "ollama.service"], sys_calls)
+        self.assertTrue(any(c[0].endswith("curl") and "http://127.0.0.1:11434/api/tags" in c for c in sys_calls))
+
+        # 3. Failing health check (disabled/stopped/11434 down) reports issues and logs to ForensicLedger
+        svc_state["enabled"] = False
+        svc_state["active"] = False
+        svc_state["need_reload"] = True
+        with (
+            mock.patch("client.hardware_profiler.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"),
+            mock.patch("client.hardware_profiler.subprocess.run", side_effect=_fake_sys_run),
+        ):
+            bad_health = check_ollama_health(retries=1, unit_paths=(str(fake_unit),))
+        self.assertFalse(bad_health["ok"])
+        self.assertEqual(len(bad_health["issues"]), 4)
+
+        ledger = ForensicLedger(str(self.root / "ollama_health_ledger.jsonl"))
+        with (
+            mock.patch("updater.suite_updater.is_ollama_service_installed", return_value=True),
+            mock.patch("updater.suite_updater.ensure_ollama_service_active", return_value=bad_health),
+        ):
+            rep = _reconcile_and_verify_ollama(ledger=ledger)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(ledger.verify()[0])
+        events = [
+            json.loads(ln)
+            for ln in Path(ledger.ledger_path).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        self.assertTrue(any(e.get("code") == "OLLAMA_HEALTH_FAILED" for e in events))
+
 
 if __name__ == "__main__":
     unittest.main()

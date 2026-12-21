@@ -28,6 +28,12 @@ if str(REPO_ROOT) not in sys.path:
 if "/opt/sentinel-healer" not in sys.path and os.path.isdir("/opt/sentinel-healer"):
     sys.path.append("/opt/sentinel-healer")
 
+from client.hardware_profiler import (
+    check_ollama_health,
+    ensure_ollama_service_active,
+    is_ollama_service_installed,
+    reload_systemd_daemon,
+)
 from sentinel_modules.ledger import ForensicLedger
 from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in_obj
 
@@ -841,17 +847,72 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
         prof_res = subprocess.run(["python3", profiler, "--write-config", "--apply-systemd"], capture_output=True, text=True, timeout=15)
         if prof_res.returncode != 0:
             raise RuntimeError(f"hardware_profiler failed (rc={prof_res.returncode}): {(prof_res.stderr or prof_res.stdout).strip()[:200]}")
+        reload_systemd_daemon()
         if os.path.isfile("/etc/fritnet/client_tier.json"):
             try:
                 os.chmod("/etc/fritnet/client_tier.json", 0o644)
             except Exception:
                 pass
+    _reconcile_and_verify_ollama()
     tok_dir = "/etc/sentinel-healer/hive_tokens"
     if os.path.isdir(tok_dir):
         for fn in os.listdir(tok_dir):
             fp = os.path.join(tok_dir, fn)
             if os.path.isfile(fp) and not os.path.islink(fp):
                 os.chmod(fp, 0o600)
+
+
+def _reconcile_and_verify_ollama(ledger: Optional[ForensicLedger] = None) -> Dict[str, Any]:
+    """
+    Ensures `systemctl daemon-reload` and `systemctl enable --now ollama.service`
+    run whenever Ollama is installed on the Host or Node, then verifies
+    `systemctl is-active --quiet ollama.service` and `http://127.0.0.1:11434/api/tags`.
+    """
+    tier_expects_ollama = False
+    if os.path.isfile("/etc/fritnet/client_tier.json") and not os.path.islink("/etc/fritnet/client_tier.json"):
+        try:
+            with open("/etc/fritnet/client_tier.json", "r", encoding="utf-8") as tf:
+                tier_cfg = json.load(tf)
+            if isinstance(tier_cfg, dict) and tier_cfg.get("ai_mode") == "ollama":
+                tier_expects_ollama = True
+        except Exception:
+            pass
+
+    installed = is_ollama_service_installed()
+    if not installed and not tier_expects_ollama:
+        return {"ok": True, "installed": False, "skipped": "ollama_not_installed", "issues": []}
+
+    if installed:
+        health = ensure_ollama_service_active()
+    else:
+        health = check_ollama_health(retries=1)
+        health["issues"] = ["ollama binary or ollama.service missing while ai_mode=ollama", *list(health.get("issues") or [])]
+        health["ok"] = False
+
+    if health.get("ok"):
+        if health.get("remediated"):
+            msg = f"Reloaded systemd, enabled/started ollama.service, and verified {health.get('tags_url')}"
+            print(f"[fritshield-updater] {msg}", flush=True)
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update",
+                severity="info",
+                code="OLLAMA_SERVICE_RECOVERED",
+                description=msg,
+                metadata=health,
+            )
+    else:
+        issues_txt = "; ".join(str(x) for x in (health.get("issues") or [])) or "unknown ollama failure"
+        print(f"[fritshield-updater] WARNING: Ollama post-deploy health check failed: {issues_txt}", file=sys.stderr, flush=True)
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="medium",
+            code="OLLAMA_HEALTH_FAILED",
+            description=f"Ollama health check failed: {issues_txt}",
+            metadata=health,
+        )
+    return health
 
 
 def _restart_user_unit(owner: str, unit: str) -> None:
@@ -1078,6 +1139,7 @@ def run_update_cycle(
     ensure_unity_upgrade: Optional[bool] = None,
     unity_home_dir: Optional[str] = None,
     unity_remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS,
+    ollama_health_checker: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Runs one update check cycle across all configured repos, writes status JSON, and notifies active desktops."""
     cfg = load_updater_config(conf_path)
@@ -1109,14 +1171,23 @@ def run_update_cycle(
         for r in repos
     ]
     restart_self_required = any(bool(r.get("restart_self")) for r in results)
-    summary = redact_secrets_in_obj({
+    ollama_health: Optional[Dict[str, Any]] = None
+    if ollama_health_checker is not None:
+        ollama_health = ollama_health_checker()
+    elif os.geteuid() == 0 and reconciler is _default_reconciler and manifest_path == DEFAULT_REPOS_MANIFEST:
+        ollama_health = _reconcile_and_verify_ollama(ledger=ledger)
+
+    summary_payload: Dict[str, Any] = {
         "last_check_epoch": round(time.time(), 3),
         "last_check_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "auto_update": cfg["auto_update"],
         "poll_interval_sec": cfg["poll_interval_sec"],
         "restart_self_required": restart_self_required,
         "repos": results,
-    })
+    }
+    if ollama_health is not None:
+        summary_payload["ollama_health"] = ollama_health
+    summary = redact_secrets_in_obj(summary_payload)
     try:
         parent = os.path.dirname(os.path.abspath(status_path))
         if parent:

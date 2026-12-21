@@ -227,16 +227,33 @@ if [ -f /etc/fritshield/host_pubkey.ed25519 ] && [ ! -L /etc/fritshield/host_pub
     chmod 644 /etc/fritshield/host_pubkey.ed25519
 fi
 
-# Install/configure Ollama only when ai_mode == ollama
+# Install/configure Ollama when ai_mode == ollama, and ensure ollama.service is reloaded,
+# enabled, running, and reachable on 127.0.0.1:11434 whenever Ollama is installed on the node.
 if [ "$AI_MODE" = "ollama" ]; then
     if ! command -v ollama >/dev/null 2>&1; then
         echo "[install-client] Installing 64-bit Ollama..."
         curl -fsSL https://ollama.com/install.sh | sh
     fi
+else
+    echo "[install-client] Tier 0 (deterministic_only + Host-delegated AI): skipping automatic Ollama download/model pull."
+fi
+
+OLLAMA_UNIT_PRESENT=0
+for _u in /etc/systemd/system/ollama.service /usr/lib/systemd/system/ollama.service /lib/systemd/system/ollama.service; do
+    if [ -f "$_u" ]; then
+        OLLAMA_UNIT_PRESENT=1
+        break
+    fi
+done
+
+if command -v ollama >/dev/null 2>&1 && [ "$OLLAMA_UNIT_PRESENT" -eq 1 ]; then
     systemctl daemon-reload
-    systemctl enable ollama.service >/dev/null 2>&1 || true
-    systemctl restart ollama.service || true
-    if [ -n "$MODEL_NAME" ]; then
+    OLLAMA_EN_STATE="$(systemctl is-enabled ollama.service 2>/dev/null || true)"
+    if [ "$OLLAMA_EN_STATE" != "masked" ]; then
+        systemctl reset-failed ollama.service >/dev/null 2>&1 || true
+        systemctl enable --now ollama.service || true
+    fi
+    if [ "$AI_MODE" = "ollama" ] && [ -n "$MODEL_NAME" ]; then
         if [ "$MODEL_NAME" = "gemma4-fast" ] && [ -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast ]; then
             echo "[install-client] Building custom model gemma4-fast from gemma4:e2b..."
             (ollama pull gemma4:e2b && ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast) || echo "[WARN] Failed to build gemma4-fast; client will auto-fallback to deterministic_only if needed."
@@ -248,8 +265,25 @@ if [ "$AI_MODE" = "ollama" ]; then
             ollama pull "$MODEL_NAME" || echo "[WARN] Failed to pull ${MODEL_NAME}; client will auto-fallback to deterministic_only if needed."
         fi
     fi
-else
-    echo "[install-client] Tier 0 (deterministic_only + Host-delegated AI): skipping Ollama install/pull."
+
+    # Post-deployment Ollama health check (service active + loopback /api/tags)
+    OLLAMA_HEALTH_OK=0
+    for _try in 1 2 3 4 5; do
+        if systemctl is-active --quiet ollama.service && curl -sf --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            OLLAMA_HEALTH_OK=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$OLLAMA_HEALTH_OK" -eq 1 ]; then
+        echo "[OK] Ollama health check passed (ollama.service active, http://127.0.0.1:11434/api/tags reachable)."
+    else
+        OLLAMA_EN_NOW="$(systemctl is-enabled ollama.service 2>/dev/null || echo disabled)"
+        OLLAMA_ACT_NOW="$(systemctl is-active ollama.service 2>/dev/null || echo inactive)"
+        echo "[WARN] Ollama health check failed after deployment: enabled=${OLLAMA_EN_NOW}, active=${OLLAMA_ACT_NOW}, endpoint=http://127.0.0.1:11434/api/tags unreachable." >&2
+    fi
+elif [ "$AI_MODE" = "ollama" ]; then
+    echo "[WARN] Ollama health check failed: ai_mode=ollama but ollama binary or ollama.service unit is missing." >&2
 fi
 
 # Install hardened tier-matched fritnet-client-ai.service (system unit running as fritshield)

@@ -228,6 +228,24 @@ for svc in sentinel-healer.service fritshield-updater.service auditd.service cla
     fi
 done
 
+if command -v ollama >/dev/null 2>&1; then
+    OLLAMA_NEED_RELOAD="$(systemctl show -p NeedDaemonReload --value ollama.service 2>/dev/null || echo no)"
+    if [ "$OLLAMA_NEED_RELOAD" = "yes" ]; then
+        fail "ollama.service unit/drop-in changed on disk (NeedDaemonReload=yes)"
+        ROOT_FIXES+=("start_service:ollama.service")
+    fi
+    if ! systemctl is-enabled --quiet ollama.service 2>/dev/null; then
+        fail "ollama.service is NOT enabled"
+        ROOT_FIXES+=("start_service:ollama.service")
+    fi
+    if curl -sf --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+        ok "Ollama API: http://127.0.0.1:11434/api/tags reachable"
+    else
+        fail "Ollama API: http://127.0.0.1:11434/api/tags unreachable"
+        ROOT_FIXES+=("start_service:ollama.service")
+    fi
+fi
+
 if systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; then
     if systemctl is-active --quiet ssh.service 2>/dev/null; then
         ok "ssh.service: active"
@@ -419,6 +437,8 @@ EOF
                     echo 'ufw --force enable || true'
                     ;;
                 start_service)
+                    echo 'systemctl daemon-reload || true'
+                    printf 'systemctl reset-failed %q 2>/dev/null || true\n' "$arg"
                     printf 'systemctl enable --now %q || true\n' "$arg"
                     ;;
                 install_ssh)

@@ -32,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 if "/opt/sentinel-healer" not in sys.path and os.path.isdir("/opt/sentinel-healer"):
     sys.path.append("/opt/sentinel-healer")
 
+from client.hardware_profiler import check_ollama_health, is_ollama_service_installed
 from client.outbox import DEFAULT_OUTBOX_DB_PATH, OutboxStore
 from sentinel_modules.breach_state_machine import (
     C2CommandDispatcher,
@@ -754,6 +755,22 @@ def _run_client_mode(args: argparse.Namespace) -> int:
             containment_lock_path=args.containment_lock,
             outbox_store=outbox,
         )
+        if client.ai_mode == "ollama" or is_ollama_service_installed():
+            ollama_health = check_ollama_health(timeout_sec=3, retries=1)
+            if ollama_health.get("ok"):
+                print(
+                    "[fritnet-client-ai] Ollama startup health check OK "
+                    "(ollama.service active & enabled, http://127.0.0.1:11434/api/tags reachable).",
+                    flush=True,
+                )
+            else:
+                issues_msg = "; ".join(str(x) for x in (ollama_health.get("issues") or [])) or "unknown"
+                print(
+                    f"[fritnet-client-ai] WARNING: Ollama startup health check failed: {issues_msg}. "
+                    "Run 'sudo systemctl daemon-reload && sudo systemctl enable --now ollama.service' or wait for fritshield-updater.",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if not client.token and not args.pair:
             print(
                 f"[fritnet-client-ai] Node is not yet paired ({args.token_path} missing). "
