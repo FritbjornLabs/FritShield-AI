@@ -238,6 +238,26 @@ EOF
 
 write_desktop_entry "${APPS_DIR}/fritshield-unity.desktop"
 
+# Redirect any legacy sentinel-console App Menu entry to FritShield Unity HUD GUI and hide duplicate icon
+if [[ -f "${APPS_DIR}/sentinel-console.desktop" ]]; then
+    cat > "${APPS_DIR}/sentinel-console.desktop" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Sentinel Console (Redirects to FritShield Unity HUD)
+GenericName=Zero-CLI Security Control Center (${ROLE^^})
+Comment=Legacy launcher redirected to FritShield Unity HUD (http://127.0.0.1:8797/)
+Exec=${BIN_DIR}/fritshield-unity-ui
+Icon=${ICON_PATH}
+Terminal=false
+NoDisplay=true
+Categories=System;Security;Monitor;
+StartupNotify=true
+StartupWMClass=FritShieldUnity
+EOF
+    chmod 755 "${APPS_DIR}/sentinel-console.desktop"
+fi
+
 DESKTOP_LINK_CREATED=0
 if [[ "${CREATE_DESKTOP_LINK}" -eq 1 && -d "${DESKTOP_DIR}" ]]; then
     write_desktop_entry "${DESKTOP_DIR}/fritshield-unity.desktop"
