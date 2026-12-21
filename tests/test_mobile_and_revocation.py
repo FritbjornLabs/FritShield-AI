@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -64,6 +65,72 @@ class TestHiveNodeRevocation(unittest.TestCase):
         hive = self._hive()
         hive.register_node("static-node", token="s" * 64)
         self.assertEqual(hive._get_candidate_node_tokens("static-node"), ["s" * 64])
+
+    def test_snapshot_ignores_legacy_migrated_marker(self) -> None:
+        hive = self._hive()
+        hive.register_node("laptop-01")
+        Path(self.token_dir, ".legacy_migrated").write_text("", encoding="utf-8")
+        snap = hive.build_hud_snapshot()
+        self.assertEqual([n["node_id"] for n in snap["registered_nodes"]], ["laptop-01"])
+
+    def test_install_legacy_migration_is_one_time_and_does_not_resurrect_revoked_nodes(self) -> None:
+        install_text = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        start_marker = "# One-time legacy Hive token migration"
+        end_marker = "# End one-time legacy Hive token migration"
+        self.assertIn(start_marker, install_text)
+        self.assertIn(end_marker, install_text)
+        block = install_text.split(start_marker, 1)[1].split("\n", 1)[1].split(end_marker, 1)[0]
+
+        def _run_migration(target_home: Path, active_dir: Path) -> None:
+            script = "set -euo pipefail\n" + block.replace(
+                "/etc/sentinel-healer/hive_tokens", str(active_dir)
+            )
+            env = dict(os.environ, TARGET_HOME=str(target_home))
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"Migration snippet failed: {res.stderr}")
+
+        # Scenario 1: Fresh migration copies legacy regular tokens (skips symlinks),
+        # creates .legacy_migrated, and never resurrects revoked tokens on re-run.
+        home1 = Path(self.tmp.name) / "home1"
+        legacy1 = home1 / ".config" / "fritshield-net" / "hive_tokens"
+        legacy1.mkdir(parents=True)
+        (legacy1 / "laptop-01.token").write_text("a" * 64 + "\n", encoding="utf-8")
+        (legacy1 / "laptop-02.token").write_text("b" * 64 + "\n", encoding="utf-8")
+        secret_file = Path(self.tmp.name) / "outside.secret"
+        secret_file.write_text("nope\n", encoding="utf-8")
+        os.symlink(secret_file, legacy1 / "evil-link.token")
+
+        active1 = Path(self.tmp.name) / "active1"
+        active1.mkdir()
+
+        _run_migration(home1, active1)
+        self.assertTrue((active1 / "laptop-01.token").is_file())
+        self.assertTrue((active1 / "laptop-02.token").is_file())
+        self.assertFalse((active1 / "evil-link.token").exists())
+        self.assertTrue((active1 / ".legacy_migrated").is_file())
+
+        # Revoke laptop-02 and re-run install.sh migration: must stay gone!
+        (active1 / "laptop-02.token").unlink()
+        _run_migration(home1, active1)
+        self.assertFalse((active1 / "laptop-02.token").exists())
+        self.assertTrue((active1 / "laptop-01.token").is_file())
+
+        # Scenario 2: Existing install with active tokens already present (no marker yet)
+        # must NOT resurrect previously revoked legacy tokens when upgrading install.sh.
+        home2 = Path(self.tmp.name) / "home2"
+        legacy2 = home2 / ".config" / "fritshield-net" / "hive_tokens"
+        legacy2.mkdir(parents=True)
+        (legacy2 / "laptop-01.token").write_text("a" * 64 + "\n", encoding="utf-8")
+        (legacy2 / "laptop-02.token").write_text("b" * 64 + "\n", encoding="utf-8")
+
+        active2 = Path(self.tmp.name) / "active2"
+        active2.mkdir()
+        (active2 / "laptop-01.token").write_text("c" * 64 + "\n", encoding="utf-8")
+
+        _run_migration(home2, active2)
+        self.assertTrue((active2 / ".legacy_migrated").is_file())
+        self.assertFalse((active2 / "laptop-02.token").exists())
+        self.assertEqual((active2 / "laptop-01.token").read_text(encoding="utf-8").strip(), "c" * 64)
 
 
 if __name__ == "__main__":
