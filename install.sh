@@ -458,15 +458,29 @@ chmod 750 /etc/fritshield
 if getent group fritshield >/dev/null 2>&1; then
     chown root:fritshield /etc/fritshield
 fi
-if [ -d "${TARGET_HOME}/.config/fritshield-net/hive_tokens" ]; then
-    for tok_file in "${TARGET_HOME}/.config/fritshield-net/hive_tokens"/*.token; do
-        [ -f "$tok_file" ] || continue
-        tok_base="$(basename "$tok_file")"
-        if [ ! -f "/etc/sentinel-healer/hive_tokens/${tok_base}" ]; then
-            install -m 600 "$tok_file" "/etc/sentinel-healer/hive_tokens/${tok_base}"
+# One-time legacy Hive token migration (prevent re-importing revoked tokens on subsequent installs/updates)
+LEGACY_HIVE_TOKEN_DIR="${TARGET_HOME}/.config/fritshield-net/hive_tokens"
+LEGACY_HIVE_MIGRATED_MARKER="/etc/sentinel-healer/hive_tokens/.legacy_migrated"
+if [ ! -f "${LEGACY_HIVE_MIGRATED_MARKER}" ]; then
+    HAS_ACTIVE_HIVE_TOKENS=0
+    for active_tok in /etc/sentinel-healer/hive_tokens/*.token; do
+        if [ -f "$active_tok" ]; then
+            HAS_ACTIVE_HIVE_TOKENS=1
+            break
         fi
     done
+    if [ "$HAS_ACTIVE_HIVE_TOKENS" -eq 0 ] && [ -d "${LEGACY_HIVE_TOKEN_DIR}" ] && [ ! -L "${LEGACY_HIVE_TOKEN_DIR}" ]; then
+        for tok_file in "${LEGACY_HIVE_TOKEN_DIR}"/*.token; do
+            [ -f "$tok_file" ] && [ ! -L "$tok_file" ] || continue
+            tok_base="$(basename "$tok_file")"
+            if [ ! -f "/etc/sentinel-healer/hive_tokens/${tok_base}" ]; then
+                install -m 600 "$tok_file" "/etc/sentinel-healer/hive_tokens/${tok_base}"
+            fi
+        done
+    fi
+    install -m 600 /dev/null "${LEGACY_HIVE_MIGRATED_MARKER}"
 fi
+# End one-time legacy Hive token migration
 # Write /etc/fritnet/update_repos.json and updater.conf for Host fritshield-updater.service
 mkdir -p /etc/fritnet
 python3 - "$TARGET_HOME" << 'PY'
