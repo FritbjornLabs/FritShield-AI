@@ -1066,8 +1066,17 @@ class SkillExecutor:
                     raise SkillSecurityError(f"Command contains disallowed pattern {pattern!r}")
             clean["cmd"] = clean_cmd
             clean["source_node"] = str(params.get("source_node") or "local")
-            clean["reason"] = str(params.get("reason") or "IT support task")
-            argv = ["pkexec", "/bin/bash", "-c", clean_cmd]
+            try:
+                from sentinel_modules.bashcraft import BASHCRAFT_TOOLS
+                bc_spec = BASHCRAFT_TOOLS.get(clean_cmd)
+            except Exception:
+                bc_spec = None
+            if bc_spec:
+                clean["reason"] = str(params.get("reason") or bc_spec["desc"])
+                argv = ["pkexec", *bc_spec["argv"]]
+            else:
+                clean["reason"] = str(params.get("reason") or "IT support task")
+                argv = ["pkexec", "/bin/bash", "-c", clean_cmd]
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
