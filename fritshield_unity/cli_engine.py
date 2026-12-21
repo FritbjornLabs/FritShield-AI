@@ -376,7 +376,7 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
     "remote": {"category": "Fleet C2", "synopsis": "remote <node|*> <command or plain English>", "desc": "Send a governed CLI command or plain-English instruction to any paired node (or * for all)."},
-    "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>>", "desc": "List or run governed BashCraft IT diagnostic & maintenance tools."},
+    "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>|remote <node> [user] [--ttl N] [--cmd ...]|sessions|revoke <id>>", "desc": "List/run governed BashCraft tools or open an audited, time-boxed remote admin terminal to a paired node."},
     "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
     "audit": {"category": "Forensics", "synopsis": "audit <verify|tail [n]|search <term>>", "desc": "Cryptographically verify, tail, or search the SHA-256 forensic ledger."},
     "pipeline": {"category": "Deployment", "synopsis": "pipeline <status|next|run-all|reset>", "desc": "Inspect or advance the self-ordering Host/Node setup pipeline."},
@@ -1192,7 +1192,9 @@ class UnityCLIEngine:
                 lines = ["BashCraft Governed Toolset:"] + [
                     f"  - {t['id']} [{t['category']} | {t['risk']}]: {t['desc']}" for t in tools
                 ]
-                return {"ok": True, "reply": f"{len(tools)} BashCraft tools available.", "output": "\n".join(lines)}
+                lines.append("  - remote <node_id> [user] [--ttl N] [--cmd \"...\"] [IT Carrier | privileged]: Open time-boxed key-only LAN SSH admin terminal")
+                lines.append("  - sessions / revoke <session_id> [IT Carrier | control]: Manage active remote admin intervention leases")
+                return {"ok": True, "reply": f"{len(tools)} BashCraft tools + Remote Admin Intervention available.", "output": "\n".join(lines)}
             if sub == "run" and len(args) >= 2:
                 tid = args[1]
                 res = execute_bashcraft_tool(tid, reason="Unity CLI bashcraft run", allow_privileged=False)
@@ -1203,7 +1205,63 @@ class UnityCLIEngine:
                     "reply": f"BashCraft `{tid}` completed (rc={res.get('returncode', '?')})." if res.get("ok") else str(res.get("error") or "Failed"),
                     "output": str(res.get("output") or res.get("error") or ""),
                 }
-            return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>>", "output": ""}
+            if sub in ("remote", "ssh", "terminal") and len(args) >= 2:
+                node_id = args[1]
+                params: Dict[str, Any] = {"node_id": node_id}
+                idx = 2
+                extra_reason: List[str] = []
+                while idx < len(args):
+                    tok = args[idx]
+                    if tok in ("--user", "-u") and idx + 1 < len(args):
+                        params["ssh_user"] = args[idx + 1]
+                        idx += 2
+                    elif tok in ("--host", "-H") and idx + 1 < len(args):
+                        params["host_target"] = args[idx + 1]
+                        idx += 2
+                    elif tok in ("--port", "-p") and idx + 1 < len(args):
+                        params["ssh_port"] = int(args[idx + 1])
+                        idx += 2
+                    elif tok == "--ttl" and idx + 1 < len(args):
+                        params["ttl_minutes"] = int(args[idx + 1])
+                        idx += 2
+                    elif tok == "--cmd" and idx + 1 < len(args):
+                        params["remote_cmd"] = args[idx + 1]
+                        idx += 2
+                    elif tok == "--reason" and idx + 1 < len(args):
+                        extra_reason.append(args[idx + 1])
+                        idx += 2
+                    elif idx == 2 and not tok.startswith("-") and "ssh_user" not in params:
+                        params["ssh_user"] = tok
+                        idx += 1
+                    else:
+                        extra_reason.append(tok)
+                        idx += 1
+                if extra_reason:
+                    params["reason"] = " ".join(extra_reason)
+                return self._run_skill_for_cli("bashcraft_remote_terminal", params, raw_line=raw_line)
+            if sub == "sessions":
+                try:
+                    from bashcraft.remote_admin import RemoteAdminManager
+                    include_all = "--all" in args[1:]
+                    sessions = RemoteAdminManager().list_sessions(include_closed=include_all)
+                    lines = ["BashCraft Remote Admin Sessions:"] + [
+                        f"  - {s['session_id']} [{s['status']}] {s['ssh_user']}@{s['host_target']} ({s['node_id']}, {s.get('remaining_seconds', 0)}s left) — {s['reason']}"
+                        for s in sessions
+                    ]
+                    if not sessions:
+                        lines.append("  (none)")
+                    return {"ok": True, "reply": f"{len(sessions)} BashCraft remote session(s).", "output": "\n".join(lines)}
+                except Exception as exc:
+                    return {"ok": False, "reply": f"Failed to list BashCraft sessions: {exc}", "output": ""}
+            if sub == "revoke" and len(args) >= 2:
+                try:
+                    from bashcraft.remote_admin import RemoteAdminManager
+                    lease = RemoteAdminManager().revoke_session(args[1], revoked_by="unity_cli", reason="Revoked from Unity CLI")
+                    self.rt.audit.append("bashcraft_remote_revoked", {"session_id": lease.session_id, "node_id": lease.node_id})
+                    return {"ok": True, "reply": f"Revoked remote admin session `{lease.session_id}` ({lease.node_id}).", "output": json.dumps(lease.to_dict(), indent=2)}
+                except Exception as exc:
+                    return {"ok": False, "reply": f"Failed to revoke session: {exc}", "output": ""}
+            return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>|remote <node> [user] [--ttl N] [--cmd ...]|sessions|revoke <id>>", "output": ""}
 
         if cmd == "remote":
             if len(args) < 2:

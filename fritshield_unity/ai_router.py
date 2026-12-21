@@ -503,6 +503,19 @@ class UnityAIRouter:
         if ("pair" in low or "pairing" in low) and any(w in low for w in ("generate", "create", "new", "code", "key", "laptop", "node")):
             return {"intent": "run_skill", "skill_id": "generate_pair_code", "params": {}}
 
+        # BashCraft Remote Admin Terminal Intervention (always stages human approval)
+        if any(p in low for p in ("remote terminal", "terminal into", "ssh into", "remote admin", "intervene on")):
+            m_node = re.search(r"(?:to|into|on|for)\s+([A-Za-z0-9._-]+)", text, re.I)
+            if m_node and m_node.group(1).lower() not in ("all", "nodes", "fleet", "node", "a", "the"):
+                return {
+                    "intent": "run_skill",
+                    "skill_id": "bashcraft_remote_terminal",
+                    "params": {
+                        "node_id": m_node.group(1),
+                        "reason": "Human operator remote admin terminal intervention",
+                    },
+                }
+
         # C2 posture & directives
         for posture in ALLOWED_POSTURES:
             if posture.lower() in low and ("posture" in low or "enforce" in low or "c2" in low or "restore" in low):
@@ -645,7 +658,8 @@ class UnityAIRouter:
             f"{genui_schema_prompt_hint()}"
             f"Legacy widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
             f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}. "
-            f"BashCraftTools(use skill_id='bashcraft_exec' with params={{'cmd':'<id>'}} or 'bashcraft run <id>'): {json.dumps(bashcraft_brief)}"
+            f"BashCraftTools(use skill_id='bashcraft_exec' with params={{'cmd':'<id>'}} or 'bashcraft run <id>'): {json.dumps(bashcraft_brief)}. "
+            "RemoteAdminNote: If automated node recovery fails, you may propose skill_id='bashcraft_remote_terminal' with {'node_id':'<id>','reason':'...'} to stage a human-approved, pkexec-gated LAN SSH terminal lease (never autonomous)."
         )
 
     def _try_ollama_plan(self, text: str) -> Optional[Dict[str, Any]]:

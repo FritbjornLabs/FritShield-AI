@@ -738,6 +738,28 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             },
             examples=("run suite update", "bashcraft_exec"),
         ),
+        SkillSpec(
+            id="bashcraft_remote_terminal",
+            title="BashCraft: Remote Admin Terminal Intervention",
+            category="IT Carrier",
+            description=(
+                "Open an ephemeral, time-boxed (1-60m), key-only LAN SSH admin terminal (or audited recovery command) "
+                "to a paired node when automated AI recovery fails. Strictly human-operator approved and pkexec-gated."
+            ),
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={
+                "node_id": "Target paired node_id",
+                "host_target": "Optional LAN IP or .local mDNS hostname (auto-resolved from Hive snapshot if omitted)",
+                "ssh_user": "Remote SSH username (default: current host user)",
+                "ssh_port": "SSH port (default: 22)",
+                "ttl_minutes": "Ephemeral session lease TTL in minutes (1-60, default: 15)",
+                "remote_cmd": "Optional single audited recovery command over key-only SSH instead of interactive terminal",
+                "reason": "Operational justification for remote admin intervention",
+            },
+            examples=("bashcraft remote aaron-HP-Laptop-14-fq0xxx", "open remote terminal to node"),
+        ),
         # --- NODE-ONLY SKILLS (only exposed on Workstation/Node packages) ---
         SkillSpec(
             id="discover_host",
@@ -1077,6 +1099,63 @@ class SkillExecutor:
             else:
                 clean["reason"] = str(params.get("reason") or "IT support task")
                 argv = ["pkexec", "/bin/bash", "-c", clean_cmd]
+        elif spec.id == "bashcraft_remote_terminal":
+            try:
+                from bashcraft.remote_admin import (
+                    DEFAULT_TTL_MINUTES,
+                    RemoteAdminError,
+                    resolve_node_target,
+                    validate_lan_target,
+                    validate_node_id,
+                    validate_remote_command,
+                    validate_ssh_port,
+                    validate_ssh_user,
+                )
+            except ImportError as exc:
+                raise SkillSecurityError(f"BashCraft remote_admin plugin not installed: {exc}") from exc
+            try:
+                nid = validate_node_id(str(params.get("node_id") or ""))
+                ssh_user = validate_ssh_user(params.get("ssh_user"))
+                ssh_port = validate_ssh_port(params.get("ssh_port", 22))
+                ttl_min = max(1, min(60, int(params.get("ttl_minutes") or DEFAULT_TTL_MINUTES)))
+                raw_host = str(params.get("host_target") or "").strip()
+                if raw_host:
+                    host_target = validate_lan_target(raw_host)
+                else:
+                    # Prefer live fleet snapshot peer_ip if hive_bus already knows it
+                    known_ip = None
+                    if self.hive_bus is not None:
+                        for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
+                            if str(node.get("node_id") or "") == nid and node.get("peer_ip"):
+                                known_ip = str(node["peer_ip"])
+                                break
+                    if known_ip:
+                        host_target = validate_lan_target(known_ip)
+                    else:
+                        host_target, _src = resolve_node_target(nid)
+                raw_rcmd = str(params.get("remote_cmd") or "").strip()
+                remote_cmd = validate_remote_command(raw_rcmd) if raw_rcmd else ""
+            except (RemoteAdminError, ValueError, TypeError) as exc:
+                raise SkillSecurityError(str(exc)) from exc
+
+            clean_reason = str(params.get("reason") or "AI recovery failed — human operator intervention").strip()[:200]
+            clean["node_id"] = nid
+            clean["host_target"] = host_target
+            clean["ssh_user"] = ssh_user
+            clean["ssh_port"] = ssh_port
+            clean["ttl_minutes"] = ttl_min
+            clean["reason"] = clean_reason
+            if remote_cmd:
+                clean["remote_cmd"] = remote_cmd
+            target_node = nid
+            argv = [
+                "bashcraft-remote-admin",
+                nid,
+                f"{ssh_user}@{host_target}:{ssh_port}",
+                f"ttl={ttl_min}m",
+            ]
+            if remote_cmd:
+                argv.extend(["--cmd", remote_cmd])
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
@@ -1218,6 +1297,8 @@ class SkillExecutor:
             output = self._simulate_sandbox_mutation(spec, argv, params)
             rc = 0
             mode = "sandbox_simulated"
+        elif argv[0] == "bashcraft-remote-admin":
+            rc, output, mode = self._run_bashcraft_remote_admin(params, requested_by=requested_by)
         else:
             try:
                 proc = subprocess.run(
@@ -1516,7 +1597,66 @@ class SkillExecutor:
                 "source_node": params.get("source_node", "local"),
                 "status": "simulated_success",
             }, indent=2)
+        if spec.id == "bashcraft_remote_terminal":
+            return json.dumps({
+                "sandbox": True,
+                "skill": "bashcraft_remote_terminal",
+                "node_id": params.get("node_id"),
+                "target": f"{params.get('ssh_user')}@{params.get('host_target')}:{params.get('ssh_port', 22)}",
+                "ttl_minutes": params.get("ttl_minutes", 15),
+                "remote_cmd": params.get("remote_cmd"),
+                "auth_mode": "pkexec_gate + key_only_lan_ssh",
+                "status": "simulated_approved_lease",
+            }, indent=2)
         return (
             f"[SANDBOX DRY-RUN APPROVED] Would execute: {' '.join(argv)}\n"
             f"No live system files, firewall rules, or daemons were modified."
         )
+
+    def _run_bashcraft_remote_admin(
+        self,
+        params: Dict[str, Any],
+        *,
+        requested_by: str,
+    ) -> Tuple[int, str, str]:
+        """
+        Execute an approved BashCraft remote admin intervention in live mode:
+        1. Verify local admin password via `pkexec /usr/bin/true` (fail-closed).
+        2. Issue and approve an ephemeral RemoteSessionLease in the desktop
+           operator's session (preserving DISPLAY and ~/.ssh/ key-only auth).
+        3. Launch interactive SSH terminal window or run audited recovery command.
+        """
+        try:
+            gate = subprocess.run(["pkexec", "/usr/bin/true"], shell=False, capture_output=True, text=True, timeout=60)
+            if gate.returncode != 0:
+                err = (gate.stderr or "").strip() or "pkexec authorization failed or was cancelled."
+                return gate.returncode, f"[BLOCKED] {err}", "live_auth_denied"
+        except FileNotFoundError:
+            return 127, "[BLOCKED] pkexec binary not installed.", "live_missing_binary"
+        except subprocess.TimeoutExpired:
+            return 124, "[BLOCKED] pkexec password prompt timed out.", "timeout"
+
+        try:
+            from bashcraft.remote_admin import RemoteAdminManager
+
+            mgr = RemoteAdminManager(
+                audit_callback=lambda ev, payload: self.audit.append(f"bashcraft_remote_{ev}", payload)
+            )
+            lease = mgr.request_intervention(
+                str(params["node_id"]),
+                host_target=str(params.get("host_target") or ""),
+                ssh_user=str(params.get("ssh_user") or ""),
+                ssh_port=int(params.get("ssh_port") or 22),
+                ttl_minutes=int(params.get("ttl_minutes") or 15),
+                reason=str(params.get("reason") or "Operator intervention"),
+                requested_by=requested_by,
+                remote_cmd=params.get("remote_cmd"),
+            )
+            mgr.approve_session(lease.session_id, approved_by="hud_operator_pkexec")
+            if lease.remote_cmd:
+                res = mgr.execute_remote_command(lease.session_id, lease.remote_cmd)
+            else:
+                res = mgr.launch_interactive_terminal(lease.session_id)
+            return (0 if res.get("ok") else 1), json.dumps(res, indent=2), "live_approved"
+        except Exception as exc:
+            return 1, f"Remote admin intervention failed: {exc}", "live_error"

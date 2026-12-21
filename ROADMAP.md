@@ -89,6 +89,6 @@ Create **FritShield Unity**—a single, unified orchestrator and package that el
 ---
 
 ## 6. BashCraft Expansions
-- **Integrated Remote Terminal & Admin Intervention:**
-  - Enable an authenticated Host operator (from FritShield Unity HUD or MobileMan) to open an ephemeral, time-boxed remote terminal session to a paired node when AI/automated recovery fails, eliminating the need to physically walk to the machine.
-  - **Guardrails:** Strictly human-operator initiated (never AI-autonomous), gated behind `pkexec`/operator confirmation, scoped to key-only LAN SSH / Ed25519-signed session leases, and logged to the tamper-evident `hive_ledger.jsonl` audit trail.
+- **Integrated Remote Terminal & Admin Intervention:** *(Implemented — BashCraft v0.2.0 + FritShield Unity)*
+  - Enables an authenticated Host operator (from FritShield Unity HUD, Unity CLI `bashcraft remote <node>`, or BashCraft CLI `bashcraft remote <node>`) to open an ephemeral, time-boxed (1–60m) key-only LAN SSH terminal or run an audited recovery command to a paired node when AI/automated recovery fails, eliminating the need to physically walk to the machine.
+  - **Guardrails:** Strictly human-operator approved (never AI-autonomous), gated behind top-bar Unity Approval + `pkexec` password prompt, restricted to key-only LAN/mDNS SSH (`PubkeyAuthentication=yes`, `PasswordAuthentication=no`), auto-resolving node `peer_ip` from the live Hive snapshot, revocable anytime, and logged to a SHA-256 hash-chained audit ledger (`remote_admin_ledger.jsonl` + Unity audit).
