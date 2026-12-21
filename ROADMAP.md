@@ -85,3 +85,10 @@ Create **FritShield Unity**—a single, unified orchestrator and package that el
 
 ## 5. Retired / Archived Projects
 - **`fritshield-vpn` (`FritbjornLabs/FritShield-VPN`):** **Retired / Archived (Read-Only on GitHub as of December 15, 2026).** No longer actively maintained or bundled in the FritShield suite; LAN/mDNS auto-discovery and `fritshield-net` handle local network security without requiring a separate VPN package.
+
+---
+
+## 6. BashCraft Expansions
+- **Integrated Remote Terminal & Admin Intervention:**
+  - Enable an authenticated Host operator (from FritShield Unity HUD or MobileMan) to open an ephemeral, time-boxed remote terminal session to a paired node when AI/automated recovery fails, eliminating the need to physically walk to the machine.
+  - **Guardrails:** Strictly human-operator initiated (never AI-autonomous), gated behind `pkexec`/operator confirmation, scoped to key-only LAN SSH / Ed25519-signed session leases, and logged to the tamper-evident `hive_ledger.jsonl` audit trail.
