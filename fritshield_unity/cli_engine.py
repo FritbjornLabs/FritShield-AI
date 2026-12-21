@@ -1204,7 +1204,8 @@ class UnityCLIEngine:
                 lines = ["BashCraft Governed Toolset:"] + [
                     f"  - {t['id']} [{t['category']} | {t['risk']}]: {t['desc']}" for t in tools
                 ]
-                lines.append("  - tunnel <node_id> [user] [--ttl N] [--reason ...] [IT Carrier | privileged]: Open specialized pop-up CMD tunnel (remote kernel + local CLI + AI)")
+                lines.append("  - tunnel <node_id> [user] [--ttl N] [--reason ...] [IT Carrier | privileged]: Open specialized pop-up CMD tunnel (remote kernel + :send Host->Node transfer + local CLI + AI)")
+                lines.append("  - send <node_id|session_id> <local_path> [remote_dest] [-r] [IT Carrier | privileged]: One-way Host -> Node file transfer over existing SSH tunnel (Node -> Host forbidden)")
                 lines.append("  - remote <node_id> [user] [--ttl N] [--cmd \"...\"] [IT Carrier | privileged]: Open pop-up tunnel or run one-shot key-only LAN SSH recovery command")
                 lines.append("  - suggest <node_id> [AI & Triage | read_only]: Generate live telemetry-aware suggested next steps for a node")
                 lines.append("  - sessions / revoke <session_id> [IT Carrier | control]: Manage active remote admin intervention leases")
@@ -1221,6 +1222,56 @@ class UnityCLIEngine:
                     "reply": f"BashCraft `{tid}` completed (rc={res.get('returncode', '?')})." if res.get("ok") else str(res.get("error") or "Failed"),
                     "output": str(res.get("output") or res.get("error") or ""),
                 }
+            if sub in ("get", "pull", "download", "fetch", "recv"):
+                return {
+                    "ok": False,
+                    "reply": (
+                        f"[BLOCKED] Strictly one-way policy: `bashcraft {sub}` is forbidden. "
+                        "BashCraft Tunnel only permits Host -> Node file transfers (`bashcraft send <node_id> <local_path> [remote_dest]`)."
+                    ),
+                    "output": "",
+                }
+            if sub in ("send", "put", "upload"):
+                if len(args) < 3:
+                    return {
+                        "ok": False,
+                        "reply": "Usage: bashcraft send <node_id|session_id> <local_path> [remote_dest] [-r] [--user <usr>]",
+                        "output": "",
+                    }
+                target_tok = args[1]
+                params: Dict[str, Any] = {}
+                if target_tok.startswith("rem-"):
+                    params["session_id"] = target_tok
+                else:
+                    params["node_id"] = target_tok
+                pos_paths: List[str] = []
+                idx = 2
+                while idx < len(args):
+                    tok = args[idx]
+                    if tok in ("-r", "--recursive"):
+                        params["recursive"] = True
+                        idx += 1
+                    elif tok in ("--to", "--dest") and idx + 1 < len(args):
+                        params["remote_dest"] = args[idx + 1]
+                        idx += 2
+                    elif tok in ("--user", "-u") and idx + 1 < len(args):
+                        params["ssh_user"] = args[idx + 1]
+                        idx += 2
+                    elif tok in ("--host", "-H") and idx + 1 < len(args):
+                        params["host_target"] = args[idx + 1]
+                        idx += 2
+                    elif tok == "--reason" and idx + 1 < len(args):
+                        params["reason"] = args[idx + 1]
+                        idx += 2
+                    else:
+                        pos_paths.append(tok)
+                        idx += 1
+                if not pos_paths:
+                    return {"ok": False, "reply": "Missing local Host path for `bashcraft send`.", "output": ""}
+                params["local_path"] = pos_paths[0]
+                if len(pos_paths) >= 2 and "remote_dest" not in params:
+                    params["remote_dest"] = pos_paths[1]
+                return self._run_skill_for_cli("bashcraft_send_file", params, raw_line=raw_line)
             if sub in ("remote", "ssh", "terminal", "tunnel") and len(args) >= 2:
                 node_id = args[1]
                 params: Dict[str, Any] = {"node_id": node_id}
@@ -1277,7 +1328,7 @@ class UnityCLIEngine:
                     return {"ok": True, "reply": f"Revoked remote admin session `{lease.session_id}` ({lease.node_id}).", "output": json.dumps(lease.to_dict(), indent=2)}
                 except Exception as exc:
                     return {"ok": False, "reply": f"Failed to revoke session: {exc}", "output": ""}
-            return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>|remote <node> [user] [--ttl N] [--cmd ...]|sessions|revoke <id>>", "output": ""}
+            return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>|tunnel <node>|send <node> <local> [remote]|remote <node>|sessions|revoke <id>>", "output": ""}
 
         if cmd == "remote":
             if len(args) < 2:
@@ -1755,7 +1806,7 @@ class UnityCLIEngine:
             "webshield": [("scan", "Scan configured SFTP webroots"), ("baseline", "Accept clean SHA-256 baseline")],
             "ai": [("status", "Show AI engine config"), ("engine", "Switch active AI engine"), ("gaps", "Inspect knowledge gaps"), ("drills", "Run 24 Gemma drills"), ("rebuild", "Rebuild Gemma Modelfiles"), ("escalate-gaps", "Escalate gaps to Cloud")],
             "fleet": [("status", "Show Host Hive fleet snapshot"), ("query", "Query specific paired node"), ("revoke", "Revoke paired node token & evict"), ("message", "Relay message via Host Hub"), ("dispatch", "Dispatch signed node command")],
-            "bashcraft": [("list", "List governed BashCraft diagnostic tools"), ("run", "Run a governed BashCraft diagnostic tool"), ("tunnel", "Open specialized pop-up CMD remote tunnel to a node"), ("remote", "Open remote tunnel or run one-shot SSH recovery command"), ("suggest", "AI-suggested next steps for a paired node"), ("sessions", "List active BashCraft remote tunnel leases"), ("revoke", "Revoke & close an active remote tunnel session")],
+            "bashcraft": [("list", "List governed BashCraft diagnostic tools"), ("run", "Run a governed BashCraft diagnostic tool"), ("tunnel", "Open specialized pop-up CMD remote tunnel to a node"), ("send", "Send local Host file/folder to a node (Host -> Node ONLY)"), ("remote", "Open remote tunnel or run one-shot SSH recovery command"), ("suggest", "AI-suggested next steps for a paired node"), ("sessions", "List active BashCraft remote tunnel leases"), ("revoke", "Revoke & close an active remote tunnel session")],
             "pair": [("generate", "Issue Host 10m pairing key"), ("discover", "Auto-discover Host on LAN"), ("redeem", "Redeem FRIT-XXXX-XXXX-XXXX key")],
             "c2": [("attest", "Ed25519 integrity attestation"), ("posture", "Enforce NORMAL|ELEVATED|CONTAINMENT"), ("rotate", "Rotate node credentials"), ("purge", "Purge node local AI context")],
             "updates": [("status", "Auto-updater status"), ("pull", "Trigger pull-only update check")],
@@ -1816,8 +1867,8 @@ class UnityCLIEngine:
                 for p in ALLOWED_POSTURES:
                     if p.lower().startswith(cur_low):
                         add(p, "Fleet security posture", "posture")
-            elif (cmd == "c2" and sub in ("attest", "rotate", "purge")) or (cmd == "c2" and sub == "posture" and arg_idx == 2) or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1) or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest") and arg_idx == 1):
-                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest"):
+            elif (cmd == "c2" and sub in ("attest", "rotate", "purge")) or (cmd == "c2" and sub == "posture" and arg_idx == 2) or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1) or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest", "send") and arg_idx == 1):
+                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest", "send"):
                     add("*", "All paired nodes (BROADCAST)", "node")
                 for nid in nodes:
                     if nid.lower().startswith(cur_low):

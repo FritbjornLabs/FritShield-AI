@@ -546,6 +546,42 @@ class UnityAIRouter:
         if ("pair" in low or "pairing" in low) and any(w in low for w in ("generate", "create", "new", "code", "key", "laptop", "node")):
             return {"intent": "run_skill", "skill_id": "generate_pair_code", "params": {}}
 
+        # Explicitly block Node -> Host file download/pull requests (one-way BashCraft tunnel policy)
+        if any(p in low for p in ("download ", "pull file", "get file", "copy file from", "transfer from ", "fetch file from")) and "from " in low and any(w in low for w in ("node", "laptop", "pc", "workstation", "tunnel", "ssh")) or any(
+            f"from {str(n.get('node_id') or '').lower()}" in low
+            for n in self.hive_bus.get_fleet_snapshot().get("nodes", [])
+            if n.get("node_id")
+        ):
+            if any(w in low for w in ("download", "pull", "get ", "fetch", "transfer", "copy", "file")):
+                return {
+                    "intent": "chat",
+                    "reply": (
+                        "Blocked by One-Way Tunnel Policy: BashCraft Tunnel strictly permits **Host -> Node** "
+                        "file transfers only (`:send <local_path> [remote_dest]` inside the tunnel or "
+                        "`bashcraft send <node_id> <local_path> [remote_dest]`). Node -> Host downloads/pulls are forbidden."
+                    ),
+                }
+
+        # Natural-language one-way Host -> Node file transfer via BashCraft tunnel (stages approval)
+        m_send = re.search(
+            r"\b(?:send|upload|transfer)\s+(?:file\s+)?((?:/|~/|\./)[^\s]+)\s+to\s+([A-Za-z0-9._-]+)(?:\s+(?:at|into|as)\s+([^\s]+))?",
+            text,
+            re.I,
+        )
+        if m_send and m_send.group(2).lower() not in ("host", "me", "local", "localhost"):
+            send_params: Dict[str, Any] = {
+                "node_id": m_send.group(2),
+                "local_path": m_send.group(1),
+                "reason": "Human operator one-way Host -> Node file transfer",
+            }
+            if m_send.group(3):
+                send_params["remote_dest"] = m_send.group(3)
+            return {
+                "intent": "run_skill",
+                "skill_id": "bashcraft_send_file",
+                "params": send_params,
+            }
+
         # BashCraft Remote Admin Terminal / Pop-Up Tunnel Intervention (always stages human approval)
         if any(
             p in low
@@ -820,7 +856,7 @@ class UnityAIRouter:
             f"Legacy widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
             f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}. "
             f"BashCraftTools(use skill_id='bashcraft_exec' with params={{'cmd':'<id>'}} or 'bashcraft run <id>'): {json.dumps(bashcraft_brief)}. "
-            "RemoteAdminNote: If automated node recovery fails, you may propose skill_id='bashcraft_remote_terminal' with {'node_id':'<id>','reason':'...'} to stage a human-approved, pkexec-gated LAN SSH terminal lease (never autonomous)."
+            "RemoteAdminNote: If automated node recovery fails, you may propose skill_id='bashcraft_remote_terminal' with {'node_id':'<id>','reason':'...'} to stage a human-approved, pkexec-gated LAN SSH terminal lease (never autonomous). For one-way Host -> Node file uploads over the tunnel, propose skill_id='bashcraft_send_file' (Node -> Host downloads/pulls are strictly forbidden)."
         )
 
     def _try_ollama_plan(self, text: str) -> Optional[Dict[str, Any]]:

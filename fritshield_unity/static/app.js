@@ -1527,12 +1527,19 @@
         if (sid === "dispatch_node_command") { defaults.node_id = "*"; defaults.cmd = "endpoint_check"; }
         if (sid === "c2_set_posture") { defaults.node_id = "*"; defaults.posture = "ELEVATED"; }
         if (sid === "c2_attest_node" || sid === "c2_purge_context") defaults.node_id = "*";
-        if (sid === "c2_rotate_keys" || sid === "node_query_status" || sid === "suggest_node_next_steps" || sid === "bashcraft_remote_terminal" || sid === "revoke_hive_node") {
+        if (sid === "c2_rotate_keys" || sid === "node_query_status" || sid === "suggest_node_next_steps" || sid === "bashcraft_remote_terminal" || sid === "bashcraft_send_file" || sid === "revoke_hive_node") {
           const first = (currentState.fleet.nodes || []).find((n) => String(n.kind || "node") !== "mobile") || (currentState.fleet.nodes || [])[0];
           defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
-          if (sid === "bashcraft_remote_terminal" && first?.peer_ip) {
+          if ((sid === "bashcraft_remote_terminal" || sid === "bashcraft_send_file") && first?.peer_ip) {
             defaults.host_target = first.peer_ip;
-            defaults.ttl_minutes = 15;
+            if (sid === "bashcraft_remote_terminal") defaults.ttl_minutes = 15;
+          }
+          if (sid === "bashcraft_send_file") {
+            const lp = window.prompt("Host -> Node One-Way Transfer: Enter local Host file or folder path:", "");
+            if (!lp) return;
+            defaults.local_path = lp;
+            const rd = window.prompt("Optional remote destination path on node (leave blank for remote home):", "");
+            if (rd) defaults.remote_dest = rd;
           }
         }
         if (sid === "escalate_advice" || sid === "apply_advice") {

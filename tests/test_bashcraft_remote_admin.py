@@ -224,6 +224,71 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
         node_vals = {s["value"] for s in comp_node["suggestions"]}
         self.assertIn("laptop-tier0-sandbox", node_vals)
 
+    def test_unity_one_way_host_to_node_file_transfer_and_reverse_blocking(self) -> None:
+        from fritshield_unity.genui_engine import DEFAULT_GENUI_PRESETS, synthesize_genui_blueprint
+
+        rt = UnityRuntime(role="host", sandbox_mode=True)
+        skill_ids = {s["id"] for s in rt.executor.list_skills()}
+        self.assertIn("bashcraft_send_file", skill_ids)
+
+        with tempfile.TemporaryDirectory() as td:
+            sample = Path(td) / "agent_update.deb"
+            sample.write_bytes(b"test-deb-payload")
+
+            # 1. Unity CLI `bashcraft send` stages approval card (Host -> Node only)
+            res = rt.cli_engine.execute(f"bashcraft send laptop-tier0-sandbox {sample} /tmp/agent_update.deb")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res.get("intent"), "approval_required")
+            apr = res["approval"]
+            self.assertEqual(apr["skill_id"], "bashcraft_send_file")
+            self.assertEqual(apr["params"]["local_path"], str(sample.resolve()))
+            self.assertEqual(apr["params"]["remote_dest"], "/tmp/agent_update.deb")
+
+            decided = rt.executor.decide_approval(apr["approval_id"], approve=True)
+            self.assertTrue(decided["ok"])
+            payload = json.loads(decided["output"])
+            self.assertEqual(payload["direction"], "host_to_node")
+            self.assertTrue(payload["reuses_existing_ssh_tunnel"])
+
+            # 2. Unity CLI blocks Node -> Host reverse commands
+            for rev in ("bashcraft get laptop-tier0-sandbox /etc/passwd", "bashcraft pull laptop-tier0-sandbox /tmp/x", "bashcraft download laptop-tier0-sandbox /tmp/x"):
+                blk = rt.cli_engine.execute(rev)
+                self.assertFalse(blk["ok"])
+                self.assertIn("BLOCKED", blk["reply"])
+
+            # 3. AI router blocks Node -> Host download requests and stages Host -> Node sends
+            ai_rev = rt.ai_router.handle_request("download /etc/passwd from laptop-tier0-sandbox")
+            self.assertEqual(ai_rev["intent"], "chat")
+            self.assertIn("Host -> Node", ai_rev["reply"])
+
+            ai_send = rt.ai_router.handle_request(f"send {sample} to laptop-tier0-sandbox at /tmp/")
+            self.assertTrue(ai_send["ok"])
+            self.assertEqual(ai_send["intent"], "approval_required")
+            self.assertEqual(ai_send["approval"]["skill_id"], "bashcraft_send_file")
+
+            # 4. Tab completion includes `send` and target nodes after `bashcraft send `
+            comp_sub = rt.cli_engine.complete("bashcraft ")
+            self.assertIn("send", {s["value"] for s in comp_sub["suggestions"]})
+            comp_send_node = rt.cli_engine.complete("bashcraft send ")
+            self.assertIn("laptop-tier0-sandbox", {s["value"] for s in comp_send_node["suggestions"]})
+
+            # 5. Workstation/node role must NOT expose bashcraft_send_file in catalog or War Room
+            rt_node = UnityRuntime(role="node", sandbox_mode=True)
+            self.assertNotIn("bashcraft_send_file", {s["id"] for s in rt_node.executor.list_skills()})
+            with self.assertRaises(SkillSecurityError):
+                rt_node.executor.request_skill(
+                    "bashcraft_send_file",
+                    {"node_id": "laptop-tier0-sandbox", "local_path": str(sample), "remote_dest": "/tmp/"},
+                )
+            self.assertIn("bashcraft_send_file", json.dumps(DEFAULT_GENUI_PRESETS["bashcraft_ops"]))
+            node_bp = synthesize_genui_blueprint(
+                "build a containment war room for laptop-tier0-sandbox",
+                role="node",
+                fleet_snapshot=rt_node.hive_bus.get_fleet_snapshot(),
+                skills=rt_node.executor.list_skills(),
+            )
+            self.assertNotIn("bashcraft_send_file", json.dumps(node_bp))
+
 
 if __name__ == "__main__":
     unittest.main()

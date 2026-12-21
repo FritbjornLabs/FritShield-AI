@@ -205,8 +205,8 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
                     {
                         "kind": "callout",
                         "tone": "emerald",
-                        "title": "Specialized Pop-Up Command Prompt (pkexec + Key-Only LAN SSH)",
-                        "text": "Approving launches an actual standalone terminal window tunnelled into the node with remote kernel presets (:kernel, :sudo, :shell), local CLI (:local, :unity, :bc, :carrier), and :ai Co-Pilot.",
+                        "title": "Specialized Pop-Up Command Prompt (pkexec + Key-Only LAN SSH + One-Way :send)",
+                        "text": "Approving launches a standalone terminal window tunnelled into the node with remote kernel presets (:kernel, :sudo, :shell), one-way Host -> Node file transfer (:send <local> [remote]; Node -> Host blocked), local CLI (:local, :unity, :bc, :carrier), and :ai Co-Pilot.",
                     },
                     {
                         "kind": "action_form",
@@ -246,6 +246,20 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
                             {"type": "genui", "label": "War Room", "tone": "primary", "prompt": "build a containment war room for {node_id}"},
                             {"type": "skill", "label": "Pop-Up Tunnel", "tone": "emerald", "skill_id": "bashcraft_remote_terminal", "param_map": {"node_id": "node_id"}},
                             {"type": "skill", "label": "AI Steps", "tone": "cyan", "skill_id": "suggest_node_next_steps", "param_map": {"node_id": "node_id"}},
+                        ],
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Send File to Node (One-Way Host -> Node Only)",
+                        "description": "Reuses the active BashCraft SSH ControlMaster tunnel when open. Node -> Host downloads/pulls are strictly forbidden.",
+                        "skill_id": "bashcraft_send_file",
+                        "submit_label": "Stage Host -> Node Transfer (Approval + pkexec)",
+                        "submit_tone": "cyan",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Paired Node", "type": "select", "options_source": "$fleet_nodes"},
+                            {"name": "local_path", "label": "Local Host File or Folder Path", "type": "text", "placeholder": "~/Downloads/package.deb"},
+                            {"name": "remote_dest", "label": "Remote Destination Path (blank = remote home)", "type": "text", "placeholder": "~/Downloads/"},
+                            {"name": "reason", "label": "Audit Justification", "type": "text", "default": "One-way Host -> Node file transfer via BashCraft tunnel"},
                         ],
                     },
                     {
@@ -844,8 +858,8 @@ def _build_node_warroom(
                     {
                         "kind": "callout",
                         "tone": "emerald",
-                        "title": "Pop-Up CMD Window Tunnel (Remote Kernel + Local CLI + AI Co-Pilot)",
-                        "text": "Approving opens a standalone terminal window tunnelled via key-only LAN SSH with :kernel, :sudo, :shell, :local, :unity, :bc, :carrier, and :ai commands.",
+                        "title": "Pop-Up CMD Window Tunnel (Remote Kernel + One-Way :send + Local CLI + AI Co-Pilot)",
+                        "text": "Approving opens a standalone terminal window tunnelled via key-only LAN SSH with :send <local> [remote] (Host -> Node ONLY; Node -> Host blocked), :kernel, :sudo, :shell, :local, :unity, :bc, :carrier, and :ai commands.",
                     },
                     {
                         "kind": "action_form",
@@ -861,6 +875,20 @@ def _build_node_warroom(
                             {"name": "ttl_minutes", "label": "Lease TTL (minutes, 1-60)", "type": "number", "default": 15},
                             {"name": "remote_cmd", "label": "Optional One-Shot Command (blank = Pop-Up CMD Window)", "type": "text", "placeholder": "Leave blank for interactive pop-up tunnel"},
                             {"name": "reason", "label": "Audit Justification", "type": "text", "default": f"War Room admin intervention on {node_id}"},
+                        ],
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": f"Send File -> {node_id} (Host -> Node Only)",
+                        "description": "Reuses the active BashCraft SSH tunnel when open (strictly one-way Host -> Node; Node -> Host forbidden).",
+                        "skill_id": "bashcraft_send_file",
+                        "submit_label": "Stage One-Way Transfer (Approval + pkexec)",
+                        "submit_tone": "cyan",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node", "type": "select", "default": node_id, "options_source": "$fleet_nodes"},
+                            {"name": "local_path", "label": "Local Host File or Folder Path", "type": "text", "placeholder": "~/Downloads/file.deb"},
+                            {"name": "remote_dest", "label": "Remote Destination Path on Node", "type": "text", "placeholder": "~/Downloads/"},
+                            {"name": "reason", "label": "Audit Justification", "type": "text", "default": f"One-way Host -> Node transfer to {node_id}"},
                         ],
                     },
                     {
