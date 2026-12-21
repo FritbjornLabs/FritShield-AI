@@ -235,20 +235,24 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
             sample = Path(td) / "agent_update.deb"
             sample.write_bytes(b"test-deb-payload")
 
-            # 1. Unity CLI `bashcraft send` stages approval card (Host -> Node only)
-            res = rt.cli_engine.execute(f"bashcraft send laptop-tier0-sandbox {sample} /tmp/agent_update.deb")
+            # 1. Unity CLI `bashcraft send` stages approval card (Host -> Node only, supports --resume)
+            res = rt.cli_engine.execute(f"bashcraft send laptop-tier0-sandbox {sample} /tmp/agent_update.deb --resume")
             self.assertTrue(res["ok"])
             self.assertEqual(res.get("intent"), "approval_required")
             apr = res["approval"]
             self.assertEqual(apr["skill_id"], "bashcraft_send_file")
             self.assertEqual(apr["params"]["local_path"], str(sample.resolve()))
             self.assertEqual(apr["params"]["remote_dest"], "/tmp/agent_update.deb")
+            self.assertTrue(apr["params"]["resume"])
+            self.assertIn("--resume", apr["command_preview"])
 
             decided = rt.executor.decide_approval(apr["approval_id"], approve=True)
             self.assertTrue(decided["ok"])
             payload = json.loads(decided["output"])
             self.assertEqual(payload["direction"], "host_to_node")
             self.assertTrue(payload["reuses_existing_ssh_tunnel"])
+            self.assertTrue(payload["resumable"])
+            self.assertIsNone(payload["timeout_sec"])
 
             # 2. Unity CLI blocks Node -> Host reverse commands
             for rev in ("bashcraft get laptop-tier0-sandbox /etc/passwd", "bashcraft pull laptop-tier0-sandbox /tmp/x", "bashcraft download laptop-tier0-sandbox /tmp/x"):

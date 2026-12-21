@@ -1235,7 +1235,7 @@ class UnityCLIEngine:
                 if len(args) < 3:
                     return {
                         "ok": False,
-                        "reply": "Usage: bashcraft send <node_id|session_id> <local_path> [remote_dest] [-r] [--user <usr>]",
+                        "reply": "Usage: bashcraft send <node_id|session_id> <local_path> [remote_dest] [-r] [--resume] [--user <usr>]",
                         "output": "",
                     }
                 target_tok = args[1]
@@ -1250,6 +1250,9 @@ class UnityCLIEngine:
                     tok = args[idx]
                     if tok in ("-r", "--recursive"):
                         params["recursive"] = True
+                        idx += 1
+                    elif tok in ("--resume", "--partial"):
+                        params["resume"] = True
                         idx += 1
                     elif tok in ("--to", "--dest") and idx + 1 < len(args):
                         params["remote_dest"] = args[idx + 1]
