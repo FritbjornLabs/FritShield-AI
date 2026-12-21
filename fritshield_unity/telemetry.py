@@ -332,25 +332,8 @@ def _probe_ollama_loopback(base_url: str = "http://127.0.0.1:11434") -> Dict[str
     return {"reachable": reachable, "models": models[:20], "running": running[:10]}
 
 
-def read_recent_journal_events(
-    units: List[str],
-    *,
-    limit: int = 25,
-    unit_filter: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """Read recent high-signal structured events from journald for FritShield services."""
-    if not shutil.which("journalctl"):
-        return []
-    target_units = [unit_filter] if unit_filter else units
-    if not target_units:
-        return []
-    cmd = ["journalctl", "-o", "json", "-n", str(max(10, min(limit * 3, 150))), "--no-pager"]
-    for u in target_units:
-        cmd.extend(["-u", u])
-    rc, out = _run_quick(cmd, timeout=3.0)
-    if rc != 0 or not out:
-        return []
-
+def _parse_journal_lines(out: str, *, default_unit: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Parse journalctl JSON lines into structured telemetry events."""
     events: List[Dict[str, Any]] = []
     for raw_line in out.splitlines():
         raw_line = raw_line.strip()
@@ -366,7 +349,14 @@ def read_recent_journal_events(
         low = msg.lower()
         if any(noise in low for noise in JOURNAL_NOISE_PATTERNS):
             continue
-        unit = str(obj.get("_SYSTEMD_UNIT") or obj.get("SYSLOG_IDENTIFIER") or "system")
+        sys_unit = str(obj.get("_SYSTEMD_UNIT") or "")
+        user_unit = str(obj.get("_SYSTEMD_USER_UNIT") or "")
+        if user_unit and user_unit != "init.scope":
+            unit = user_unit
+        elif default_unit and (not sys_unit or sys_unit.startswith("user@")):
+            unit = default_unit
+        else:
+            unit = sys_unit or str(obj.get("SYSLOG_IDENTIFIER") or "system")
         prio = str(obj.get("PRIORITY") or "6")
         sev = "info"
         if prio in ("0", "1", "2", "3") or any(w in low for w in ("error", "critical", "alert", "anomaly", "breach", "tamper", "failed")):
@@ -387,6 +377,46 @@ def read_recent_journal_events(
                 "message": msg[:260],
             }
         )
+    return events
+
+
+def read_recent_journal_events(
+    units: List[str],
+    *,
+    limit: int = 25,
+    unit_filter: Optional[str] = None,
+    user_units: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Read recent high-signal structured events from journald for FritShield services."""
+    if not shutil.which("journalctl"):
+        return []
+    user_unit_list = list(user_units or [])
+    if unit_filter:
+        target_sys = [unit_filter] if unit_filter in units or not user_unit_list or unit_filter not in user_unit_list else []
+        target_user = [unit_filter] if unit_filter in user_unit_list else []
+    else:
+        target_sys = list(units)
+        target_user = user_unit_list
+    if not target_sys and not target_user:
+        return []
+
+    n_lines = str(max(10, min(limit * 3, 150)))
+    events: List[Dict[str, Any]] = []
+    if target_sys:
+        cmd = ["journalctl", "-o", "json", "-n", n_lines, "--no-pager"]
+        for u in target_sys:
+            cmd.extend(["-u", u])
+        rc, out = _run_quick(cmd, timeout=3.0)
+        if rc == 0 and out:
+            events.extend(_parse_journal_lines(out))
+    if target_user:
+        for u in target_user:
+            cmd = ["journalctl", "--user", "-o", "json", "-n", n_lines, "--no-pager", "-u", u]
+            rc, out = _run_quick(cmd, timeout=3.0)
+            if rc == 0 and out:
+                events.extend(_parse_journal_lines(out, default_unit=u))
+
+    events.sort(key=lambda e: e["ts"])
     return list(reversed(events[-max(1, min(limit, 80)) :]))
 
 
@@ -493,6 +523,9 @@ class UnityTelemetryCollector:
     def _role_units(self) -> List[str]:
         return list(ALLOWED_RESTART_SERVICES_HOST if self.role == "host" else ALLOWED_RESTART_SERVICES_NODE)
 
+    def _role_user_units(self) -> List[str]:
+        return ["website-sentinel.service"] if self.role == "host" else []
+
     def sample_once(self, *, include_slow: bool = False) -> Dict[str, Any]:
         now = time.time()
         dt = max(0.25, now - self._prev_ts)
@@ -538,7 +571,7 @@ class UnityTelemetryCollector:
             self._cached_services = _read_systemd_services(units)
             self._cached_failed_units = _read_failed_units()
             self._cached_procs = _read_top_processes(8)
-            self._cached_journal = read_recent_journal_events(units, limit=25)
+            self._cached_journal = read_recent_journal_events(units, limit=25, user_units=self._role_user_units())
             self._slow_cache_ts = now
 
         if include_slow or (now - self._ollama_cache_ts) >= 30.0:
@@ -630,7 +663,8 @@ class UnityTelemetryCollector:
 
     def get_journal(self, *, unit: Optional[str] = None, limit: int = 25) -> List[Dict[str, Any]]:
         units = self._role_units()
+        user_units = self._role_user_units()
         if unit:
             clean = unit if unit.endswith(".service") else f"{unit}.service"
-            return read_recent_journal_events(units, limit=limit, unit_filter=clean)
-        return read_recent_journal_events(units, limit=limit)
+            return read_recent_journal_events(units, limit=limit, unit_filter=clean, user_units=user_units)
+        return read_recent_journal_events(units, limit=limit, user_units=user_units)
