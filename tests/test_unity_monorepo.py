@@ -12,7 +12,11 @@ import unittest
 from pathlib import Path
 
 from deb_builder.build_debs import build_all
-from fritshield_unity.hud_server import UnityRuntime, create_unity_server
+from fritshield_unity.hud_server import (
+    UnityRuntime,
+    create_legacy_redirect_server,
+    create_unity_server,
+)
 from updater.suite_updater import ensure_unity_coinstall_upgrade
 
 
@@ -284,6 +288,207 @@ class TestUnityMonorepo(unittest.TestCase):
         rev_cli = rt_rev.cli_engine.execute("fleet revoke laptop-02")
         self.assertTrue(rev_cli["ok"])
         self.assertEqual(rev_cli["intent"], "approval_required")
+
+    def test_drag_and_drop_transfer_box_and_legacy_hud_redirect(self) -> None:
+        from urllib.parse import quote
+        from fritshield_unity.genui_engine import (
+            DEFAULT_GENUI_PRESETS,
+            refine_blueprint_conversationally,
+            synthesize_genui_blueprint,
+        )
+
+        rt_host = UnityRuntime(role="host", state_dir=self.root / "unity_drop_host", sandbox_mode=True)
+        rt_node = UnityRuntime(role="node", state_dir=self.root / "unity_drop_node", sandbox_mode=True)
+
+        # 1. GenUI file_drop primitive renders on Host and is stripped on Node
+        host_allowed = {s["id"] for s in rt_host.executor.list_skills()}
+        node_allowed = {s["id"] for s in rt_node.executor.list_skills()}
+        refined_host = refine_blueprint_conversationally(
+            DEFAULT_GENUI_PRESETS["command_center"],
+            "add a drag and drop file transfer box",
+            role="host",
+            allowed_skill_ids=host_allowed,
+        )
+        self.assertIsNotNone(refined_host)
+        self.assertIn('"kind": "file_drop"', json.dumps(refined_host))
+
+        gen_drop = synthesize_genui_blueprint(
+            "open drag and drop file transfer",
+            role="host",
+            fleet_snapshot=rt_host.hive_bus.get_fleet_snapshot(),
+            skills=rt_host.executor.list_skills(),
+        )
+        self.assertIn('"kind": "file_drop"', json.dumps(gen_drop))
+
+        refined_node = refine_blueprint_conversationally(
+            DEFAULT_GENUI_PRESETS["minimal_tier0"],
+            "add a drag and drop file transfer box",
+            role="node",
+            allowed_skill_ids=node_allowed,
+        )
+        self.assertIsNone(refined_node)
+
+        # 2. HTTP drag-and-drop resolve-drop (zero-copy file://) & streaming stage endpoints + Pull-Only gates
+        sample_file = self.root / "report notes.txt"
+        sample_file.write_text("hello workstation\n", encoding="utf-8")
+        forbidden_file = self.root / "release.sh"
+        forbidden_file.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt_host)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+
+        node_srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt_node)
+        node_port = node_srv.server_address[1]
+        nt = threading.Thread(target=node_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        nt.start()
+
+        unity_target = f"http://127.0.0.1:{port}/"
+        redir_srv = create_legacy_redirect_server(host="127.0.0.1", port=0, target_url=unity_target)
+        redir_port = redir_srv.server_address[1]
+        rt_thread = threading.Thread(target=redir_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        rt_thread.start()
+
+        try:
+            # 2a. Zero-copy file:// URI resolution
+            file_uri = f"file://{quote(str(sample_file))}"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/v1/transfer/resolve-drop",
+                body=json.dumps({"uris": [file_uri]}),
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Content-Type": "application/json",
+                    "X-Unity-Token": rt_host.token,
+                },
+            )
+            resp = conn.getresponse()
+            res_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(res_data["ok"])
+            self.assertEqual(res_data["mode"], "direct_local_path")
+            self.assertEqual(res_data["local_path"], str(sample_file.resolve()))
+            conn.close()
+
+            # 2b. Pull-Only security boundary blocks protected release/key files on drop
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/v1/transfer/resolve-drop",
+                body=json.dumps({"paths": [str(forbidden_file)]}),
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Content-Type": "application/json",
+                    "X-Unity-Token": rt_host.token,
+                },
+            )
+            resp = conn.getresponse()
+            blk_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 400)
+            self.assertFalse(blk_data["ok"])
+            conn.close()
+
+            # 2c. Browser binary stream staging (single file & blocked traversal/release.sh)
+            payload_bytes = b"streamed-archive-bytes-12345"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/v1/transfer/stage",
+                body=payload_bytes,
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(payload_bytes)),
+                    "X-Unity-Token": rt_host.token,
+                    "X-Drop-Batch": "a1b2c3d4e5f60718",
+                    "X-Drop-Filename": quote("driver pack.tar.gz"),
+                },
+            )
+            resp = conn.getresponse()
+            st_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200, st_data)
+            self.assertTrue(st_data["ok"])
+            staged_path = Path(st_data["local_path"])
+            self.assertEqual(staged_path.name, "driver pack.tar.gz")
+            self.assertEqual(staged_path.read_bytes(), payload_bytes)
+            conn.close()
+
+            # Staged file feeds cleanly into bashcraft_send_file 1-click Approval Card
+            apr_res = rt_host.executor.request_skill(
+                "bashcraft_send_file",
+                {"node_id": "laptop-tier0-sandbox", "local_path": str(staged_path)},
+            )
+            self.assertEqual(apr_res["status"], "approval_required")
+
+            # Node package strictly rejects drag-and-drop transfer staging
+            conn = http.client.HTTPConnection("127.0.0.1", node_port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/v1/transfer/stage",
+                body=b"nope",
+                headers={
+                    "Host": f"127.0.0.1:{node_port}",
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": "4",
+                    "X-Unity-Token": rt_node.token,
+                    "X-Drop-Filename": "test.txt",
+                },
+            )
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 400)
+            conn.close()
+
+            # 3. Fallback legacy redirect server (:8787 -> Unity HUD :8797)
+            rconn = http.client.HTTPConnection("127.0.0.1", redir_port, timeout=5)
+            rconn.request("GET", "/", headers={"Host": f"127.0.0.1:{redir_port}"})
+            rresp = rconn.getresponse()
+            rbody = rresp.read().decode("utf-8")
+            self.assertEqual(rresp.status, 302)
+            self.assertEqual(rresp.getheader("Location"), unity_target)
+            self.assertIn(unity_target, rbody)
+            rconn.close()
+
+            # Invalid Host header is rejected on redirect listener
+            bad_conn = http.client.HTTPConnection("127.0.0.1", redir_port, timeout=5)
+            bad_conn.request("GET", "/", headers={"Host": "evil.example.com"})
+            bad_resp = bad_conn.getresponse()
+            _ = bad_resp.read()
+            self.assertEqual(bad_resp.status, 403)
+            bad_conn.close()
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            node_srv.shutdown()
+            node_srv.server_close()
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. install-unity-hud.sh redirects legacy ~/.local/share/applications/sentinel-console.desktop
+        repo_root = Path(__file__).resolve().parent.parent
+        fake_home = self.root / "redir_home"
+        fake_apps = fake_home / ".local" / "share" / "applications"
+        fake_apps.mkdir(parents=True)
+        legacy_app_menu = fake_apps / "sentinel-console.desktop"
+        legacy_app_menu.write_text("[Desktop Entry]\nName=Sentinel Console\nExec=/old/launch-console.sh\n", encoding="utf-8")
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["XDG_DATA_HOME"] = str(fake_home / ".local" / "share")
+        env["UNITY_DESKTOP_DIR"] = str(fake_home / "Desktop")
+        env["XDG_RUNTIME_DIR"] = str(self.root / "no_rt")
+        proc = subprocess.run(
+            ["bash", str(repo_root / "scripts" / "install-unity-hud.sh"), "--role", "host"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        upgraded_entry = legacy_app_menu.read_text(encoding="utf-8")
+        self.assertIn("fritshield-unity-ui", upgraded_entry)
+        self.assertIn("NoDisplay=true", upgraded_entry)
 
 
 if __name__ == "__main__":

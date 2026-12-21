@@ -622,3 +622,60 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
   color: var(--emerald);
   word-break: break-word;
 }
+
+/* Host -> Node Drag & Drop File Transfer Box */
+.file-drop-card {
+  background: rgba(9, 17, 30, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.75rem;
+}
+.file-drop-zone {
+  border: 1.5px dashed rgba(34, 211, 238, 0.45);
+  border-radius: 9px;
+  background: rgba(5, 11, 20, 0.75);
+  padding: 0.9rem 0.75rem;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+  outline: none;
+}
+.file-drop-zone:hover,
+.file-drop-zone:focus-visible,
+.file-drop-zone.drag-over {
+  border-color: var(--emerald);
+  background: rgba(52, 211, 153, 0.1);
+}
+.file-drop-zone.drag-over {
+  transform: scale(1.008);
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.2);
+}
+.file-drop-icon {
+  font-size: 1.45rem;
+  line-height: 1;
+  color: var(--cyan);
+  margin-bottom: 0.25rem;
+}
+.file-drop-headline {
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--text);
+}
+.drop-status {
+  margin-top: 0.45rem;
+  padding: 0.38rem 0.55rem;
+  border-radius: 6px;
+  font-size: 0.76rem;
+  word-break: break-all;
+}
+.drop-status-ok {
+  background: rgba(52, 211, 153, 0.11);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: var(--emerald);
+}
+.drop-status-err {
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  color: var(--red);
+}
+

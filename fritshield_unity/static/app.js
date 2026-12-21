@@ -10,6 +10,78 @@
   let cliSuggestIdx = -1;
   let suggestDebounce = null;
   let skillSearchQuery = "";
+  const dropDrafts = new Map(); // Persistent per-dropzone state across state refreshes
+
+  function formatBytes(bytes) {
+    const b = Number(bytes) || 0;
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function randomHexId(len = 16) {
+    const arr = new Uint8Array(Math.ceil(len / 2));
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(arr);
+    } else {
+      for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("").slice(0, len);
+  }
+
+  async function collectDroppedEntryFiles(entry, prefix = "") {
+    if (!entry) return [];
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      return [{ file, relPath: prefix ? `${prefix}/${file.name}` : file.name }];
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const allEntries = [];
+      while (true) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch || !batch.length) break;
+        allEntries.push(...batch);
+      }
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const out = [];
+      for (const child of allEntries) {
+        const sub = await collectDroppedEntryFiles(child, nextPrefix);
+        out.push(...sub);
+      }
+      return out;
+    }
+    return [];
+  }
+
+  async function uploadBrowserDropFiles(fileItems, onProgress) {
+    const batchId = randomHexId(16);
+    let lastRes = null;
+    for (let i = 0; i < fileItems.length; i++) {
+      const { file, relPath } = fileItems[i];
+      if (onProgress) onProgress(`Staging ${i + 1}/${fileItems.length}: ${relPath || file.name} (${formatBytes(file.size)})...`);
+      const res = await fetch("/api/v1/transfer/stage", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Unity-Token": token,
+          "X-Drop-Batch": batchId,
+          "X-Drop-Filename": encodeURIComponent(file.name),
+          "X-Drop-Relpath": encodeURIComponent(relPath || file.name),
+        },
+        body: file,
+      });
+      if (res.status === 401) {
+        window.location.reload();
+        return { ok: false, error: "Session token refreshed; reloading HUD..." };
+      }
+      const data = await res.json();
+      if (!data.ok) return data;
+      lastRes = data;
+    }
+    return lastRes || { ok: false, error: "No files found to stage." };
+  }
 
   const TONE_COLORS = {
     emerald: "#34d399",
@@ -285,6 +357,11 @@
   function getDynamicOptions(source, state) {
     if (source === "$fleet_nodes") {
       return (state.fleet?.nodes || []).map((n) => ({ value: n.node_id, label: `${n.node_id} (Tier ${n.hardware_tier})` }));
+    }
+    if (source === "$ssh_fleet_nodes") {
+      return (state.fleet?.nodes || [])
+        .filter((n) => String(n.kind || "node") !== "mobile")
+        .map((n) => ({ value: n.node_id, label: `${n.node_id}${n.peer_ip ? ` (${n.peer_ip})` : ` (Tier ${n.hardware_tier})`}` }));
     }
     if (source === "$fleet_nodes_with_all") {
       return [{ value: "*", label: "ALL NODES (BROADCAST)" }].concat(
@@ -608,6 +685,67 @@
             <button class="btn btn-${esc(comp.submit_tone || "emerald")} btn-sm" type="submit">${esc(comp.submit_label || "Execute")}</button>
           </div>
         </form>`;
+    }
+
+    if (comp.kind === "file_drop") {
+      if (state.role !== "host") return "";
+      const sshNodes = getDynamicOptions("$ssh_fleet_nodes", state);
+      const draftKey = comp._draftKey || uidPrefix;
+      const draft = dropDrafts.get(draftKey) || {};
+      const selNode = draft.node_id || comp.default_node || (sshNodes[0]?.value || "");
+      const localPath = draft.local_path ?? "";
+      const remoteDest = draft.remote_dest ?? comp.default_remote_dest ?? "";
+      const resume = draft.resume !== undefined ? Boolean(draft.resume) : Boolean(comp.default_resume ?? true);
+      const statusHtml = draft.error
+        ? `<div class="drop-status drop-status-err">${esc(draft.error)}</div>`
+        : draft.display_name
+        ? `<div class="drop-status drop-status-ok">Ready: <strong>${esc(draft.display_name)}</strong> (${esc(formatBytes(draft.size_bytes || 0))}) &rarr; <code>${esc(localPath)}</code></div>`
+        : `<div class="drop-status muted">Tip: Drag from Files/Desktop (0-copy local path when available) or click Browse Files.</div>`;
+      const nodeOptions = sshNodes.length
+        ? sshNodes.map((o) => `<option value="${esc(o.value)}" ${String(selNode) === String(o.value) ? "selected" : ""}>${esc(o.label)}</option>`).join("")
+        : `<option value="">No SSH-capable workstation nodes paired yet</option>`;
+
+      return `
+        <div class="file-drop-card" data-file-drop-card="${esc(draftKey)}" data-drop-skill="${esc(comp.skill_id || "bashcraft_send_file")}">
+          ${comp.title ? `<div class="g-form-title">${esc(comp.title)}</div>` : ""}
+          ${comp.description ? `<div class="muted" style="margin-bottom:0.45rem;">${esc(comp.description)}</div>` : ""}
+          <div class="file-drop-zone" data-drop-zone="${esc(draftKey)}" tabindex="0" role="button" aria-label="Drag and drop files or folders here, or click to browse">
+            <div class="file-drop-icon">&#8682;</div>
+            <div class="file-drop-headline">Drag &amp; Drop File or Folder Here</div>
+            <div class="muted" style="font-size:0.76rem;">One-way Host &rarr; Node SSH transfer &bull; Click to browse files or paste a local path below</div>
+            <div class="btn-row" style="justify-content:center;margin-top:0.45rem;">
+              <button class="btn btn-cyan btn-xs" data-drop-browse-files="${esc(draftKey)}" type="button">Browse Files</button>
+              <button class="btn btn-ghost btn-xs" data-drop-browse-dir="${esc(draftKey)}" type="button">Browse Folder</button>
+              ${localPath ? `<button class="btn btn-ghost btn-xs" data-drop-clear="${esc(draftKey)}" type="button">Clear</button>` : ""}
+            </div>
+            <input type="file" class="hidden" data-drop-file-input="${esc(draftKey)}" multiple>
+            <input type="file" class="hidden" data-drop-dir-input="${esc(draftKey)}" webkitdirectory directory multiple>
+          </div>
+          ${statusHtml}
+          <div class="g-form-fields" style="margin-top:0.5rem;">
+            <label class="g-field">
+              <span>Target SSH Workstation Node</span>
+              <select data-drop-field="node_id">
+                ${nodeOptions}
+              </select>
+            </label>
+            <label class="g-field">
+              <span>Local Host Path (auto-filled on drop, or paste any multi-GB backup path)</span>
+              <input type="text" data-drop-field="local_path" value="${esc(localPath)}" placeholder="~/Downloads/archive.tar.zst">
+            </label>
+            <label class="g-field">
+              <span>Remote Destination on Node (blank = remote home ~)</span>
+              <input type="text" data-drop-field="remote_dest" value="${esc(remoteDest)}" placeholder="~/Downloads/">
+            </label>
+            <label class="g-field" style="flex-direction:row;align-items:center;gap:0.45rem;">
+              <input type="checkbox" data-drop-field="resume" ${resume ? "checked" : ""}>
+              <span>Resumable multi-GB transfer (<code>rsync --partial</code>, no wall-clock timeout)</span>
+            </label>
+          </div>
+          <div class="btn-row" style="margin-top:0.5rem;">
+            <button class="btn btn-${esc(comp.submit_tone || "cyan")} btn-sm" data-drop-submit="${esc(draftKey)}" type="button" ${!sshNodes.length ? "disabled" : ""}>${esc(comp.submit_label || "Stage Host -> Node Transfer (Approval + pkexec)")}</button>
+          </div>
+        </div>`;
     }
 
     if (comp.kind === "data_table") {
@@ -1039,7 +1177,22 @@
       const pairControl = isHost
         ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-cyan btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}' type="button">Pair MobileMan Phone</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button><button class="btn btn-ghost btn-sm" data-switch-preset="bashcraft_ops" type="button">BashCraft Cockpit</button></div>`
         : `<div class="inline-form"><input id="node-pair-input" placeholder="FRIT-XXXX-XXXX-XXXX"><button class="btn btn-emerald btn-sm" id="btn-node-pair" type="button">Pair With Host</button></div>`;
-      return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
+      const inlineDropBox = isHost
+        ? `<div style="margin-top:0.75rem;padding-top:0.65rem;border-top:1px solid var(--border);">${renderComponent(
+            {
+              kind: "file_drop",
+              _draftKey: "fleet-map-drop",
+              title: "Quick Drag & Drop File Transfer (Host -> Workstation)",
+              description: "Drop a file or folder here to stage a one-way BashCraft SSH transfer to a paired workstation.",
+              skill_id: "bashcraft_send_file",
+              submit_label: "Stage File Transfer (Approval + pkexec)",
+              submit_tone: "cyan",
+            },
+            state,
+            "fleet-map-drop"
+          )}</div>`
+        : "";
+      return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}${inlineDropBox}`;
     }
     if (w.type === "service_matrix") {
       const svcs = state.telemetry?.services || [];
@@ -1152,6 +1305,7 @@
       .join("");
 
     // Bind GenUI v2 interactive events
+    bindFileDropCards(grid);
     grid.querySelectorAll("[data-gen-action]").forEach((btn) => {
       btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
     });
@@ -1313,6 +1467,211 @@
       const params = { node_id: nid, ttl_minutes: 15, reason: `C2 Console pop-up BashCraft tunnel to ${nid}` };
       if (nodeObj?.peer_ip) params.host_target = nodeObj.peer_ip;
       runSkill("bashcraft_remote_terminal", params);
+    });
+  }
+
+  function bindFileDropCards(root) {
+    root.querySelectorAll("[data-file-drop-card]").forEach((card) => {
+      const key = card.dataset.fileDropCard;
+      const skillId = card.dataset.dropSkill || "bashcraft_send_file";
+      const zone = card.querySelector(`[data-drop-zone="${key}"]`);
+      const fileInput = card.querySelector(`[data-drop-file-input="${key}"]`);
+      const dirInput = card.querySelector(`[data-drop-dir-input="${key}"]`);
+      const statusEl = card.querySelector(".drop-status");
+
+      const syncDraftFromDom = () => {
+        const prev = dropDrafts.get(key) || {};
+        const nodeEl = card.querySelector('[data-drop-field="node_id"]');
+        const pathEl = card.querySelector('[data-drop-field="local_path"]');
+        const destEl = card.querySelector('[data-drop-field="remote_dest"]');
+        const resEl = card.querySelector('[data-drop-field="resume"]');
+        const next = {
+          ...prev,
+          node_id: nodeEl ? nodeEl.value : prev.node_id,
+          local_path: pathEl ? pathEl.value : prev.local_path,
+          remote_dest: destEl ? destEl.value : prev.remote_dest,
+          resume: resEl ? resEl.checked : prev.resume,
+        };
+        dropDrafts.set(key, next);
+        return next;
+      };
+
+      card.querySelectorAll("[data-drop-field]").forEach((el) => {
+        el.addEventListener("change", syncDraftFromDom);
+        el.addEventListener("input", syncDraftFromDom);
+      });
+
+      const setStatus = (msg, isErr = false) => {
+        if (!statusEl) return;
+        statusEl.className = `drop-status ${isErr ? "drop-status-err" : "drop-status-ok"}`;
+        statusEl.textContent = msg;
+      };
+
+      const applyResolvedDrop = (res) => {
+        const cur = syncDraftFromDom();
+        if (!res || !res.ok) {
+          const errMsg = res?.error || "Could not stage dropped file.";
+          dropDrafts.set(key, { ...cur, error: errMsg });
+          setStatus(errMsg, true);
+          return;
+        }
+        const pathEl = card.querySelector('[data-drop-field="local_path"]');
+        if (pathEl) pathEl.value = res.local_path || "";
+        dropDrafts.set(key, {
+          ...cur,
+          local_path: res.local_path || "",
+          display_name: res.display_name || "",
+          size_bytes: res.size_bytes || 0,
+          error: "",
+        });
+        setStatus(`Ready: ${res.display_name} (${formatBytes(res.size_bytes || 0)}) -> ${res.local_path}`, false);
+      };
+
+      card.querySelector(`[data-drop-browse-files="${key}"]`)?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        fileInput?.click();
+      });
+      card.querySelector(`[data-drop-browse-dir="${key}"]`)?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dirInput?.click();
+      });
+      card.querySelector(`[data-drop-clear="${key}"]`)?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const cur = syncDraftFromDom();
+        dropDrafts.set(key, { node_id: cur.node_id, remote_dest: cur.remote_dest, resume: cur.resume });
+        if (currentState) renderGenUI(currentState);
+      });
+
+      zone?.addEventListener("click", (e) => {
+        if (e.target.closest("button") || e.target.closest("input")) return;
+        fileInput?.click();
+      });
+      zone?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          fileInput?.click();
+        }
+      });
+
+      const handleInputPick = async (inp) => {
+        const files = Array.from(inp.files || []);
+        if (!files.length) return;
+        const items = files.map((f) => ({ file: f, relPath: f.webkitRelativePath || f.name }));
+        inp.value = "";
+        try {
+          const res = await uploadBrowserDropFiles(items, (msg) => setStatus(msg, false));
+          applyResolvedDrop(res);
+        } catch (err) {
+          applyResolvedDrop({ ok: false, error: `Drop staging failed: ${err.message || err}` });
+        }
+      };
+      fileInput?.addEventListener("change", () => handleInputPick(fileInput));
+      dirInput?.addEventListener("change", () => handleInputPick(dirInput));
+
+      ["dragenter", "dragover"].forEach((evName) => {
+        zone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          zone.classList.add("drag-over");
+        });
+      });
+      ["dragleave", "dragend"].forEach((evName) => {
+        zone?.addEventListener(evName, (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          zone.classList.remove("drag-over");
+        });
+      });
+      zone?.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        zone.classList.remove("drag-over");
+        const dt = e.dataTransfer;
+        if (!dt) return;
+
+        // 1. Zero-copy fast path if desktop file manager exposes local file:// URIs
+        const rawUriList = dt.getData("text/uri-list") || "";
+        const rawPlain = dt.getData("text/plain") || "";
+        const uris = rawUriList
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith("#") && l.startsWith("file://"));
+        const plainPaths = !uris.length
+          ? rawPlain
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter((l) => l.startsWith("file://") || l.startsWith("/") || l.startsWith("~/"))
+          : [];
+        if (uris.length || plainPaths.length) {
+          setStatus("Resolving local Host path...", false);
+          const resolved = await apiPost("/api/v1/transfer/resolve-drop", {
+            uris: uris.concat(plainPaths.filter((p) => p.startsWith("file://"))),
+            paths: plainPaths.filter((p) => !p.startsWith("file://")),
+          });
+          if (resolved && resolved.ok) {
+            applyResolvedDrop(resolved);
+            return;
+          }
+          // Fall through to File/DirectoryEntry streaming if URI resolution wasn't applicable
+          if (!dt.files?.length && !dt.items?.length) {
+            applyResolvedDrop(resolved);
+            return;
+          }
+        }
+
+        // 2. Directory / multi-file streaming fallback via webkitGetAsEntry or dt.files
+        try {
+          const collected = [];
+          const dtItems = Array.from(dt.items || []);
+          const entries = dtItems
+            .filter((it) => it.kind === "file" && typeof it.webkitGetAsEntry === "function")
+            .map((it) => it.webkitGetAsEntry())
+            .filter(Boolean);
+          if (entries.length) {
+            for (const ent of entries) {
+              const sub = await collectDroppedEntryFiles(ent, "");
+              collected.push(...sub);
+            }
+          } else {
+            for (const f of Array.from(dt.files || [])) {
+              collected.push({ file: f, relPath: f.webkitRelativePath || f.name });
+            }
+          }
+          if (!collected.length) {
+            applyResolvedDrop({ ok: false, error: "No readable local file or folder found in drop." });
+            return;
+          }
+          const res = await uploadBrowserDropFiles(collected, (msg) => setStatus(msg, false));
+          applyResolvedDrop(res);
+        } catch (err) {
+          applyResolvedDrop({ ok: false, error: `Drop failed: ${err.message || err}` });
+        }
+      });
+
+      card.querySelector(`[data-drop-submit="${key}"]`)?.addEventListener("click", async () => {
+        const draft = syncDraftFromDom();
+        const nid = (draft.node_id || "").trim();
+        const lp = (draft.local_path || "").trim();
+        if (!nid) {
+          setStatus("Select a paired SSH workstation node first.", true);
+          return;
+        }
+        if (!lp) {
+          setStatus("Drop a file/folder or enter a local Host path first.", true);
+          return;
+        }
+        const nodeObj = (currentState?.fleet?.nodes || []).find((n) => n.node_id === nid);
+        const params = {
+          node_id: nid,
+          local_path: lp,
+          resume: Boolean(draft.resume),
+          reason: `HUD drag-and-drop Host -> Node transfer to ${nid}`,
+        };
+        if ((draft.remote_dest || "").trim()) params.remote_dest = draft.remote_dest.trim();
+        if (nodeObj?.peer_ip) params.host_target = nodeObj.peer_ip;
+        await runSkill(skillId, params);
+        document.getElementById("approvals-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      });
     });
   }
 

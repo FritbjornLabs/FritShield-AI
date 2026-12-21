@@ -18,6 +18,7 @@ Primitives (100% declarative JSON, zero raw HTML/JS injection, CSP-safe):
 - `tabs`        : Multi-tabbed panels containing nested safe components
 - `log_stream`  : Live tail of SHA-256 audit entries, fleet messages, or stage/CLI transcripts
 - `cli_snippet` : Embedded quick-run CLI commands inside any generated workspace card
+- `file_drop`   : Drag-and-drop Host -> Node one-way file/folder transfer box (SSH-capable nodes only)
 
 Every interactive control still routes strictly through `SkillExecutor` allowlists,
 role isolation (Host vs Node), Pull-Only enforcement, and 1-click HUD Approval Cards.
@@ -76,6 +77,7 @@ ALLOWED_COMPONENT_KINDS: Set[str] = {
     "tabs",
     "log_stream",
     "cli_snippet",
+    "file_drop",
 }
 
 ALLOWED_TONES: Set[str] = {"emerald", "cyan", "gold", "red", "muted", "primary"}
@@ -83,6 +85,7 @@ ALLOWED_CHART_TYPES: Set[str] = {"bar", "horizontal_bar", "donut", "sparkline"}
 ALLOWED_FIELD_TYPES: Set[str] = {"text", "number", "select", "checkbox"}
 ALLOWED_OPTION_SOURCES: Set[str] = {
     "$fleet_nodes",
+    "$ssh_fleet_nodes",
     "$fleet_nodes_with_all",
     "$allowed_services",
     "$allowed_scan_roots",
@@ -216,7 +219,7 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
                         "submit_label": "Stage Pop-Up Tunnel (Approval + pkexec)",
                         "submit_tone": "emerald",
                         "fields": [
-                            {"name": "node_id", "label": "Target Paired Node", "type": "select", "options_source": "$fleet_nodes"},
+                            {"name": "node_id", "label": "Target Paired Node", "type": "select", "options_source": "$ssh_fleet_nodes"},
                             {"name": "ssh_user", "label": "Remote SSH User (auto-inferred if blank)", "type": "text", "placeholder": "e.g. aaron"},
                             {"name": "host_target", "label": "LAN IP / .local (auto-resolved if blank)", "type": "text", "placeholder": "auto from Hive peer_ip"},
                             {"name": "ttl_minutes", "label": "Lease TTL (minutes, 1-60)", "type": "number", "default": 15},
@@ -249,19 +252,12 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
                         ],
                     },
                     {
-                        "kind": "action_form",
-                        "title": "Send File / Backup Archive to Node (One-Way Host -> Node Only)",
-                        "description": "Reuses the active BashCraft SSH ControlMaster tunnel with no wall-clock timeout so multi-GB backups transfer until completion. Node -> Host downloads/pulls are strictly forbidden.",
+                        "kind": "file_drop",
+                        "title": "Drag & Drop File / Folder Transfer (One-Way Host -> Node Only)",
+                        "description": "Drop files or folders here (or click Browse) to send to an SSH-paired workstation over BashCraft with resumable rsync. Mobile PWA companions and reverse Node -> Host pulls are excluded.",
                         "skill_id": "bashcraft_send_file",
                         "submit_label": "Stage Host -> Node Transfer (Approval + pkexec)",
                         "submit_tone": "cyan",
-                        "fields": [
-                            {"name": "node_id", "label": "Target Paired Node", "type": "select", "options_source": "$fleet_nodes"},
-                            {"name": "local_path", "label": "Local Host File, Folder, or Backup Archive", "type": "text", "placeholder": "~/Backups/drive_backup.zip"},
-                            {"name": "remote_dest", "label": "Remote Destination Path (blank = remote home)", "type": "text", "placeholder": "~/backups/"},
-                            {"name": "resume", "label": "Resumable multi-GB backup mode (rsync --partial)", "type": "checkbox", "default": True},
-                            {"name": "reason", "label": "Audit Justification", "type": "text", "default": "One-way Host -> Node file transfer via BashCraft tunnel"},
-                        ],
                     },
                     {
                         "kind": "cli_snippet",
@@ -639,6 +635,26 @@ def _validate_component(
             "commands": cmds,
         }
 
+    if kind == "file_drop":
+        submit_skill = _safe_str(raw.get("skill_id") or "bashcraft_send_file", 64)
+        if allowed_skill_ids is not None and submit_skill not in allowed_skill_ids:
+            return None
+        return {
+            "kind": "file_drop",
+            "title": _safe_str(raw.get("title") or "Drag & Drop Host -> Node File Transfer", 80),
+            "description": _safe_str(
+                raw.get("description")
+                or "Drop local files/folders here or browse to stage an approved one-way BashCraft SSH transfer.",
+                220,
+            ),
+            "skill_id": submit_skill,
+            "default_node": _safe_str(raw.get("default_node"), 64),
+            "default_remote_dest": _safe_str(raw.get("default_remote_dest"), 120),
+            "default_resume": bool(raw.get("default_resume", True)),
+            "submit_label": _safe_str(raw.get("submit_label") or "Stage Host -> Node Transfer (Approval + pkexec)", 60),
+            "submit_tone": _safe_tone(raw.get("submit_tone"), "cyan"),
+        }
+
     if kind == "tabs":
         tabs = []
         for idx, t in enumerate((raw.get("tabs") or [])[:5], start=1):
@@ -870,7 +886,7 @@ def _build_node_warroom(
                         "submit_label": "Stage Pop-Up Tunnel (Approval + pkexec)",
                         "submit_tone": "emerald",
                         "fields": [
-                            {"name": "node_id", "label": "Target Node", "type": "select", "default": node_id, "options_source": "$fleet_nodes"},
+                            {"name": "node_id", "label": "Target Node", "type": "select", "default": node_id, "options_source": "$ssh_fleet_nodes"},
                             {"name": "ssh_user", "label": "Remote SSH Username", "type": "text", "default": ssh_user, "placeholder": "e.g. aaron"},
                             {"name": "host_target", "label": "LAN IP / .local Target", "type": "text", "default": peer_ip, "placeholder": f"{node_id}.local"},
                             {"name": "ttl_minutes", "label": "Lease TTL (minutes, 1-60)", "type": "number", "default": 15},
@@ -879,19 +895,13 @@ def _build_node_warroom(
                         ],
                     },
                     {
-                        "kind": "action_form",
-                        "title": f"Send File / Backup -> {node_id} (Host -> Node Only)",
-                        "description": "Reuses the active BashCraft SSH tunnel with no wall-clock timeout for multi-GB backups (strictly one-way Host -> Node; Node -> Host forbidden).",
+                        "kind": "file_drop",
+                        "title": f"Drag & Drop File / Backup -> {node_id} (Host -> Node Only)",
+                        "description": "Drop files or folders here (or paste a multi-GB archive path) to transfer over the active BashCraft SSH tunnel with resumable rsync.",
                         "skill_id": "bashcraft_send_file",
+                        "default_node": node_id,
                         "submit_label": "Stage One-Way Transfer (Approval + pkexec)",
                         "submit_tone": "cyan",
-                        "fields": [
-                            {"name": "node_id", "label": "Target Node", "type": "select", "default": node_id, "options_source": "$fleet_nodes"},
-                            {"name": "local_path", "label": "Local Host File, Folder, or Backup Archive", "type": "text", "placeholder": "~/Backups/drive_backup.zip"},
-                            {"name": "remote_dest", "label": "Remote Destination Path on Node", "type": "text", "placeholder": "~/backups/"},
-                            {"name": "resume", "label": "Resumable multi-GB backup mode (rsync --partial)", "type": "checkbox", "default": True},
-                            {"name": "reason", "label": "Audit Justification", "type": "text", "default": f"One-way Host -> Node transfer to {node_id}"},
-                        ],
                     },
                     {
                         "kind": "cli_snippet",
@@ -1015,8 +1025,23 @@ def synthesize_genui_blueprint(
             raw = _build_node_warroom(nid, role, fleet_nodes, remote_sessions=remote_sessions)
             return validate_genui_blueprint(raw, allowed_skill_ids=allowed_ids)
 
-    # 1b. BashCraft & Remote Admin Tunnel Cockpit
-    if is_host and any(tok in low for tok in ("bashcraft", "remote tunnel", "remote admin", "ssh tunnel", "pop-up tunnel", "popup tunnel")):
+    # 1b. BashCraft & Remote Admin Tunnel / Drag-and-Drop File Transfer Cockpit
+    if is_host and any(
+        tok in low
+        for tok in (
+            "bashcraft",
+            "remote tunnel",
+            "remote admin",
+            "ssh tunnel",
+            "pop-up tunnel",
+            "popup tunnel",
+            "drag and drop",
+            "drag-and-drop",
+            "file drop",
+            "file transfer",
+            "dropzone",
+        )
+    ):
         return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["bashcraft_ops"]), allowed_skill_ids=allowed_ids)
 
     # 2. Onboarding / Pairing interactive wizard
@@ -1763,10 +1788,26 @@ def refine_blueprint_conversationally(
                 w["col_span"] = target_span
                 changed = True
 
+    is_drag_drop = any(tok in low for tok in ("drag and drop", "drag-and-drop", "file drop", "drop box", "dropzone", "file transfer"))
     is_add = any(tok in low for tok in ("add ", "include ", "show me ", "pin ", "append ", "insert "))
-    is_remove = any(tok in low for tok in ("remove ", "hide ", "drop ", "delete "))
+    is_remove = (not is_drag_drop) and any(tok in low for tok in ("remove ", "hide ", "drop ", "delete "))
 
     if is_add:
+        if is_drag_drop and role == "host":
+            widgets.append(
+                _composed_panel(
+                    "Drag & Drop Host -> Node File Transfer",
+                    [
+                        {
+                            "kind": "file_drop",
+                            "title": "Drag & Drop File / Folder Transfer",
+                            "skill_id": "bashcraft_send_file",
+                        }
+                    ],
+                    col_span=6,
+                )
+            )
+            changed = True
         # Composable chart addition
         if "chart" in low or "graph" in low or "attestation" in low and "chart" in low:
             source = "fleet_attestation" if "fleet" in low or "attestation" in low else ("skills_by_category" if "category" in low else "skills_by_risk")
@@ -2065,5 +2106,6 @@ def genui_schema_prompt_hint() -> str:
         "- tabs: {kind:'tabs', tabs:[{label, components:[...]}]}\n"
         "- log_stream: {kind:'log_stream', source:'audit_recent|fleet.recent_messages|stage_transcript|cli_history|telemetry.journal_events', limit:8}\n"
         "- cli_snippet: {kind:'cli_snippet', title, commands:[{label, command}]}\n"
+        "- file_drop: {kind:'file_drop', title, description, skill_id:'bashcraft_send_file', default_node, submit_label, submit_tone}\n"
         "Allowed tones: emerald, cyan, gold, red, muted, primary.\n"
     )

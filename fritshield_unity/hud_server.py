@@ -18,15 +18,18 @@ import copy
 import hmac
 import json
 import os
+import posixpath
+import re
 import secrets
+import shutil
 import threading
 import time
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .ai_router import (
@@ -53,6 +56,77 @@ from .skillset import (
 
 ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_DROP_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB per browser-streamed file (file:// drops have 0-copy unlimited size)
+DROP_STAGING_RETENTION_SEC = 86400.0
+FORBIDDEN_DROP_BASENAMES = {
+    "release.sh",
+    "sync-status.sh",
+    "mirror_sftp.py",
+    "sync-all-repos.py",
+    "publish.sh",
+    ".env",
+    ".env.local",
+    "id_ed25519",
+    "id_rsa",
+    "git_admin_ed25519",
+    "authorized_keys",
+    "cloud_gemini.key",
+    "host_c2_ed25519.key",
+}
+
+
+def _sanitize_drop_relpath(raw_name: str) -> str:
+    """Validate and sanitize a dropped filename or relative folder path."""
+    cleaned = unquote(str(raw_name or "")).replace("\\", "/").strip().strip("/")
+    if not cleaned:
+        raise SkillSecurityError("Dropped filename cannot be empty.")
+    if len(cleaned) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise SkillSecurityError("Dropped filename contains invalid control characters or is too long.")
+    parts: List[str] = []
+    for seg in cleaned.split("/"):
+        seg = seg.strip()
+        if not seg or seg == ".":
+            continue
+        if seg == ".." or seg.startswith("-"):
+            raise SkillSecurityError(f"Unsafe dropped filename segment: {seg!r}")
+        if seg.lower() in FORBIDDEN_DROP_BASENAMES:
+            raise SkillSecurityError(
+                f"Blocked by Pull-Only Security Boundary: refusing transfer of protected file {seg!r}."
+            )
+        parts.append(seg)
+    if not parts:
+        raise SkillSecurityError("Dropped filename resolved to empty path.")
+    return "/".join(parts)
+
+
+def _validate_local_drop_path(candidate: Path) -> Path:
+    """Validate a local Host file/directory path for one-way Host -> Node transfer."""
+    raw_str = str(candidate).strip()
+    if not raw_str:
+        raise SkillSecurityError("Local file path is required.")
+    expanded = Path(raw_str).expanduser()
+    try:
+        from bashcraft.remote_admin import RemoteAdminError, validate_local_transfer_source
+
+        try:
+            return validate_local_transfer_source(expanded)
+        except RemoteAdminError as exc:
+            raise SkillSecurityError(str(exc)) from exc
+    except ImportError:
+        pass
+
+    if expanded.is_symlink():
+        raise SkillSecurityError("Refusing to transfer symbolic links.")
+    resolved = expanded.resolve()
+    if not resolved.exists():
+        raise SkillSecurityError(f"Local path does not exist: {raw_str}")
+    if not (resolved.is_file() or resolved.is_dir()):
+        raise SkillSecurityError(f"Local path must be a regular file or directory: {raw_str}")
+    if resolved.name.lower() in FORBIDDEN_DROP_BASENAMES:
+        raise SkillSecurityError(
+            f"Blocked by Pull-Only Security Boundary: refusing transfer of protected file {resolved.name!r}."
+        )
+    return resolved
 
 
 class UnityRuntime:
@@ -252,6 +326,187 @@ class UnityRuntime:
         except Exception:
             return []
 
+    def _ensure_drop_staging_root(self) -> Path:
+        root = self.state_dir / "drop_staging"
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        cutoff = time.time() - DROP_STAGING_RETENTION_SEC
+        for child in list(root.iterdir()):
+            try:
+                if child.stat().st_mtime < cutoff:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return root
+
+    def resolve_drop_sources(self, *, uris: List[str], paths: List[str]) -> Dict[str, Any]:
+        """Resolve local file:// URIs or local filesystem paths dropped from the Host desktop (zero-copy)."""
+        if self.executor.role != "host":
+            raise SkillSecurityError("Host -> Node drag-and-drop transfer is only available on the Host package.")
+        candidates: List[Path] = []
+        for raw_uri in uris or []:
+            s = str(raw_uri or "").strip()
+            if not s or s.startswith("#"):
+                continue
+            parsed = urlparse(s)
+            if parsed.scheme == "file":
+                if parsed.netloc and parsed.netloc.lower() not in ("", "localhost", "127.0.0.1"):
+                    raise SkillSecurityError(f"Refusing non-local file URI host: {parsed.netloc!r}")
+                candidates.append(Path(unquote(parsed.path)))
+            elif not parsed.scheme and (s.startswith("/") or s.startswith("~/")):
+                candidates.append(Path(s).expanduser())
+        for raw_path in paths or []:
+            s = str(raw_path or "").strip()
+            if s:
+                candidates.append(Path(s).expanduser())
+        if not candidates:
+            raise ValueError("No local file:// URI or Host path found in drop payload.")
+
+        items: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for cand in candidates[:32]:
+            resolved = _validate_local_drop_path(cand)
+            key = str(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            size_bytes = 0
+            try:
+                if resolved.is_file():
+                    size_bytes = resolved.stat().st_size
+                elif resolved.is_dir():
+                    for r_dir, _dnames, fnames in os.walk(resolved, followlinks=False):
+                        for fn in fnames:
+                            fp = Path(r_dir) / fn
+                            if not fp.is_symlink():
+                                size_bytes += fp.stat().st_size
+            except OSError:
+                pass
+            items.append(
+                {
+                    "local_path": key,
+                    "display_name": resolved.name,
+                    "is_dir": resolved.is_dir(),
+                    "size_bytes": size_bytes,
+                }
+            )
+
+        primary = items[0]
+        self.audit.append(
+            "drop_local_path_resolved",
+            {"count": len(items), "primary": primary["display_name"], "mode": "direct_local_path"},
+        )
+        return {
+            "ok": True,
+            "mode": "direct_local_path",
+            "local_path": primary["local_path"],
+            "display_name": primary["display_name"] if len(items) == 1 else f"{len(items)} items ({primary['display_name']}...)",
+            "is_dir": primary["is_dir"] or len(items) > 1,
+            "size_bytes": sum(int(i["size_bytes"]) for i in items),
+            "items": items,
+        }
+
+    def stage_browser_drop_stream(
+        self,
+        stream: BinaryIO,
+        *,
+        content_length: int,
+        filename: str,
+        batch_id: Optional[str] = None,
+        rel_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Stream-stage a browser File/folder drop into 0700 local Host staging so BashCraft can send it."""
+        if self.executor.role != "host":
+            raise SkillSecurityError("Host -> Node drag-and-drop transfer is only available on the Host package.")
+        if content_length < 0 or content_length > MAX_DROP_UPLOAD_BYTES:
+            raise SkillSecurityError(
+                f"Browser drop exceeds {MAX_DROP_UPLOAD_BYTES // (1024 * 1024)} MiB stream limit; paste the local Host path directly for multi-GB disk images."
+            )
+
+        clean_rel = _sanitize_drop_relpath(rel_path if rel_path else filename)
+        clean_batch = str(batch_id or "").strip().lower()
+        if clean_batch:
+            if not re.fullmatch(r"[0-9a-f]{8,32}", clean_batch):
+                raise SkillSecurityError("Invalid drop batch_id.")
+        else:
+            clean_batch = secrets.token_hex(8)
+
+        root = self._ensure_drop_staging_root()
+        batch_dir = (root / clean_batch).resolve()
+        if batch_dir.parent != root.resolve():
+            raise SkillSecurityError("Invalid drop staging batch directory.")
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(batch_dir, 0o700)
+        except OSError:
+            pass
+
+        dest_file = (batch_dir / clean_rel).resolve()
+        if not str(dest_file).startswith(str(batch_dir) + os.sep):
+            raise SkillSecurityError("Blocked path traversal in dropped relative path.")
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+
+        remaining = content_length
+        written = 0
+        with open(dest_file, "wb") as fh:
+            while remaining > 0:
+                chunk = stream.read(min(262144, remaining))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+                remaining -= len(chunk)
+        try:
+            os.chmod(dest_file, 0o600)
+        except OSError:
+            pass
+
+        top_entries = sorted(batch_dir.iterdir(), key=lambda p: p.name)
+        if len(top_entries) == 1:
+            effective = _validate_local_drop_path(top_entries[0])
+            display_name = effective.name
+            is_dir = effective.is_dir()
+        else:
+            effective = _validate_local_drop_path(batch_dir)
+            display_name = f"{len(top_entries)} items staged"
+            is_dir = True
+
+        total_bytes = 0
+        file_count = 0
+        for r_dir, _dnames, fnames in os.walk(batch_dir, followlinks=False):
+            for fn in fnames:
+                fp = Path(r_dir) / fn
+                if not fp.is_symlink():
+                    file_count += 1
+                    total_bytes += fp.stat().st_size
+
+        self.audit.append(
+            "drop_file_staged",
+            {
+                "batch_id": clean_batch,
+                "filename": posixpath.basename(clean_rel),
+                "written_bytes": written,
+                "file_count": file_count,
+            },
+        )
+        return {
+            "ok": True,
+            "mode": "browser_staged",
+            "batch_id": clean_batch,
+            "local_path": str(effective),
+            "staged_file": str(dest_file),
+            "display_name": display_name,
+            "is_dir": is_dir,
+            "file_count": file_count,
+            "size_bytes": total_bytes,
+        }
+
 
 def create_unity_server(
     *,
@@ -429,7 +684,32 @@ def create_unity_server(
                 return
             path = urlparse(self.path).path
             try:
+                if path == "/api/v1/transfer/stage":
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    fname = self.headers.get("X-Drop-Filename") or ""
+                    batch_id = self.headers.get("X-Drop-Batch") or None
+                    rel_path = self.headers.get("X-Drop-Relpath") or None
+                    res = rt.stage_browser_drop_stream(
+                        self.rfile,
+                        content_length=clen,
+                        filename=fname,
+                        batch_id=batch_id,
+                        rel_path=rel_path,
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 body = self._read_json_body()
+                if path == "/api/v1/transfer/resolve-drop":
+                    uris = body.get("uris") if isinstance(body.get("uris"), list) else []
+                    paths = body.get("paths") if isinstance(body.get("paths"), list) else []
+                    res = rt.resolve_drop_sources(
+                        uris=[str(u) for u in uris],
+                        paths=[str(p) for p in paths],
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 if path == "/api/v1/ai/ask":
                     prompt_str = str(body.get("prompt") or "")
                     target_node = str(body.get("target_node") or "local").strip()
@@ -690,11 +970,97 @@ def create_unity_server(
     return httpd, rt
 
 
+def create_legacy_redirect_server(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8787,
+    target_url: str = "http://127.0.0.1:8797/",
+) -> ThreadingHTTPServer:
+    """
+    Lightweight loopback-only HTTP redirector on legacy Sentinel Console port (:8787)
+    so bookmarks, links, or browser tabs pointing to http://127.0.0.1:8787/ open the
+    FritShield Unity HUD GUI automatically even when sentinel-console.service is stopped.
+    """
+    if host not in ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing non-loopback legacy redirect bind address: {host!r}")
+    parsed_target = urlparse(target_url)
+    if parsed_target.scheme not in ("http", "https") or (parsed_target.hostname or "").lower() not in ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(f"Refusing non-loopback redirect target URL: {target_url!r}")
+    clean_target = target_url.rstrip("/") + "/"
+
+    class LegacyRedirectHandler(BaseHTTPRequestHandler):
+        server_version = "FritShieldUnityRedirect/0.3"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _check_host_header(self) -> bool:
+            raw_host = (self.headers.get("Host") or "").split(":")[0].strip("[]").lower()
+            return raw_host in ALLOWED_LOOPBACK_HOSTS
+
+        def _send_redirect(self, *, head_only: bool = False) -> None:
+            if not self._check_host_header():
+                body = b'{"ok":false,"error":"invalid_host_header"}'
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+
+            req_path = urlparse(self.path).path
+            if req_path == "/api/v1/health":
+                payload = json.dumps(
+                    {"ok": True, "redirect_to_unity": True, "unity_url": clean_target, "local_only": True}
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(payload)
+                return
+
+            html = (
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                f"<meta http-equiv=\"refresh\" content=\"0; url={clean_target}\">"
+                "<title>Redirecting to FritShield Unity HUD</title></head>"
+                "<body style=\"background:#060c17;color:#e2e8f0;font-family:sans-serif;padding:2rem;\">"
+                f"<p>Redirecting to <a href=\"{clean_target}\" style=\"color:#38bdf8;\">FritShield Unity HUD ({clean_target})</a>&hellip;</p>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", clean_target)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(html)
+
+        def do_HEAD(self) -> None:
+            self._send_redirect(head_only=True)
+
+        def do_GET(self) -> None:
+            self._send_redirect(head_only=False)
+
+    class ReusableRedirectServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return ReusableRedirectServer((host, port), LegacyRedirectHandler)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="FritShield Unity Zero-CLI HUD Server")
     parser.add_argument("--role", choices=("host", "node"), default=os.environ.get("FRITSHIELD_UNITY_ROLE", "host"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8797)
+    parser.add_argument("--legacy-port", type=int, default=8787, help="Loopback legacy HUD port to redirect to Unity HUD (0 to disable)")
+    parser.add_argument("--no-legacy-redirect", action="store_true", help="Disable fallback legacy :8787 -> Unity HUD redirect listener")
     parser.add_argument("--live", action="store_true", help="Disable sandbox dry-run simulation for approved mutations")
     parser.add_argument("--provider", choices=("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto"), default="deterministic")
     parser.add_argument("--use-ollama", action="store_true", help="Shortcut for --provider local_ollama")
@@ -714,6 +1080,24 @@ def main() -> int:
     httpd, _ = create_unity_server(host=args.host, port=args.port, runtime=rt)
     rt.telemetry.start()
     url = f"http://{args.host}:{httpd.server_address[1]}/"
+    legacy_srv: Optional[ThreadingHTTPServer] = None
+    if not args.no_legacy_redirect and args.legacy_port and args.legacy_port != httpd.server_address[1]:
+        try:
+            legacy_srv = create_legacy_redirect_server(
+                host=args.host,
+                port=args.legacy_port,
+                target_url=url,
+            )
+            threading.Thread(
+                target=legacy_srv.serve_forever,
+                kwargs={"poll_interval": 0.5},
+                name="unity-legacy-redirect",
+                daemon=True,
+            ).start()
+            print(f"[fritshield-unity] Legacy HUD link http://{args.host}:{args.legacy_port}/ redirecting -> {url}", flush=True)
+        except OSError:
+            # Port 8787 is already bound (e.g., sentinel-console.service is active and redirects on its own)
+            legacy_srv = None
     print(f"[fritshield-unity] HUD listening on {url} (role={args.role}, sandbox={not args.live}, engine={rt.ai_router.provider})", flush=True)
     if args.open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
@@ -722,6 +1106,12 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if legacy_srv is not None:
+            try:
+                legacy_srv.shutdown()
+                legacy_srv.server_close()
+            except Exception:
+                pass
         rt.telemetry.stop()
         httpd.server_close()
     return 0
