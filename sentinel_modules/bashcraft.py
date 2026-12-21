@@ -72,6 +72,54 @@ BASHCRAFT_TOOLS: Dict[str, Dict[str, Any]] = {
         "desc": "Vacuum journald logs older than 7 days (requires operator approval).",
         "argv": ["journalctl", "--vacuum-time=7d"],
     },
+    "sentinel_timers": {
+        "category": "Services",
+        "risk": "read_only",
+        "desc": "List all system systemd timers (systemctl list-timers --all).",
+        "argv": ["systemctl", "list-timers", "--all", "--no-pager"],
+    },
+    "user_timers": {
+        "category": "Services",
+        "risk": "read_only",
+        "desc": "List user-level systemd timers including website-sentinel.timer.",
+        "argv": ["systemctl", "--user", "list-timers", "--all", "--no-pager"],
+    },
+    "hive_journal": {
+        "category": "Hive",
+        "risk": "read_only",
+        "desc": "Show the 25 most recent fritnet-host-hive.service journal entries.",
+        "argv": ["journalctl", "-u", "fritnet-host-hive.service", "-n", "25", "--no-pager"],
+    },
+    "website_sentinel_logs": {
+        "category": "WebShield",
+        "risk": "read_only",
+        "desc": "Show the 15 most recent user website-sentinel.service scan logs.",
+        "argv": ["journalctl", "--user", "-u", "website-sentinel.service", "-n", "15", "--no-pager"],
+    },
+    "ollama_ps": {
+        "category": "AI",
+        "risk": "read_only",
+        "desc": "Show currently loaded local Ollama models and VRAM usage.",
+        "argv": ["ollama", "ps"],
+    },
+    "restart_hive": {
+        "category": "Autofix",
+        "risk": "privileged",
+        "desc": "Restart fritnet-host-hive.service (requires operator approval).",
+        "argv": ["systemctl", "restart", "fritnet-host-hive.service"],
+    },
+    "restart_ollama": {
+        "category": "Autofix",
+        "risk": "privileged",
+        "desc": "Restart ollama.service (requires operator approval).",
+        "argv": ["systemctl", "restart", "ollama.service"],
+    },
+    "restart_website_sentinel": {
+        "category": "Autofix",
+        "risk": "privileged",
+        "desc": "Trigger an immediate user website-sentinel.service scan (requires operator approval).",
+        "argv": ["systemctl", "--user", "restart", "website-sentinel.service"],
+    },
 }
 
 

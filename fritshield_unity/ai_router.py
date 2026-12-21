@@ -629,6 +629,11 @@ class UnityAIRouter:
             for s in self.executor.list_skills()
         ]
         fleet_nodes = [n["node_id"] for n in self.hive_bus.get_fleet_snapshot().get("nodes", [])]
+        try:
+            from sentinel_modules.bashcraft import list_bashcraft_tools
+            bashcraft_brief = list_bashcraft_tools()
+        except Exception:
+            bashcraft_brief = []
         return (
             "You are FritShield Unity AI control-center & Generative UI v2 architect. Output ONLY valid JSON (no markdown).\n"
             "Never suggest arbitrary shell commands or internal git push/release scripts.\n"
@@ -639,7 +644,8 @@ class UnityAIRouter:
             '4) {"intent":"chat","reply":"<concise helpful answer>"}\n'
             f"{genui_schema_prompt_hint()}"
             f"Legacy widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
-            f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}"
+            f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}. "
+            f"BashCraftTools(use skill_id='bashcraft_exec' with params={{'cmd':'<id>'}} or 'bashcraft run <id>'): {json.dumps(bashcraft_brief)}"
         )
 
     def _try_ollama_plan(self, text: str) -> Optional[Dict[str, Any]]:
