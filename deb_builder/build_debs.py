@@ -257,6 +257,16 @@ if [ "$1" = "configure" ]; then
     chmod 755 /run/fritshield
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
+        if command -v ollama >/dev/null 2>&1 && (
+            [ -f /etc/systemd/system/ollama.service ] ||
+            [ -f /usr/lib/systemd/system/ollama.service ] ||
+            [ -f /lib/systemd/system/ollama.service ]
+        ); then
+            if [ "$(systemctl is-enabled ollama.service 2>/dev/null || true)" != "masked" ]; then
+                systemctl reset-failed ollama.service >/dev/null 2>&1 || true
+                systemctl enable --now ollama.service || true
+            fi
+        fi
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true

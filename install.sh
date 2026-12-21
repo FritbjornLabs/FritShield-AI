@@ -306,9 +306,31 @@ fi
 chown -R "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/.config/opencode"
 [ -f "${TARGET_HOME}/AGENTS.md" ] && chown "${TARGET_USER}:${TARGET_USER}" "${TARGET_HOME}/AGENTS.md"
 
-# Rebuild installed Ollama Gemma distribution profiles so they embed the updated system rules & /opt/sentinel-healer/knowledgebank path
-if systemctl is-enabled --quiet ollama.service 2>/dev/null && ! systemctl is-active --quiet ollama.service 2>/dev/null; then
-    systemctl start ollama.service || true
+# Ensure ollama.service is reloaded, enabled, running, and reachable on 127.0.0.1:11434,
+# then rebuild installed Ollama Gemma distribution profiles so they embed updated system rules.
+if command -v ollama >/dev/null 2>&1 && (
+    [ -f /etc/systemd/system/ollama.service ] ||
+    [ -f /usr/lib/systemd/system/ollama.service ] ||
+    [ -f /lib/systemd/system/ollama.service ]
+); then
+    systemctl daemon-reload
+    if [ "$(systemctl is-enabled ollama.service 2>/dev/null || true)" != "masked" ]; then
+        systemctl reset-failed ollama.service >/dev/null 2>&1 || true
+        systemctl enable --now ollama.service || true
+    fi
+    HOST_OLLAMA_OK=0
+    for _try in 1 2 3 4 5; do
+        if systemctl is-active --quiet ollama.service && curl -sf --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            HOST_OLLAMA_OK=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$HOST_OLLAMA_OK" -eq 1 ]; then
+        echo "[OK] Ollama health check passed (ollama.service active, http://127.0.0.1:11434/api/tags reachable)."
+    else
+        echo "[WARN] Ollama health check failed: enabled=$(systemctl is-enabled ollama.service 2>/dev/null || echo disabled), active=$(systemctl is-active ollama.service 2>/dev/null || echo inactive), http://127.0.0.1:11434/api/tags unreachable." >&2
+    fi
 fi
 if command -v ollama >/dev/null 2>&1 && [ -d /opt/sentinel-healer/ollama ]; then
     INSTALLED_OLLAMA_MODELS="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' || true)"

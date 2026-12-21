@@ -51,6 +51,7 @@ ALLOWED_RESTART_SERVICES_HOST = (
 ALLOWED_RESTART_SERVICES_NODE = (
     "fritnet-client-ai.service",
     "fritshield-updater.service",
+    "ollama.service",
     "auditd.service",
     "clamav-freshclam.service",
 )
