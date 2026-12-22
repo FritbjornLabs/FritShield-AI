@@ -455,7 +455,11 @@ fi
 
 # Install hardened systemd units BEFORE refreshing baseline/vault so FIM vaults the new units instead of reverting them
 install -m 755 "${SCRIPT_DIR}/fritnet_hive.py" /opt/sentinel-healer/fritnet_hive.py
-if [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
+UNITY_OPTED_OUT=0
+if [ -f /etc/fritshield-unity/disabled ]; then
+    UNITY_OPTED_OUT=1
+fi
+if [ "$UNITY_OPTED_OUT" -eq 0 ] && [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
     rm -rf /opt/sentinel-healer/fritshield_unity
     cp -r "${SCRIPT_DIR}/fritshield_unity" /opt/sentinel-healer/fritshield_unity
     find /opt/sentinel-healer/fritshield_unity -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
@@ -467,7 +471,7 @@ if [ -d "${SCRIPT_DIR}/mobileman" ]; then
     chmod -R go-w,a+rX /opt/sentinel-healer/mobileman
 fi
 mkdir -p /opt/sentinel-healer/scripts
-for op_script in install-unity-hud.sh post-install-check.sh build_gemma_modelfiles.py run_gemma_drills.py train_gemma_from_gaps.py; do
+for op_script in install-unity-hud.sh uninstall-unity-hud.sh post-install-check.sh build_gemma_modelfiles.py run_gemma_drills.py train_gemma_from_gaps.py; do
     if [ -f "${SCRIPT_DIR}/scripts/${op_script}" ]; then
         install -m 755 "${SCRIPT_DIR}/scripts/${op_script}" "/opt/sentinel-healer/scripts/${op_script}"
     fi
@@ -511,8 +515,11 @@ home = sys.argv[1]
 repos = []
 console_unit = os.path.join(home, ".config", "systemd", "user", "sentinel-console.service")
 console_units = ["sentinel-console.service"] if os.path.isfile(console_unit) else []
+stack_units = ["sentinel-healer.service", "fritnet-host-hive.service"]
+if not os.path.isfile("/etc/fritshield-unity/disabled"):
+    stack_units.append("fritshield-unity-hud.service")
 specs = [
-    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["sentinel-healer.service", "fritnet-host-hive.service", "fritshield-unity-hud.service"]),
+    ("sentinel-stack", os.path.join(home, "sentinel-stack"), stack_units),
     ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
     ("fritshield-net", os.path.join(home, "fritshield-net"), []),
 ]
@@ -554,7 +561,9 @@ systemctl enable fritshield-updater.service
 if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
     systemctl restart fritshield-updater.service
 fi
-if [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
+if [ "$UNITY_OPTED_OUT" -eq 1 ]; then
+    echo "[INFO] FritShield Unity opt-out active (/etc/fritshield-unity/disabled); skipping Unity HUD deployment. Run scripts/install-unity-hud.sh to re-enable."
+elif [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
     TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
     if [ -n "${TARGET_UID}" ]; then
         su - "${TARGET_USER}" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus bash /opt/sentinel-healer/scripts/install-unity-hud.sh --role host" || true

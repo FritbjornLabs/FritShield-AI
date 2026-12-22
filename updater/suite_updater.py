@@ -39,6 +39,7 @@ from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in
 
 DEFAULT_REPOS_MANIFEST = "/etc/fritnet/update_repos.json"
 DEFAULT_UPDATER_CONF = "/etc/fritnet/updater.conf"
+DEFAULT_UNITY_OPTOUT_FLAG = "/etc/fritshield-unity/disabled"
 DEFAULT_UPDATER_STATUS_PATH = "/run/sentinel-healer/updater_status.json"
 DEFAULT_NOTIFY_STATE_PATH = "/run/sentinel-healer/updater_notify_state.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
@@ -108,6 +109,9 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
         "auto_update": True,
         "poll_interval_sec": DEFAULT_POLL_INTERVAL_SEC,
         "unity_auto_upgrade": True,
+        "unity_disabled": False,
+        "disabled_components": [],
+        "components": {},
     }
     if os.path.isfile(conf_path) and not os.path.islink(conf_path):
         try:
@@ -120,9 +124,58 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
                     cfg["poll_interval_sec"] = max(60, int(data["poll_interval_sec"]))
                 if "unity_auto_upgrade" in data:
                     cfg["unity_auto_upgrade"] = bool(data["unity_auto_upgrade"])
+                if "unity_disabled" in data:
+                    cfg["unity_disabled"] = bool(data["unity_disabled"])
+                if isinstance(data.get("disabled_components"), list):
+                    cfg["disabled_components"] = [str(x).strip().lower() for x in data["disabled_components"] if str(x).strip()]
+                if isinstance(data.get("components"), dict):
+                    cfg["components"] = {str(k).strip().lower(): bool(v) for k, v in data["components"].items()}
         except Exception:
             pass
     return cfg
+
+
+def is_unity_opted_out(
+    conf: Optional[Dict[str, Any]] = None,
+    *,
+    optout_flag_path: Optional[str] = DEFAULT_UNITY_OPTOUT_FLAG,
+    conf_path: Optional[str] = None,
+) -> tuple[bool, str]:
+    """
+    Returns `(opted_out, reason)` indicating whether `fritshield-unity` has been
+    uninstalled / opted out via `/etc/fritshield-unity/disabled` or `/etc/fritnet/updater.conf`.
+    """
+    if optout_flag_path and os.path.isfile(optout_flag_path) and not os.path.islink(optout_flag_path):
+        return True, f"flag:{optout_flag_path}"
+
+    cfg = conf if isinstance(conf, dict) else (load_updater_config(conf_path) if conf_path else {})
+    if cfg.get("unity_disabled") is True:
+        return True, "config:unity_disabled"
+    if cfg.get("unity_auto_upgrade") is False:
+        return True, "config:unity_auto_upgrade=false"
+    disabled_list = [str(x).strip().lower() for x in (cfg.get("disabled_components") or [])]
+    if "fritshield-unity" in disabled_list or "fritshield_unity" in disabled_list:
+        return True, "config:disabled_components"
+    comps = cfg.get("components")
+    if isinstance(comps, dict):
+        for key in ("fritshield-unity", "fritshield_unity"):
+            if key in comps and comps[key] is False:
+                return True, f"config:components.{key}=false"
+    return False, ""
+
+
+def _strip_unity_from_repos(repos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Removes standalone Unity repo entries and `fritshield-unity-hud.service` restarts when Unity is opted out."""
+    filtered: List[Dict[str, Any]] = []
+    for r in repos:
+        if str(r.get("name") or "") == UNITY_REPO_NAME:
+            continue
+        item = dict(r)
+        item.pop("_force_reconcile_unity", None)
+        units = [u for u in (item.get("service_units") or []) if u != UNITY_USER_UNIT]
+        item["service_units"] = units
+        filtered.append(item)
+    return filtered
 
 
 def load_repos_manifest(manifest_path: str = DEFAULT_REPOS_MANIFEST) -> List[Dict[str, Any]]:
@@ -655,19 +708,35 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             cf == t or cf.startswith(t) for cf in changed_files for t in installer_triggers
         )
 
-        # Stage-copy core Python packages + Modelfiles + integrated Unity HUD
+        unity_opted_out, _ = is_unity_opted_out(
+            optout_flag_path=DEFAULT_UNITY_OPTOUT_FLAG,
+            conf_path=DEFAULT_UPDATER_CONF,
+        )
+
+        # Stage-copy core Python packages + Modelfiles (+ integrated Unity HUD unless opted out)
         hive_src = os.path.join(repo_path, "fritnet_hive.py")
         if os.path.isfile(hive_src):
             shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
             os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
-        for sub_pkg in ("sentinel_modules", "client", "updater", "knowledgebank", "ollama", "fritshield_unity"):
+        sub_pkgs: List[str] = ["sentinel_modules", "client", "updater", "knowledgebank", "ollama"]
+        if not unity_opted_out:
+            sub_pkgs.append("fritshield_unity")
+        for sub_pkg in sub_pkgs:
             src_dir = os.path.join(repo_path, sub_pkg)
             dst_dir = os.path.join("/opt/sentinel-healer", sub_pkg)
             if os.path.isdir(src_dir):
                 _stage_copy_tree(src_dir, dst_dir)
 
+        if os.path.isdir("/opt/sentinel-healer/scripts"):
+            for helper_script in ("install-unity-hud.sh", "uninstall-unity-hud.sh"):
+                s_src = os.path.join(repo_path, "scripts", helper_script)
+                if os.path.isfile(s_src):
+                    s_dst = os.path.join("/opt/sentinel-healer/scripts", helper_script)
+                    shutil.copy2(s_src, s_dst)
+                    os.chmod(s_dst, 0o755)
+
         unity_monorepo_inst = os.path.join(repo_path, "scripts", "install-unity-hud.sh")
-        if os.path.isfile(unity_monorepo_inst):
+        if not unity_opted_out and os.path.isfile(unity_monorepo_inst):
             owner = _repo_owner_name(repo_path)
             owner_home = ""
             if owner:
@@ -835,12 +904,17 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 raise RuntimeError(f"fritshield-net/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
 
     elif repo_name == UNITY_REPO_NAME and os.path.isdir(repo_path):
-        unity_inst = os.path.join(repo_path, "install.sh")
-        if os.path.isfile(unity_inst):
-            role = detect_unity_role()
-            res = _run_as_repo_owner(repo_path, ["bash", unity_inst, "--role", role], cwd=repo_path, timeout=120)
-            if res.returncode != 0:
-                raise RuntimeError(f"fritshield-unity/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+        unity_opted_out, _ = is_unity_opted_out(
+            optout_flag_path=DEFAULT_UNITY_OPTOUT_FLAG,
+            conf_path=DEFAULT_UPDATER_CONF,
+        )
+        if not unity_opted_out:
+            unity_inst = os.path.join(repo_path, "install.sh")
+            if os.path.isfile(unity_inst):
+                role = detect_unity_role()
+                res = _run_as_repo_owner(repo_path, ["bash", unity_inst, "--role", role], cwd=repo_path, timeout=120)
+                if res.returncode != 0:
+                    raise RuntimeError(f"fritshield-unity/install.sh failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
 
     profiler = "/opt/sentinel-healer/client/hardware_profiler.py"
     if os.path.isfile(profiler) and os.path.isfile("/etc/fritnet/client_tier.json"):
@@ -1020,12 +1094,20 @@ def ensure_unity_coinstall_upgrade(
     ledger: Optional[ForensicLedger] = None,
     home_dir: Optional[str] = None,
     unity_remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS,
+    optout_flag_path: Optional[str] = None,
+    conf: Optional[Dict[str, Any]] = None,
 ) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     Ensures every Host and Node automatically pulls and co-installs FritShield Unity HUD
-    on the next updater run without disrupting existing sentinel-stack / sentinel-console daemons.
+    on the next updater run (unless Unity has been explicitly opted out / uninstalled)
+    without disrupting existing sentinel-stack / sentinel-console daemons.
     Returns `(updated_repos_list, optional_error_result)`.
     """
+    eff_flag = optout_flag_path if optout_flag_path is not None else (DEFAULT_UNITY_OPTOUT_FLAG if home_dir is None else "")
+    opted_out, _reason = is_unity_opted_out(conf, optout_flag_path=eff_flag)
+    if opted_out:
+        return _strip_unity_from_repos(repos), None
+
     out_repos = [dict(r) for r in repos]
     target_home, owner = _resolve_target_home_and_owner(out_repos, home_dir=home_dir)
 
@@ -1100,8 +1182,14 @@ def ensure_unity_coinstall_upgrade(
 def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
     if os.geteuid() != 0:
         return
+    unity_opted_out, _ = is_unity_opted_out(
+        optout_flag_path=DEFAULT_UNITY_OPTOUT_FLAG,
+        conf_path=DEFAULT_UPDATER_CONF,
+    )
     owner = _repo_owner_name(repo_path)
     for unit in units:
+        if unit == UNITY_USER_UNIT and unity_opted_out:
+            continue
         if unit in ("sentinel-console.service", UNITY_USER_UNIT) and owner:
             _restart_user_unit(owner, unit)
             continue
@@ -1139,17 +1227,28 @@ def run_update_cycle(
     ensure_unity_upgrade: Optional[bool] = None,
     unity_home_dir: Optional[str] = None,
     unity_remote_urls: tuple[str, ...] = UNITY_REMOTE_URLS,
+    unity_optout_path: Optional[str] = None,
     ollama_health_checker: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Runs one update check cycle across all configured repos, writes status JSON, and notifies active desktops."""
     cfg = load_updater_config(conf_path)
     repos = load_repos_manifest(manifest_path)
     pre_results: List[Dict[str, Any]] = []
-    should_upgrade_unity = (
-        bool(ensure_unity_upgrade)
-        if ensure_unity_upgrade is not None
-        else (bool(cfg.get("unity_auto_upgrade", True)) and manifest_path == DEFAULT_REPOS_MANIFEST)
+    eff_optout_path = (
+        unity_optout_path
+        if unity_optout_path is not None
+        else (DEFAULT_UNITY_OPTOUT_FLAG if conf_path == DEFAULT_UPDATER_CONF else "")
     )
+    unity_opted_out, unity_optout_reason = is_unity_opted_out(cfg, optout_flag_path=eff_optout_path)
+    if unity_opted_out:
+        repos = _strip_unity_from_repos(repos)
+        should_upgrade_unity = False
+    else:
+        should_upgrade_unity = (
+            bool(ensure_unity_upgrade)
+            if ensure_unity_upgrade is not None
+            else (bool(cfg.get("unity_auto_upgrade", True)) and manifest_path == DEFAULT_REPOS_MANIFEST)
+        )
     if cfg["auto_update"] and should_upgrade_unity:
         repos, unity_err = ensure_unity_coinstall_upgrade(
             repos,
@@ -1157,6 +1256,8 @@ def run_update_cycle(
             ledger=ledger,
             home_dir=unity_home_dir,
             unity_remote_urls=unity_remote_urls,
+            optout_flag_path=eff_optout_path,
+            conf=cfg,
         )
         if unity_err is not None:
             pre_results.append(unity_err)
@@ -1182,6 +1283,8 @@ def run_update_cycle(
         "last_check_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "auto_update": cfg["auto_update"],
         "poll_interval_sec": cfg["poll_interval_sec"],
+        "unity_opted_out": unity_opted_out,
+        "unity_optout_reason": unity_optout_reason,
         "restart_self_required": restart_self_required,
         "repos": results,
     }

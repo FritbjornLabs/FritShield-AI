@@ -17,7 +17,11 @@ from fritshield_unity.hud_server import (
     create_legacy_redirect_server,
     create_unity_server,
 )
-from updater.suite_updater import ensure_unity_coinstall_upgrade
+from updater.suite_updater import (
+    ensure_unity_coinstall_upgrade,
+    is_unity_opted_out,
+    run_update_cycle,
+)
 
 
 class TestUnityMonorepo(unittest.TestCase):
@@ -30,12 +34,14 @@ class TestUnityMonorepo(unittest.TestCase):
 
     def test_fullstack_self_contained_host_and_node_deb_packages(self) -> None:
         dist = self.root / "dist"
-        host_deb, node_deb = build_all(dist, version="0.4.0")
+        host_deb, node_deb, unity_deb = build_all(dist, version="0.4.0")
         self.assertTrue(host_deb.is_file())
         self.assertTrue(node_deb.is_file())
+        self.assertTrue(unity_deb.is_file())
 
         host_info = subprocess.run(["dpkg-deb", "--info", str(host_deb)], check=True, capture_output=True, text=True).stdout
         node_info = subprocess.run(["dpkg-deb", "--info", str(node_deb)], check=True, capture_output=True, text=True).stdout
+        unity_info = subprocess.run(["dpkg-deb", "--info", str(unity_deb)], check=True, capture_output=True, text=True).stdout
         self.assertIn("Package: fritshield-unity-host", host_info)
         self.assertIn("clamav-daemon", host_info)
         self.assertIn("usbguard", host_info)
@@ -43,9 +49,11 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertIn("auditd", node_info)
         self.assertNotIn("clamav-daemon", node_info)
         self.assertNotIn("usbguard", node_info)
+        self.assertIn("Package: fritshield-unity\n", unity_info)
 
         host_contents = subprocess.run(["dpkg-deb", "--contents", str(host_deb)], check=True, capture_output=True, text=True).stdout
         node_contents = subprocess.run(["dpkg-deb", "--contents", str(node_deb)], check=True, capture_output=True, text=True).stdout
+        unity_contents = subprocess.run(["dpkg-deb", "--contents", str(unity_deb)], check=True, capture_output=True, text=True).stdout
 
         # Host .deb bundles full backend + Unity HUD
         for expected in (
@@ -88,9 +96,41 @@ class TestUnityMonorepo(unittest.TestCase):
             "/opt/sentinel-healer/knowledgebank/",
         ):
             self.assertNotIn(host_only, node_contents)
+            self.assertNotIn(host_only, unity_contents)
 
-        # Pull-only & no-secrets gate across BOTH .debs
-        for contents in (host_contents, node_contents):
+        # Standalone fritshield-unity .deb tracks /opt/sentinel-healer/fritshield_unity, icons, desktop entry, launchers & unit
+        for expected in (
+            "/opt/sentinel-healer/fritshield_unity/hud_server.py",
+            "/opt/sentinel-healer/scripts/install-unity-hud.sh",
+            "/opt/sentinel-healer/scripts/uninstall-unity-hud.sh",
+            "/usr/bin/fritshield-unity-hud",
+            "/usr/bin/fritshield-unity-ui",
+            "/usr/share/applications/fritshield-unity.desktop",
+            "/usr/share/icons/hicolor/scalable/apps/fritshield-unity.svg",
+            "/usr/share/icons/hicolor/512x512/apps/fritshield-unity.png",
+            "/usr/lib/systemd/user/fritshield-unity-hud.service",
+        ):
+            self.assertIn(expected, unity_contents)
+
+        # Verify maintainer scripts (postinst, prerm, postrm) in fritshield-unity .deb
+        ctrl_dir = self.root / "unity_ctrl"
+        subprocess.run(["dpkg-deb", "--control", str(unity_deb), str(ctrl_dir)], check=True, capture_output=True, text=True)
+        for mscript in ("postinst", "prerm", "postrm"):
+            mp = ctrl_dir / mscript
+            self.assertTrue(mp.is_file(), f"Missing maintainer script {mscript}")
+            chk = subprocess.run(["sh", "-n", str(mp)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+        prerm_txt = (ctrl_dir / "prerm").read_text(encoding="utf-8")
+        postrm_txt = (ctrl_dir / "postrm").read_text(encoding="utf-8")
+        postinst_txt = (ctrl_dir / "postinst").read_text(encoding="utf-8")
+        self.assertIn("fritshield-unity-hud.service", prerm_txt)
+        self.assertIn("__pycache__", prerm_txt)
+        self.assertIn("/etc/fritshield-unity/disabled", postrm_txt)
+        self.assertIn("purge)", postrm_txt)
+        self.assertIn("rm -f /etc/fritshield-unity/disabled", postinst_txt)
+
+        # Pull-only & no-secrets gate across ALL .debs
+        for contents in (host_contents, node_contents, unity_contents):
             for forbidden in ("release.sh", "sync-status.sh", "mirror_sftp.py", ".env", "id_ed25519", ".key"):
                 self.assertNotIn(forbidden, contents)
 
@@ -489,6 +529,193 @@ class TestUnityMonorepo(unittest.TestCase):
         upgraded_entry = legacy_app_menu.read_text(encoding="utf-8")
         self.assertIn("fritshield-unity-ui", upgraded_entry)
         self.assertIn("NoDisplay=true", upgraded_entry)
+
+    def test_unity_uninstall_dry_run_purge_optout_source_guard_and_reinstall(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        install_script = repo_root / "scripts" / "install-unity-hud.sh"
+        uninstall_script = repo_root / "scripts" / "uninstall-unity-hud.sh"
+        self.assertTrue(uninstall_script.is_file())
+
+        fake_home = self.root / "lifecycle_home"
+        fake_desktop = fake_home / "Desktop"
+        fake_apps = fake_home / ".local" / "share" / "applications"
+        fake_opt = self.root / "fake_opt_sentinel"
+        fake_etc_unity = self.root / "fake_etc_unity"
+        fake_fritnet = self.root / "fake_etc_fritnet"
+        fake_desktop.mkdir(parents=True)
+        fake_apps.mkdir(parents=True)
+        fake_opt.mkdir(parents=True)
+        fake_etc_unity.mkdir(parents=True)
+        fake_fritnet.mkdir(parents=True)
+
+        # Seed a local git source checkout with uncommitted changes (must warn & NEVER be deleted!)
+        src_checkout = fake_home / "fritshield-unity"
+        src_checkout.mkdir(parents=True)
+        subprocess.run(["git", "init", "-b", "main", str(src_checkout)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(src_checkout), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(src_checkout), "config", "user.name", "Test"], check=True)
+        (src_checkout / "README.md").write_text("tracked\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src_checkout), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(src_checkout), "commit", "-m", "init"], check=True, capture_output=True)
+        dirty_work = src_checkout / "uncommitted_feature.py"
+        dirty_work.write_text("# work in progress\n", encoding="utf-8")
+
+        # Seed /opt/sentinel-healer/fritshield_unity, updater.conf, update_repos.json, and legacy console launcher
+        (fake_opt / "fritshield_unity").mkdir(parents=True)
+        (fake_opt / "fritshield_unity" / "hud_server.py").write_text("# installed copy\n", encoding="utf-8")
+        console_launch = fake_home / "sentinel-console" / "scripts" / "launch-console.sh"
+        console_launch.parent.mkdir(parents=True)
+        console_launch.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        console_launch.chmod(0o755)
+        (fake_apps / "sentinel-console.desktop").write_text("[Desktop Entry]\nName=Sentinel Console\n", encoding="utf-8")
+
+        optout_file = fake_etc_unity / "disabled"
+        updater_conf = fake_fritnet / "updater.conf"
+        repos_manifest = fake_fritnet / "update_repos.json"
+        updater_conf.write_text(json.dumps({"auto_update": True, "poll_interval_sec": 900}), encoding="utf-8")
+        repos_manifest.write_text(
+            json.dumps([
+                {
+                    "name": "sentinel-stack",
+                    "local_path": str(repo_root),
+                    "remote_name": "origin",
+                    "branch": "main",
+                    "service_units": ["sentinel-healer.service", "fritshield-unity-hud.service"],
+                }
+            ]),
+            encoding="utf-8",
+        )
+
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["XDG_DATA_HOME"] = str(fake_home / ".local" / "share")
+        env["UNITY_DESKTOP_DIR"] = str(fake_desktop)
+        env["XDG_RUNTIME_DIR"] = str(self.root / "no_bus")
+        env["UNITY_OPT_BASE_DIR"] = str(fake_opt)
+        env["UNITY_OPTOUT_FILE"] = str(optout_file)
+        env["UNITY_UPDATER_CONF"] = str(updater_conf)
+        env["UNITY_REPOS_MANIFEST"] = str(repos_manifest)
+
+        # 1. Install Unity HUD first
+        inst_res = subprocess.run(["bash", str(install_script), "--role", "host"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(inst_res.returncode, 0, inst_res.stderr)
+
+        # Seed state dirs, registered Unity plugin hook, dangling OpenCode carrier symlink, & BashCraft carrier/MobileMan routes
+        (fake_home / ".local" / "state" / "fritshield-unity" / "webapp-profile").mkdir(parents=True)
+        (fake_home / ".local" / "state" / "fritshield-unity-sandbox").mkdir(parents=True)
+        (fake_home / ".local" / "state" / "fritshield-unity-sandbox" / "unity_audit.jsonl").write_text("{}\n", encoding="utf-8")
+        (fake_home / ".config" / "fritshield-unity" / "plugins").mkdir(parents=True)
+        (fake_home / ".config" / "fritshield-unity" / "plugins" / "bashcraft_carrier.json").write_text("{}\n", encoding="utf-8")
+        (fake_home / ".config" / "opencode" / "tools").mkdir(parents=True)
+        (fake_home / ".config" / "opencode" / "tools" / "agent_hands.ts").write_text("// keep\n", encoding="utf-8")
+        dangling_sym = fake_home / ".config" / "opencode" / "tools" / "carrier_bridge"
+        dangling_sym.symlink_to(fake_opt / "fritshield_unity" / "hud_server.py")
+        bc_dir = fake_home / ".config" / "bashcraft"
+        bc_dir.mkdir(parents=True)
+        bc_carrier_cfg = bc_dir / "carrier.json"
+        bc_carrier_cfg.write_text(
+            json.dumps({
+                "preferred_carrier": "antigravity",
+                "fallback_carrier": "opencode",
+                "unity_endpoint": "http://127.0.0.1:8797/api/v1",
+                "mobileman_routes": {
+                    "unity_hud": "http://127.0.0.1:8797/",
+                    "hive_direct": "https://127.0.0.1:8791/",
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # 2. --dry-run previews everything, warns on dirty source checkout, and mutates NOTHING
+        dry_res = subprocess.run(["bash", str(uninstall_script), "--dry-run"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+        self.assertIn("DRY-RUN", dry_res.stdout)
+        self.assertIn("Uncommitted changes detected in source checkout", dry_res.stdout)
+        self.assertTrue((fake_home / ".local" / "bin" / "fritshield-unity-hud").is_file())
+        self.assertTrue((fake_opt / "fritshield_unity" / "hud_server.py").is_file())
+        self.assertTrue(dangling_sym.is_symlink())
+        self.assertFalse(optout_file.exists())
+
+        # 3. Standard uninstall removes runtime, hooks, icons, unit, /opt copy, writes opt-out, preserves state & source
+        un_res = subprocess.run(["bash", str(uninstall_script)], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(un_res.returncode, 0, un_res.stdout + "\n" + un_res.stderr)
+        self.assertIn("[PASS]", un_res.stdout)
+        self.assertFalse((fake_opt / "fritshield_unity").exists())
+        self.assertFalse((fake_home / ".local" / "bin" / "fritshield-unity-hud").exists())
+        self.assertFalse((fake_home / ".local" / "bin" / "fritshield-unity-ui").exists())
+        self.assertFalse((fake_desktop / "fritshield-unity.desktop").exists())
+        self.assertFalse((fake_apps / "fritshield-unity.desktop").exists())
+        self.assertFalse((fake_home / ".config" / "systemd" / "user" / "fritshield-unity-hud.service").exists())
+        self.assertFalse((fake_home / ".local" / "share" / "icons" / "hicolor" / "512x512" / "apps" / "fritshield-unity.png").exists())
+        self.assertFalse((fake_home / ".config" / "fritshield-unity" / "plugins").exists())
+        self.assertFalse(dangling_sym.exists() or dangling_sym.is_symlink())
+        # Non-Unity OpenCode tool & Antigravity/OpenCode carrier preferences remain intact
+        self.assertTrue((fake_home / ".config" / "opencode" / "tools" / "agent_hands.ts").is_file())
+        cleaned_bc = json.loads(bc_carrier_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(cleaned_bc["preferred_carrier"], "antigravity")
+        self.assertEqual(cleaned_bc["fallback_carrier"], "opencode")
+        self.assertNotIn("unity_endpoint", cleaned_bc)
+        self.assertNotIn("unity_hud", cleaned_bc["mobileman_routes"])
+        self.assertIn("hive_direct", cleaned_bc["mobileman_routes"])
+        # Legacy sentinel-console.desktop restored away from fritshield-unity-ui redirect
+        restored_console = (fake_apps / "sentinel-console.desktop").read_text(encoding="utf-8")
+        self.assertNotIn("fritshield-unity-ui", restored_console)
+        self.assertIn("launch-console.sh", restored_console)
+        # User state/config preserved without --purge, and dirty source checkout completely untouched
+        self.assertTrue((fake_home / ".config" / "fritshield-unity" / "role.conf").is_file())
+        self.assertTrue((fake_home / ".local" / "state" / "fritshield-unity-sandbox" / "unity_audit.jsonl").is_file())
+        self.assertTrue(dirty_work.is_file())
+        self.assertTrue(optout_file.is_file())
+
+        # 4. fritshield-updater respects the opt-out flag and does NOT reinstall or restart Unity
+        opted, reason = is_unity_opted_out(optout_flag_path=str(optout_file))
+        self.assertTrue(opted)
+        self.assertIn(str(optout_file), reason)
+        co_repos, co_err = ensure_unity_coinstall_upgrade(
+            [{"name": "sentinel-stack", "local_path": str(repo_root), "service_units": ["sentinel-healer.service", "fritshield-unity-hud.service"]}],
+            manifest_path="",
+            home_dir=str(fake_home),
+            optout_flag_path=str(optout_file),
+        )
+        self.assertIsNone(co_err)
+        self.assertNotIn("fritshield-unity-hud.service", co_repos[0]["service_units"])
+        self.assertFalse(co_repos[0].get("_force_reconcile_unity"))
+
+        status_json = self.root / "optout_updater_status.json"
+        empty_manifest = self.root / "empty_manifest.json"
+        empty_manifest.write_text(json.dumps([{"name": "fritshield-unity", "local_path": str(src_checkout), "service_units": ["fritshield-unity-hud.service"]}]), encoding="utf-8")
+        cycle_summary = run_update_cycle(
+            manifest_path=str(empty_manifest),
+            conf_path=str(updater_conf),
+            status_path=str(status_json),
+            reconciler=lambda _r: None,
+            service_restarter=lambda _u: None,
+            ensure_unity_upgrade=True,
+            unity_home_dir=str(fake_home),
+            unity_optout_path=str(optout_file),
+        )
+        self.assertTrue(cycle_summary["unity_opted_out"])
+        self.assertEqual(cycle_summary["repos"], [])
+
+        # 5. --purge removes ~/.config/fritshield-unity and ~/.local/state/fritshield-unity* while preserving source checkout
+        purge_res = subprocess.run(["bash", str(uninstall_script), "--purge"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(purge_res.returncode, 0, purge_res.stderr)
+        self.assertFalse((fake_home / ".config" / "fritshield-unity").exists())
+        self.assertFalse((fake_home / ".local" / "state" / "fritshield-unity").exists())
+        self.assertFalse((fake_home / ".local" / "state" / "fritshield-unity-sandbox").exists())
+        self.assertTrue(dirty_work.is_file())
+
+        # 6. Explicit re-install via install-unity-hud.sh clears opt-out flag & restores /opt/sentinel-healer/fritshield_unity
+        reinst_res = subprocess.run(["bash", str(install_script), "--role", "host"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(reinst_res.returncode, 0, reinst_res.stderr)
+        self.assertFalse(optout_file.exists())
+        self.assertTrue((fake_opt / "fritshield_unity" / "hud_server.py").is_file())
+        self.assertTrue((fake_home / ".local" / "bin" / "fritshield-unity-hud").is_file())
+        opted_after, _ = is_unity_opted_out(
+            json.loads(updater_conf.read_text(encoding="utf-8")),
+            optout_flag_path=str(optout_file),
+        )
+        self.assertFalse(opted_after)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,23 @@
 #!/usr/bin/env bash
-# scripts/install-unity-hud.sh — Non-root user installer for FritShield Unity HUD (127.0.0.1:8797).
+# scripts/install-unity-hud.sh — Self-service installer for FritShield Unity HUD (127.0.0.1:8797).
 # Installs custom FritShield icons, standalone resizable web-app launcher, App Menu entry,
 # GNOME-trusted clickable Desktop shortcut (replacing any legacy sentinel-console Desktop icon),
-# and loopback user systemd service. Strictly pull-only safe.
+# and loopback user systemd service. Clears any persistent Unity opt-out flag on explicit re-install.
+# Strictly pull-only safe.
+#
+# Artifact Separation (Installed Runtime vs. Source Checkouts):
+#   Installed Runtime Artifacts (managed by install-unity-hud.sh / uninstall-unity-hud.sh / .deb):
+#     - /opt/sentinel-healer/fritshield_unity/               (system runtime copy, when /opt/sentinel-healer exists)
+#     - /etc/fritshield-unity/{role.conf,disabled}           (system role & suite-updater opt-out flag)
+#     - ~/.config/systemd/user/fritshield-unity-hud.service  (loopback user service)
+#     - ~/.local/bin/fritshield-unity-{hud,ui}               (CLI & WebApp launchers)
+#     - ~/.local/share/applications/fritshield-unity.desktop (App Menu entry)
+#     - ~/Desktop/fritshield-unity.desktop                   (Desktop shortcut)
+#     - ~/.local/share/icons/hicolor/*/apps/fritshield-unity.* (Hicolor theme icons)
+#     - ~/.config/fritshield-unity/ & ~/.local/state/fritshield-unity* (config & runtime state)
+#   Local Source Checkouts (NEVER modified or deleted by install/uninstall):
+#     - ~/sentinel-stack (including ~/sentinel-stack/fritshield_unity)
+#     - ~/fritshield-unity
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +25,23 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROLE=""
 REPLACE_CONSOLE=0
 CREATE_DESKTOP_LINK=1
+NO_ROOT=0
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/install-unity-hud.sh [OPTIONS]
+
+Installs or re-enables FritShield Unity HUD (127.0.0.1:8797) for the current user
+and clears any persistent /etc/fritshield-unity/disabled opt-out flag.
+
+Options:
+  --role <host|node>   Explicitly set Unity edition (auto-detected if omitted)
+  --replace-console    Stop and disable legacy sentinel-console.service
+  --no-desktop         Do not create a ~/Desktop/fritshield-unity.desktop shortcut
+  --no-root            Skip elevated clearing of /etc/fritshield-unity/disabled
+  -h, --help           Show this help message
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -28,6 +60,14 @@ while [[ $# -gt 0 ]]; do
         --no-desktop)
             CREATE_DESKTOP_LINK=0
             shift
+            ;;
+        --no-root)
+            NO_ROOT=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         *)
             shift
@@ -57,10 +97,153 @@ if [[ "${ROLE}" != "host" && "${ROLE}" != "node" ]]; then
     exit 1
 fi
 
+# Clear persistent opt-out state when explicitly re-installing Unity HUD
+OPTOUT_FILE="${UNITY_OPTOUT_FILE:-/etc/fritshield-unity/disabled}"
+UPDATER_CONF="${UNITY_UPDATER_CONF:-/etc/fritnet/updater.conf}"
+REPOS_MANIFEST="${UNITY_REPOS_MANIFEST:-/etc/fritnet/update_repos.json}"
+OPT_BASE_DIR="${UNITY_OPT_BASE_DIR:-/opt/sentinel-healer}"
+
+updater_conf_marks_unity_disabled() {
+    [[ -f "${UPDATER_CONF}" ]] || return 1
+    /usr/bin/python3 - "${UPDATER_CONF}" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+except Exception:
+    raise SystemExit(1)
+if not isinstance(data, dict):
+    raise SystemExit(1)
+if data.get("unity_disabled") is True or data.get("unity_auto_upgrade") is False:
+    raise SystemExit(0)
+dc = [str(x).strip().lower() for x in (data.get("disabled_components") or []) if str(x).strip()]
+if "fritshield-unity" in dc or "fritshield_unity" in dc:
+    raise SystemExit(0)
+comps = data.get("components")
+if isinstance(comps, dict) and (comps.get("fritshield-unity") is False or comps.get("fritshield_unity") is False):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+NEEDS_OPTOUT_CLEAR=0
+if [[ -e "${OPTOUT_FILE}" ]] || updater_conf_marks_unity_disabled; then
+    NEEDS_OPTOUT_CLEAR=1
+fi
+
+if [[ "${NEEDS_OPTOUT_CLEAR}" -eq 1 && "${NO_ROOT}" -eq 0 ]]; then
+    OPTOUT_PARENT="$(dirname "${OPTOUT_FILE}")"
+    CAN_WRITE_DIRECT=0
+    if [[ "$(id -u)" -eq 0 ]]; then
+        CAN_WRITE_DIRECT=1
+    elif [[ -w "${OPTOUT_PARENT}" ]] && { [[ ! -f "${UPDATER_CONF}" ]] || [[ -w "${UPDATER_CONF}" ]]; }; then
+        CAN_WRITE_DIRECT=1
+    fi
+
+    CLEAR_HELPER="$(mktemp /tmp/fritshield-unity-reenable.XXXXXX.sh)"
+    cat > "${CLEAR_HELPER}" <<'HELPER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+OPTOUT_FILE="$1"
+UPDATER_CONF="$2"
+REPOS_MANIFEST="$3"
+SRC_UNITY_DIR="$4"
+OPT_BASE_DIR="$5"
+
+rm -f "${OPTOUT_FILE}"
+
+if [[ -f "${UPDATER_CONF}" && ! -L "${UPDATER_CONF}" ]]; then
+    /usr/bin/python3 - "${UPDATER_CONF}" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+try:
+    data = json.load(open(p, "r", encoding="utf-8"))
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+data["unity_auto_upgrade"] = True
+data.pop("unity_disabled", None)
+if isinstance(data.get("disabled_components"), list):
+    data["disabled_components"] = [
+        x for x in data["disabled_components"]
+        if str(x).strip().lower() not in ("fritshield-unity", "fritshield_unity")
+    ]
+    if not data["disabled_components"]:
+        data.pop("disabled_components", None)
+if isinstance(data.get("components"), dict):
+    for k in ("fritshield-unity", "fritshield_unity"):
+        if k in data["components"]:
+            data["components"][k] = True
+tmp = f"{p}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, p)
+PY
+fi
+
+if [[ -f "${REPOS_MANIFEST}" && ! -L "${REPOS_MANIFEST}" ]]; then
+    /usr/bin/python3 - "${REPOS_MANIFEST}" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+try:
+    data = json.load(open(p, "r", encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+repos = data if isinstance(data, list) else (data.get("repos") if isinstance(data, dict) else None)
+if isinstance(repos, list):
+    changed = False
+    for r in repos:
+        if isinstance(r, dict) and r.get("name") == "sentinel-stack":
+            units = list(r.get("service_units") or [])
+            if "fritshield-unity-hud.service" not in units:
+                units.append("fritshield-unity-hud.service")
+                r["service_units"] = units
+                changed = True
+    if changed:
+        tmp = f"{p}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+PY
+fi
+
+if [[ -d "${OPT_BASE_DIR}" && -d "${SRC_UNITY_DIR}" && -f "${SRC_UNITY_DIR}/hud_server.py" ]]; then
+    rm -rf "${OPT_BASE_DIR}/fritshield_unity"
+    cp -r "${SRC_UNITY_DIR}" "${OPT_BASE_DIR}/fritshield_unity"
+    find "${OPT_BASE_DIR}/fritshield_unity" -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    chmod -R a+rX "${OPT_BASE_DIR}/fritshield_unity"
+fi
+HELPER_EOF
+    chmod 700 "${CLEAR_HELPER}"
+
+    if [[ "${CAN_WRITE_DIRECT}" -eq 1 ]]; then
+        /bin/bash "${CLEAR_HELPER}" "${OPTOUT_FILE}" "${UPDATER_CONF}" "${REPOS_MANIFEST}" "${REPO_DIR}/fritshield_unity" "${OPT_BASE_DIR}"
+    elif [[ -t 0 ]] && command -v sudo >/dev/null 2>&1; then
+        echo "[INFO] Clearing FritShield Unity opt-out flag (${OPTOUT_FILE}) via sudo..."
+        sudo /bin/bash "${CLEAR_HELPER}" "${OPTOUT_FILE}" "${UPDATER_CONF}" "${REPOS_MANIFEST}" "${REPO_DIR}/fritshield_unity" "${OPT_BASE_DIR}"
+    elif command -v pkexec >/dev/null 2>&1; then
+        echo "[INFO] Clearing FritShield Unity opt-out flag (${OPTOUT_FILE}) via pkexec..."
+        pkexec /bin/bash "${CLEAR_HELPER}" "${OPTOUT_FILE}" "${UPDATER_CONF}" "${REPOS_MANIFEST}" "${REPO_DIR}/fritshield_unity" "${OPT_BASE_DIR}"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo /bin/bash "${CLEAR_HELPER}" "${OPTOUT_FILE}" "${UPDATER_CONF}" "${REPOS_MANIFEST}" "${REPO_DIR}/fritshield_unity" "${OPT_BASE_DIR}"
+    else
+        rm -f "${CLEAR_HELPER}"
+        echo "[WARN] Could not elevate to clear ${OPTOUT_FILE}; remove it manually as root to re-enable auto-updates." >&2
+    fi
+    rm -f "${CLEAR_HELPER}"
+    if [[ ! -e "${OPTOUT_FILE}" ]]; then
+        echo "[OK] Cleared FritShield Unity opt-out state (${OPTOUT_FILE})."
+    fi
+fi
+
 # Prefer installed /opt/sentinel-healer/fritshield_unity when present, otherwise use repo checkout
 UNITY_PYTHONPATH="${REPO_DIR}"
-if [[ -d /opt/sentinel-healer/fritshield_unity && -f /opt/sentinel-healer/fritshield_unity/hud_server.py ]]; then
-    UNITY_PYTHONPATH="/opt/sentinel-healer"
+if [[ -d "${OPT_BASE_DIR}/fritshield_unity" && -f "${OPT_BASE_DIR}/fritshield_unity/hud_server.py" ]]; then
+    UNITY_PYTHONPATH="${OPT_BASE_DIR}"
 fi
 
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
