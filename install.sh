@@ -470,12 +470,25 @@ if [ -d "${SCRIPT_DIR}/mobileman" ]; then
     cp -r "${SCRIPT_DIR}/mobileman" /opt/sentinel-healer/mobileman
     chmod -R go-w,a+rX /opt/sentinel-healer/mobileman
 fi
-mkdir -p /opt/sentinel-healer/scripts
+mkdir -p /opt/sentinel-healer/scripts /opt/sentinel-healer/packages
 for op_script in install-unity-hud.sh uninstall-unity-hud.sh post-install-check.sh build_gemma_modelfiles.py run_gemma_drills.py train_gemma_from_gaps.py; do
     if [ -f "${SCRIPT_DIR}/scripts/${op_script}" ]; then
         install -m 755 "${SCRIPT_DIR}/scripts/${op_script}" "/opt/sentinel-healer/scripts/${op_script}"
     fi
 done
+# Stage lightweight Workstation Node .deb so Host Hive (:8790/workstation) can bootstrap LAN workstations with zero git clone
+if command -v dpkg-deb >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/deb_builder/build_debs.py" ]; then
+    NODE_STAGE_TMP="$(mktemp -d /tmp/fritshield-node-deb.XXXXXX)"
+    if python3 "${SCRIPT_DIR}/deb_builder/build_debs.py" --role node --out-dir "$NODE_STAGE_TMP" >/dev/null 2>&1; then
+        for built_node_deb in "${NODE_STAGE_TMP}"/fritshield-unity-node_*_amd64.deb; do
+            if [ -f "$built_node_deb" ]; then
+                install -m 644 "$built_node_deb" /opt/sentinel-healer/packages/fritshield-unity-node_latest_amd64.deb
+                break
+            fi
+        done
+    fi
+    rm -rf "$NODE_STAGE_TMP"
+fi
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
 chmod 644 /opt/sentinel-healer/VERSION
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/sentinel-healer/mobile_devices /etc/sentinel-healer/tls /etc/fritshield

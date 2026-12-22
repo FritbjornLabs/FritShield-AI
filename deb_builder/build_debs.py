@@ -151,6 +151,215 @@ def _install_hicolor_icons(root: Path) -> None:
             _copy_file(png_src, icon_base / f"{sz}x{sz}" / "apps" / "fritshield-unity.png", 0o644)
 
 
+def _resolve_build_commit() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return PKG_VERSION
+
+
+def _build_workstation_setup_cli() -> str:
+    return """#!/usr/bin/env bash
+# /usr/bin/fritshield-workstation-setup — Zero-Clone Workstation AI Chooser & Hive Pairing CLI
+set -euo pipefail
+
+TIER_ARG=""
+NO_AI_ARG=0
+MODEL_ARG=""
+HOST_ARG=""
+PAIR_CODE=""
+HOST_PUBKEY_FILE=""
+HOST_PUBKEY_B64=""
+SKIP_OLLAMA=0
+STATUS_ONLY=0
+TOKEN_FILE="/var/lib/fritshield/node.token"
+
+usage() {
+    cat <<'EOF'
+Usage: sudo fritshield-workstation-setup [OPTIONS]
+
+Configures lightweight local AI (or zero-AI mode) and pairs this Workstation Node
+with a FritShield Host Hive — zero git clone in $HOME required.
+
+Options:
+  --model <TAG>            Choose any local Ollama model (e.g. qwen2.5:1.5b, qwen2.5:0.5b,
+                           llama3.2:1b, phi4-mini, gemma4-fast)
+  --no-ai                  Disable local AI completely (0 MB RAM deterministic_only + Host AI)
+  --tier <0|1|2|3>         Explicitly force hardware tier
+  --host <URL>             FritShield Host Hive URL (e.g. http://192.168.12.10:8790)
+  --pair <CODE>            Single-use Host pairing code (e.g. FRIT-XXXX-XXXX-XXXX)
+  --host-pubkey-b64 <B64>  Pin Host Ed25519 C2 public key (raw base64)
+  --host-pubkey-file <P>   Pin Host Ed25519 C2 public key (PEM file)
+  --skip-ollama-install    Configure tier/pairing without downloading Ollama or model weights
+  --status                 Show current workstation AI tier, model, and daemon status
+  -h, --help               Show this help message
+
+Default Auto-Tiered Lightweight Workstation AI (100% User-Overridable):
+  * 4-6 GB RAM laptops     -> qwen2.5:0.5b (~400 MB)
+  * Standard CPU PCs       -> qwen2.5:1.5b (~1.0 GB)
+  * GPU / 16 GB+ RAM PCs   -> gemma4-fast (or gemma4-smart on >=8 GB VRAM)
+
+Third-Party AI "AS IS" Disclosure:
+  Ollama, Qwen, Gemma, Gemini, and any user-selected AI models are independent
+  third-party software provided strictly "AS IS" under their respective upstream
+  licenses without warranty or vendor affiliation. You are free to choose any
+  model or run with --no-ai.
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --tier) TIER_ARG="${2:-}"; shift 2 ;;
+        --no-ai|--deterministic) NO_AI_ARG=1; TIER_ARG="0"; shift ;;
+        --model) MODEL_ARG="${2:-}"; shift 2 ;;
+        --model=*) MODEL_ARG="${1#*=}"; shift ;;
+        --host) HOST_ARG="${2:-}"; shift 2 ;;
+        --host=*) HOST_ARG="${1#*=}"; shift ;;
+        --pair) PAIR_CODE="${2:-}"; shift 2 ;;
+        --pair=*) PAIR_CODE="${1#*=}"; shift ;;
+        --host-pubkey-file) HOST_PUBKEY_FILE="${2:-}"; shift 2 ;;
+        --host-pubkey-b64) HOST_PUBKEY_B64="${2:-}"; shift 2 ;;
+        --skip-ollama-install) SKIP_OLLAMA=1; shift ;;
+        --status) STATUS_ONLY=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "[ERROR] Unknown option: $1 (run with --help)" >&2; exit 2 ;;
+    esac
+done
+
+cat <<'BANNER'
+================================================================================
+  FritShield Workstation Node — Lightweight AI & Third-Party "AS IS" Notice
+--------------------------------------------------------------------------------
+  * Default Workstation AI: Auto-selects compact, fast local AI sized for
+    client hardware (qwen2.5:0.5b ~400 MB on 4-6 GB laptops, qwen2.5:1.5b ~1 GB
+    on standard CPU PCs, gemma4-fast only on GPU / 16 GB+ RAM systems).
+  * Unrestricted User Choice: Switch models anytime via --model <tag>, inside
+    the local HUD AI Settings, or disable local AI completely via --no-ai.
+  * Third-Party Software ("AS IS"): Ollama, Qwen, Gemma, Gemini, and user-chosen
+    models are independent 3rd-party software provided strictly "AS IS" under
+    their upstream licenses without warranty or Fritbjorn Labs endorsement.
+================================================================================
+BANNER
+
+if [ "$STATUS_ONLY" -eq 1 ]; then
+    echo ""
+    if [ -f /etc/fritnet/client_tier.json ]; then
+        cat /etc/fritnet/client_tier.json
+    else
+        /usr/bin/python3 /opt/sentinel-healer/client/hardware_profiler.py
+    fi
+    echo ""
+    systemctl status fritnet-client-ai.service fritshield-updater.service --no-pager 2>/dev/null || true
+    exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "[ERROR] Run as root: sudo fritshield-workstation-setup $*" >&2
+    exit 1
+fi
+
+mkdir -p /etc/fritnet /etc/fritshield /var/lib/fritshield /var/lib/fritshield/quarantine /run/fritshield
+
+PROF_ARGS=(--write-config --apply-systemd)
+[ "$NO_AI_ARG" -eq 1 ] && PROF_ARGS+=(--no-ai)
+[ -n "$TIER_ARG" ] && [ "$NO_AI_ARG" -eq 0 ] && PROF_ARGS+=(--tier "$TIER_ARG")
+[ -n "$MODEL_ARG" ] && [ "$NO_AI_ARG" -eq 0 ] && PROF_ARGS+=(--model "$MODEL_ARG")
+/usr/bin/python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}" >/dev/null
+if [ -f /etc/fritnet/client_tier.json ] && getent group fritshield >/dev/null 2>&1; then
+    chown root:fritshield /etc/fritnet/client_tier.json
+    chmod 644 /etc/fritnet/client_tier.json
+fi
+
+AI_MODE="$(/usr/bin/python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("ai_mode", "deterministic_only"))')"
+TIER_NUM="$(/usr/bin/python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("tier", 0))')"
+MODEL_NAME="$(/usr/bin/python3 -c 'import json; print(json.load(open("/etc/fritnet/client_tier.json")).get("model") or "")')"
+echo "[workstation] Selected Tier ${TIER_NUM} (ai_mode=${AI_MODE}, model=${MODEL_NAME:-none})."
+
+if [ -n "$HOST_PUBKEY_FILE" ] && [ -f "$HOST_PUBKEY_FILE" ] && [ ! -L "$HOST_PUBKEY_FILE" ]; then
+    install -m 644 -o root -g fritshield "$HOST_PUBKEY_FILE" /etc/fritshield/host_pubkey.ed25519
+elif [ -n "$HOST_PUBKEY_B64" ]; then
+    /usr/bin/python3 - "$HOST_PUBKEY_B64" <<'PY'
+import base64, sys
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives import serialization
+raw = base64.b64decode(sys.argv[1].strip())
+pub = Ed25519PublicKey.from_public_bytes(raw)
+pem = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+with open("/etc/fritshield/host_pubkey.ed25519", "wb") as f:
+    f.write(pem)
+PY
+    chown root:fritshield /etc/fritshield/host_pubkey.ed25519 2>/dev/null || true
+    chmod 644 /etc/fritshield/host_pubkey.ed25519
+fi
+
+if [ -n "$PAIR_CODE" ]; then
+    PAIR_CMD=(/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --once --pair "$PAIR_CODE" --token-path "$TOKEN_FILE" --host-pubkey /etc/fritshield/host_pubkey.ed25519)
+    [ -n "$HOST_ARG" ] && PAIR_CMD+=(--host "$HOST_ARG")
+    "${PAIR_CMD[@]}"
+fi
+
+if getent passwd fritshield >/dev/null 2>&1; then
+    chown -R fritshield:fritshield /var/lib/fritshield /run/fritshield
+    chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
+    chmod 755 /run/fritshield
+fi
+
+if [ "$AI_MODE" = "ollama" ] && [ "$SKIP_OLLAMA" -eq 0 ]; then
+    if ! command -v ollama >/dev/null 2>&1; then
+        echo "[workstation] Installing third-party Ollama runtime..."
+        curl -fsSL https://ollama.com/install.sh | sh
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl enable --now ollama.service >/dev/null 2>&1 || true
+    fi
+    if command -v ollama >/dev/null 2>&1 && [ -n "$MODEL_NAME" ]; then
+        if [ "$MODEL_NAME" = "gemma4-fast" ] && [ -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast ]; then
+            echo "[workstation] Pulling gemma4:e2b & building gemma4-fast..."
+            (ollama pull gemma4:e2b && ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast) || echo "[WARN] Could not pull gemma4-fast; client will auto-fallback cleanly."
+        else
+            echo "[workstation] Pulling lightweight model '${MODEL_NAME}'..."
+            ollama pull "$MODEL_NAME" || echo "[WARN] Could not pull ${MODEL_NAME}; client will auto-fallback cleanly."
+        fi
+    fi
+elif [ "$AI_MODE" != "ollama" ]; then
+    echo "[workstation] Local AI disabled (0 MB RAM deterministic_only + Host-delegated AI)."
+fi
+
+if [ -n "$HOST_ARG" ]; then
+    mkdir -p /etc/systemd/system/fritnet-client-ai.service.d
+    cat > /etc/systemd/system/fritnet-client-ai.service.d/host.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --host ${HOST_ARG} --interval 60 --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
+EOF
+    chmod 644 /etc/systemd/system/fritnet-client-ai.service.d/host.conf
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    if [ "${TIER_NUM:-0}" -le 2 ] 2>/dev/null; then
+        systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
+    fi
+    systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
+    systemctl enable --now auditd.service >/dev/null 2>&1 || true
+    systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true
+    systemctl restart fritnet-client-ai.service >/dev/null 2>&1 || true
+    systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
+fi
+
+echo "[OK] Workstation Node configured (tier=${TIER_NUM}, ai_mode=${AI_MODE}, model=${MODEL_NAME:-none})."
+"""
+
+
 def _build_webapp_ui_launcher() -> str:
     return """#!/usr/bin/env bash
 set -euo pipefail
@@ -611,6 +820,7 @@ exit 0
             # Full-Stack Host / Node .deb packages
             _copy_tree(REPO_ROOT / "fritshield_unity", lib_dir / "fritshield_unity")
             _copy_tree(REPO_ROOT / "fritshield_unity", opt_dir / "fritshield_unity")
+            _write_text(opt_dir / "VERSION", f"{_resolve_build_commit()}\n", 0o644)
 
             _copy_file(REPO_ROOT / "fritnet_hive.py", opt_dir / "fritnet_hive.py", 0o755)
             for shared_pkg in ("sentinel_modules", "client", "updater"):
@@ -630,7 +840,25 @@ exit 0
                     _copy_file(REPO_ROOT / "scripts" / sc, opt_dir / "scripts" / sc, 0o755)
                 for helper in ("fritshield-nft-lockdown", "fritshield-key-promote"):
                     _copy_file(REPO_ROOT / "scripts" / helper, libexec_dir / helper, 0o755)
+                _copy_file(REPO_ROOT / "ollama" / "Modelfile.gemma4-fast", opt_dir / "ollama" / "Modelfile.gemma4-fast", 0o644)
                 _copy_file(REPO_ROOT / "config" / "sudoers.d" / "fritshield-c2", sudoers_dir / "fritshield-c2", 0o440)
+                _write_text(
+                    root / "etc" / "audit" / "rules.d" / "99-fritshield-client.rules",
+                    (
+                        "# FritShield Workstation Kernel Audit Rules (low-overhead watch rules)\n"
+                        "-b 4096\n"
+                        "-w /etc/passwd -p wa -k fritshield_identity\n"
+                        "-w /etc/shadow -p wa -k fritshield_identity\n"
+                        "-w /etc/sudoers -p wa -k fritshield_persistence\n"
+                        "-w /etc/sudoers.d/ -p wa -k fritshield_persistence\n"
+                        "-w /etc/systemd/system/ -p wa -k fritshield_persistence\n"
+                        "-w /etc/fritshield/ -p wa -k fritshield_selfdefense\n"
+                        "-w /opt/sentinel-healer/sentinel_modules/ -p wa -k fritshield_selfdefense\n"
+                        "-w /etc/audit/rules.d/ -p wa -k fritshield_selfdefense\n"
+                    ),
+                    0o640,
+                )
+                _write_text(bin_dir / "fritshield-workstation-setup", _build_workstation_setup_cli(), 0o755)
                 for unit_name in ("fritnet-client-ai.service", "fritshield-updater.service"):
                     _copy_file(REPO_ROOT / "systemd" / unit_name, sys_unit_dir / unit_name, 0o644)
 
@@ -691,9 +919,34 @@ Description: {spec['summary']}
  {spec['description']}
 """
             _write_text(debian / "control", control, 0o644)
-            _write_text(debian / "conffiles", "/etc/fritshield-unity/role.conf\n", 0o644)
+            conffiles_list = ["/etc/fritshield-unity/role.conf"]
+            if role == "node":
+                conffiles_list.append("/etc/audit/rules.d/99-fritshield-client.rules")
+            _write_text(debian / "conffiles", "\n".join(conffiles_list) + "\n", 0o644)
 
-            postinst = """#!/bin/sh
+            node_postinst_extra = ""
+            if role == "node":
+                node_postinst_extra = """
+    if [ ! -f /etc/fritnet/client_tier.json ] && [ -f /opt/sentinel-healer/client/hardware_profiler.py ]; then
+        /usr/bin/python3 /opt/sentinel-healer/client/hardware_profiler.py --write-config --apply-systemd >/dev/null 2>&1 || true
+        chown root:fritshield /etc/fritnet/client_tier.json 2>/dev/null || true
+        chmod 644 /etc/fritnet/client_tier.json 2>/dev/null || true
+    fi
+    if command -v augenrules >/dev/null 2>&1; then
+        augenrules --load >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
+        systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
+        systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true
+        systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
+    fi
+    echo "[FritShield Node] Auto-tiered lightweight workstation AI configured."
+    echo "[FritShield Node] Third-Party AI Notice: Ollama/Qwen/Gemma/Gemini models are 3rd-party software provided AS IS."
+    echo "[FritShield Node] Pair & customize AI anytime: sudo fritshield-workstation-setup --pair <CODE> [--model <tag> | --no-ai]"
+"""
+
+            postinst = f"""#!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
     rm -f /etc/fritshield-unity/disabled
@@ -709,7 +962,7 @@ if [ "$1" = "configure" ]; then
     chown -R fritshield:fritshield /var/lib/fritshield
     chmod 700 /var/lib/fritshield /var/lib/fritshield/quarantine
     chown fritshield:fritshield /run/fritshield
-    chmod 755 /run/fritshield
+    chmod 755 /run/fritshield{node_postinst_extra}
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
         if command -v ollama >/dev/null 2>&1 && (

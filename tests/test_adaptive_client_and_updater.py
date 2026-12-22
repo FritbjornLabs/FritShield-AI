@@ -44,38 +44,50 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             validate_64bit_architecture("i686")
 
-        # Low-resource laptops (<8 GB RAM or <4 cores) default to Tier 0 (deterministic_only + Host-delegated AI)
-        t0_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
+        # Ultra-low-resource (<3.5 GB RAM or 1 core) defaults to Tier 0 (deterministic_only + Host-delegated AI)
+        t0_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=3.0, vram_gb=0.0)
         self.assertEqual(t0_low["tier"], 0)
         self.assertEqual(t0_low["ai_mode"], "deterministic_only")
         self.assertIsNone(t0_low["model"])
+        self.assertIn("AS IS", t0_low["third_party_ai_notice"])
 
-        t0_2core = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0)
-        self.assertEqual(t0_2core["tier"], 0)
-        self.assertEqual(t0_2core["ai_mode"], "deterministic_only")
-
-        # Explicit --tier 1 override still builds Tier 1 profile
-        t1_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0, tier_override=1)
+        # 4-6 GB RAM laptops auto-select lightweight Tier 1 (qwen2.5:0.5b ~400 MB)
+        t1_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
         self.assertEqual(t1_low["tier"], 1)
         self.assertEqual(t1_low["model"], "qwen2.5:0.5b")
         self.assertEqual(t1_low["num_threads"], 1)
         self.assertEqual(t1_low["num_ctx"], 1024)
 
-        t1_hi = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0, tier_override=1)
+        # 2-core >=6 GB RAM laptops auto-select Tier 1 (qwen2.5:1.5b ~1 GB)
+        t1_hi = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0)
         self.assertEqual(t1_hi["tier"], 1)
         self.assertEqual(t1_hi["model"], "qwen2.5:1.5b")
 
-        # Tier 2: 4-core 8GB -> gemma4-fast, num_ctx=2048
+        # Tier 2: Standard CPU-only workstation (4-core 8 GB, 0 VRAM) -> lightweight qwen2.5:1.5b (~1 GB), num_ctx=2048
         t2 = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=8.0, vram_gb=0.0)
         self.assertEqual(t2["tier"], 2)
-        self.assertEqual(t2["model"], "gemma4-fast")
+        self.assertEqual(t2["model"], "qwen2.5:1.5b")
         self.assertEqual(t2["num_threads"], 2)
         self.assertEqual(t2["num_ctx"], 2048)
 
-        # Tier 3: GPU >= 6GB -> gemma4-smart
+        # Tier 3: 16 GB+ RAM or 4 GB GPU -> gemma4-fast; >=8 GB GPU VRAM -> gemma4-smart
+        t3_16g = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=16.0, vram_gb=0.0)
+        self.assertEqual(t3_16g["tier"], 3)
+        self.assertEqual(t3_16g["model"], "gemma4-fast")
+
         t3 = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=8.0, vram_gb=8.0)
         self.assertEqual(t3["tier"], 3)
         self.assertEqual(t3["model"], "gemma4-smart")
+
+        # User choice overrides: custom third-party model tag or 'none' (No-AI deterministic mode)
+        t_custom = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=8.0, vram_gb=0.0, model_override="llama3.2:1b")
+        self.assertEqual(t_custom["model"], "llama3.2:1b")
+        self.assertTrue(t_custom["user_overridden"])
+
+        t_no_ai = detect_hardware_profile(arch="x86_64", cpu_cores=8, ram_gb=32.0, vram_gb=8.0, model_override="none")
+        self.assertEqual(t_no_ai["tier"], 0)
+        self.assertEqual(t_no_ai["ai_mode"], "deterministic_only")
+        self.assertIsNone(t_no_ai["model"])
 
         cfg_path = str(self.root / "client_tier.json")
         dropin_path = str(self.root / "fritnet-limits.conf")

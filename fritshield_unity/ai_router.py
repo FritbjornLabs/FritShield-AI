@@ -38,6 +38,37 @@ from .skillset import ALLOWED_NODE_C2_ACTIONS, ALLOWED_POSTURES, SkillExecutor, 
 
 VALID_PROVIDERS = ("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto")
 
+RECOMMENDED_MODELS: List[Dict[str, str]] = [
+    {"id": "qwen2.5:0.5b", "tier": "Workstation Ultra-Light (~400 MB)", "desc": "Fast local CPU model for 4-6 GB laptops"},
+    {"id": "qwen2.5:1.5b", "tier": "Workstation Standard (~1.0 GB)", "desc": "Default lightweight CPU model for standard workstations"},
+    {"id": "gemma4-fast", "tier": "GPU / 16 GB+ Workstation & Host", "desc": "Knowledgebank-packaged local Gemma 4 fast profile"},
+    {"id": "gemma4-smart", "tier": "Host / 8 GB+ VRAM GPU", "desc": "Deep local Gemma 4 reasoning profile"},
+]
+
+THIRD_PARTY_AI_NOTICE = (
+    "Third-party AI runtimes and models (including Ollama, Qwen, Gemma, Gemini, or any custom model you select) "
+    "are independent third-party software provided strictly 'AS IS' without warranty under their respective upstream "
+    "licenses. Fritbjorn Labs is not affiliated with or endorsed by any AI vendor. You have unrestricted freedom to "
+    "choose any compatible model, supply your own BYOK key, or run in Deterministic ($0 / 0 MB, No AI) mode."
+)
+
+
+def _detect_default_ollama_model(role: str = "host", tier_path: str = "/etc/fritnet/client_tier.json") -> str:
+    """Selects lightweight workstation model from client_tier.json on Nodes, or gemma4-fast on Hosts."""
+    if role == "node":
+        if os.path.isfile(tier_path) and not os.path.islink(tier_path):
+            try:
+                with open(tier_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and data.get("model"):
+                    m = str(data["model"]).strip()
+                    if re.match(r"^[A-Za-z0-9._:-]+$", m):
+                        return m
+            except Exception:
+                pass
+        return "qwen2.5:1.5b"
+    return "gemma4-fast"
+
 
 class CloudKeyStore:
     """Write-only 0600 local BYOK storage for optional Cloud Gemini API key (never echoed back)."""
@@ -109,17 +140,57 @@ class UnityAIRouter:
         cloud_keys: Optional[CloudKeyStore] = None,
         provider: str = "deterministic",
         ollama_url: str = "http://127.0.0.1:11434/api/chat",
-        ollama_model: str = "gemma4-fast",
+        ollama_model: Optional[str] = None,
         cloud_model: str = "gemini-flash-lite-latest",
         use_ollama: bool = False,
+        prefs_path: Optional[Path] = None,
+        default_role: str = "host",
     ) -> None:
         self.executor = executor
         self.hive_bus = hive_bus
         self.cloud_keys = cloud_keys
+        self.prefs_path = Path(prefs_path) if prefs_path else None
         self.provider = "local_ollama" if use_ollama else (provider if provider in VALID_PROVIDERS else "deterministic")
         self.ollama_url = ollama_url
-        self.ollama_model = ollama_model
+        self.ollama_model = ollama_model or _detect_default_ollama_model(role=default_role)
         self.cloud_model = cloud_model
+        self._load_saved_prefs()
+
+    def _load_saved_prefs(self) -> None:
+        if not self.prefs_path or not self.prefs_path.is_file() or self.prefs_path.is_symlink():
+            return
+        try:
+            data = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            p = data.get("provider")
+            if p in VALID_PROVIDERS:
+                self.provider = p
+            om = str(data.get("ollama_model") or "").strip()[:64]
+            if om and re.match(r"^[A-Za-z0-9._:-]+$", om):
+                self.ollama_model = om
+            cm = str(data.get("cloud_model") or "").strip()[:64]
+            if cm and re.match(r"^[A-Za-z0-9._-]+$", cm):
+                self.cloud_model = cm
+        except Exception:
+            pass
+
+    def _save_prefs(self) -> None:
+        if not self.prefs_path or self.prefs_path.is_symlink():
+            return
+        try:
+            self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.prefs_path.with_suffix(f".tmp.{os.getpid()}")
+            payload = {
+                "provider": self.provider,
+                "ollama_model": self.ollama_model,
+                "cloud_model": self.cloud_model,
+            }
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.prefs_path)
+        except OSError:
+            pass
 
     @property
     def use_ollama(self) -> bool:
@@ -144,7 +215,34 @@ class UnityAIRouter:
             clean_cm = str(cloud_model).strip()[:64]
             if re.match(r"^[A-Za-z0-9._-]+$", clean_cm):
                 self.cloud_model = clean_cm
+        self._save_prefs()
         return self.engine_status()
+
+    def list_available_ollama_models(self) -> Dict[str, Any]:
+        """Discovers locally pulled Ollama models on loopback 127.0.0.1:11434 alongside recommended profiles."""
+        installed: List[str] = []
+        tags_url = self.ollama_url.rsplit("/api/", 1)[0] + "/api/tags" if "/api/" in self.ollama_url else "http://127.0.0.1:11434/api/tags"
+        reachable = False
+        try:
+            with urllib.request.urlopen(tags_url, timeout=1.5) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+                reachable = True
+            for item in (raw.get("models") or []) if isinstance(raw, dict) else []:
+                if isinstance(item, dict) and item.get("name"):
+                    name = str(item["name"]).strip()
+                    if re.match(r"^[A-Za-z0-9._:-]+$", name) and name not in installed:
+                        installed.append(name)
+        except Exception:
+            reachable = False
+        return {
+            "ollama_reachable": reachable,
+            "installed_models": installed,
+            "recommended_models": list(RECOMMENDED_MODELS),
+            "active_ollama_model": self.ollama_model,
+            "active_cloud_model": self.cloud_model,
+            "active_provider": self.provider,
+            "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
+        }
 
     def engine_status(self) -> Dict[str, Any]:
         return {
@@ -152,6 +250,8 @@ class UnityAIRouter:
             "available_providers": list(VALID_PROVIDERS),
             "ollama_model": self.ollama_model,
             "cloud_model": self.cloud_model,
+            "recommended_models": list(RECOMMENDED_MODELS),
+            "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
             "cloud_key": self.cloud_keys.status() if self.cloud_keys else {"configured": False, "source": "none", "fingerprint": None},
         }
 

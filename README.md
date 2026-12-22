@@ -12,9 +12,12 @@ While Sentinel Stack already delivers broad autonomous endpoint and perimeter pr
 
 ---
 
-## Third-Party Non-Affiliation & Disclaimer
+## Third-Party Non-Affiliation, "AS IS" AI & Unrestricted User Choice Disclosure
 
-Fritbjörn Labs and MindHive Systems are independent projects and are **not** affiliated with, endorsed by, sponsored by, or officially associated with **Google** (including **Gemini** and **Gemma**), **Ollama**, any **CLI** tools or vendors, or any other third-party entity, software project, model, or service.
+Fritbjörn Labs and MindHive Systems are independent projects and are **not** affiliated with, endorsed by, sponsored by, or officially associated with **Google** (including **Gemini**, **Gemma**, and **Antigravity**), **Alibaba Cloud / Qwen**, **Ollama**, **Meta**, **Microsoft**, **Mistral**, any **CLI** tools or vendors, or any other third-party entity, software project, model, or service.
+
+- **Third-Party AI Provided Strictly "AS IS":** Any default or recommended AI runtimes and model weights (such as lightweight workstation defaults `qwen2.5:0.5b` / `qwen2.5:1.5b`, Host/GPU profiles `gemma4-fast` / `gemma4-smart`, or optional BYOK cloud models) are **independent third-party software** governed exclusively by their respective upstream licenses and provided **"AS IS"** without warranty of any kind.
+- **100% User Choice (Bring Your Own AI or Run Zero-AI):** You are never locked into a default model. Override or swap models anytime via `--model <any-ollama-tag>`, `sudo fritshield-workstation-setup --model <tag>`, the in-HUD **Model ⚙** selector, BYOK cloud credentials, or disable local AI completely via `--no-ai` (`--tier 0` / Deterministic 0 MB mode).
 
 All third-party trademarks, trade names, and logos belong to their respective owners. References to third-party tools, models, or services describe compatibility or user-configured integrations only and do not imply any partnership, sponsorship, or warranty by those third parties.
 
@@ -246,7 +249,8 @@ sentinel-stack/
 │   ├── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
 │   └── tools/agent_hands.ts            # OpenCode native tool bridge to /usr/local/bin/agent-hands
 ├── deb_builder/
-│   └── build_debs.py                   # Builds fritshield-unity, fritshield-unity-host & fritshield-unity-node .debs
+│   ├── build_debs.py                   # Builds fritshield-unity, fritshield-unity-host & fritshield-unity-node .debs
+│   └── build_apt_repo.py               # Builds static HTTPS APT repo (Packages.gz, Release & install-workstation.sh)
 ├── fritshield_unity/                   # Loopback (127.0.0.1:8797) Zero-CLI HUD, CLI dropdown & Composable GenUI engine
 ├── scripts/
 │   ├── install-unity-hud.sh            # Self-service Unity HUD installer (clears /etc/fritshield-unity/disabled opt-out)
@@ -266,7 +270,37 @@ sentinel-stack/
 
 ## Quickstart Installation
 
-### 1. Clone the Repository
+### Option A — Client Workstation Node (Zero Git Clone / Lightweight AI via APT or LAN)
+
+Client workstations and laptops do **not** need to clone the full `sentinel-stack` repository into `$HOME` or install Host-only daemons (`sentinel-healer`, `clamav-daemon`, Host Hive `:8790`). Deploy the role-locked `fritshield-unity-node` package directly from the official HTTPS APT repository or from your local Host Hive over LAN:
+
+```bash
+# 1a. Public HTTPS APT deployment (zero git clone in $HOME, auto-tiered lightweight AI)
+curl -fsSL https://fritbjornlabs.com/apt/install-workstation.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX
+
+# 1b. Or bootstrap directly over LAN from your local Host Hive (:8790) with auto-pinned Ed25519 C2 key
+curl -fsSL http://<host-lan-ip>:8790/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX
+
+# 1c. Or direct 1-file .deb install
+curl -fLO https://fritbjornlabs.com/apt/fritshield-unity-node_latest_amd64.deb
+sudo apt install ./fritshield-unity-node_latest_amd64.deb
+sudo fritshield-workstation-setup --pair FRIT-XXXX-XXXX-XXXX
+```
+
+#### Workstation Lightweight Default AI Matrix & User Model Override
+
+| Workstation Hardware | Auto-Selected Default AI | Footprint | Override / Disable Anytime |
+|---|---|---|---|
+| **< 3.5 GB RAM or 1 core** | Tier 0: `deterministic_only` (Host-delegated AI) | **0 MB** local AI | `sudo fritshield-workstation-setup --no-ai` |
+| **4–6 GB RAM laptops** | Tier 1: `qwen2.5:0.5b` (3rd-party, Apache-2.0) | **~400 MB** | `sudo fritshield-workstation-setup --model <any-tag>` |
+| **Standard CPU PCs (4+ cores, 7–15 GB RAM)** | Tier 2: `qwen2.5:1.5b` (3rd-party, Apache-2.0) | **~1.0 GB** | `sudo fritshield-workstation-setup --model <any-tag>` |
+| **Discrete GPU (>= 4 GB VRAM) or 16 GB+ RAM** | Tier 3: `gemma4-fast` (`gemma4-smart` on >= 8 GB VRAM) | **~3.3–6.6 GB** | Or switch models live in the Unity HUD **Model ⚙** dialog |
+
+---
+
+### Option B — Host Hub / Full Source Deployment (`sentinel-stack`)
+
+#### 1. Clone the Repository
 
 ```bash
 git clone https://fritbjornlabs.com/repos/sentinel-stack.git

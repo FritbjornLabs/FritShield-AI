@@ -27,6 +27,7 @@ fi
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 
 TIER_ARG=""
+NO_AI_ARG=0
 MODEL_ARG=""
 HOST_ARG=""
 PAIR_CODE=""
@@ -39,14 +40,25 @@ LEGACY_TOKEN_FILE="${TARGET_HOME}/.config/fritshield-net/node.token"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --tier) TIER_ARG="${2:-}"; shift 2 ;;
+        --no-ai|--deterministic) NO_AI_ARG=1; TIER_ARG="0"; shift ;;
         --model) MODEL_ARG="${2:-}"; shift 2 ;;
+        --model=*) MODEL_ARG="${1#*=}"; shift ;;
         --host) HOST_ARG="${2:-}"; shift 2 ;;
         --pair) PAIR_CODE="${2:-}"; shift 2 ;;
         --host-pubkey-file) HOST_PUBKEY_FILE="${2:-}"; shift 2 ;;
         --host-pubkey-b64) HOST_PUBKEY_B64="${2:-}"; shift 2 ;;
         --token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 [--tier 0|1|2|3] [--model MODEL] [--host HOST_URL] [--pair CODE] [--host-pubkey-file PATH | --host-pubkey-b64 B64] [--token-file PATH]"
+            echo "Usage: $0 [--tier 0|1|2|3] [--model MODEL | --no-ai] [--host HOST_URL] [--pair CODE] [--host-pubkey-file PATH | --host-pubkey-b64 B64] [--token-file PATH]"
+            echo ""
+            echo "Default Lightweight Workstation AI Selection (auto-profiled, 100% user-overridable):"
+            echo "  * 4-6 GB RAM laptops     -> qwen2.5:0.5b (~400 MB)"
+            echo "  * Standard CPU PCs       -> qwen2.5:1.5b (~1.0 GB)"
+            echo "  * GPU / 16 GB+ RAM PCs   -> gemma4-fast (or gemma4-smart on >=8 GB VRAM)"
+            echo "  * Custom user AI choice  -> pass --model <any-ollama-tag> or --no-ai (0 MB local AI)"
+            echo ""
+            echo "Third-Party AI Notice: Ollama, Qwen, Gemma, Gemini, and any user-selected AI models"
+            echo "are independent third-party software provided strictly 'AS IS' under their upstream licenses."
             exit 0
             ;;
         *)
@@ -55,6 +67,20 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+cat <<'DISCLOSURE'
+================================================================================
+  FritShield Workstation Node Installer — Lightweight AI & Third-Party Notice
+--------------------------------------------------------------------------------
+  * Auto-Tiered Lightweight AI: Workstations install compact, fast local AI
+    by default (qwen2.5:0.5b ~400 MB on 4-6 GB laptops, qwen2.5:1.5b ~1 GB on
+    standard CPU PCs, gemma4-fast only when discrete GPU or 16 GB+ RAM exists).
+  * 100% User Choice: Override anytime with --model <any-model> or --no-ai.
+  * Third-Party "AS IS" Disclosure: Ollama, Qwen, Gemma, Gemini, and other AI
+    models are independent 3rd-party software provided strictly "AS IS" under
+    their respective upstream licenses without warranty or vendor affiliation.
+================================================================================
+DISCLOSURE
 
 mkdir -p /etc/fritnet /etc/fritshield /opt/sentinel-healer /var/lib/sentinel-healer /var/lib/fritshield /var/lib/fritshield/quarantine /run/fritshield
 
@@ -144,8 +170,9 @@ fi
 
 # Run 64-bit Hardware Profiler
 PROF_ARGS=(--write-config --apply-systemd)
-[ -n "$TIER_ARG" ] && PROF_ARGS+=(--tier "$TIER_ARG")
-[ -n "$MODEL_ARG" ] && PROF_ARGS+=(--model "$MODEL_ARG")
+[ "$NO_AI_ARG" -eq 1 ] && PROF_ARGS+=(--no-ai)
+[ -n "$TIER_ARG" ] && [ "$NO_AI_ARG" -eq 0 ] && PROF_ARGS+=(--tier "$TIER_ARG")
+[ -n "$MODEL_ARG" ] && [ "$NO_AI_ARG" -eq 0 ] && PROF_ARGS+=(--model "$MODEL_ARG")
 python3 /opt/sentinel-healer/client/hardware_profiler.py "${PROF_ARGS[@]}"
 if [ -f /etc/fritnet/client_tier.json ]; then
     chown root:fritshield /etc/fritnet/client_tier.json

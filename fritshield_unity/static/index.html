@@ -27,12 +27,13 @@
       <label class="engine-picker" title="Select AI planning &amp; GenUI synthesis engine (all engines obey the exact same allowlist and 1-click approval guardrails)">
         <span>AI Engine:</span>
         <select id="sel-ai-provider">
-          <option value="deterministic">Deterministic ($0 / 0MB)</option>
+          <option value="deterministic">Deterministic ($0 / 0MB &mdash; No AI)</option>
           <option value="local_ollama">Local Ollama (Private $0)</option>
           <option value="cloud_gemini">Cloud AI (BYOK Gemini)</option>
           <option value="hybrid_auto">Hybrid Auto (Local &rarr; Cloud)</option>
         </select>
       </label>
+      <button id="btn-ai-settings" class="btn btn-ghost btn-sm" type="button" title="Choose any local or BYOK AI model &amp; review third-party AS-IS AI disclosure">Model: <span id="lbl-ai-model">auto</span> &#9881;</button>
       <button id="btn-open-inspector" class="btn btn-ghost btn-sm" type="button" title="Inspect or live-edit the active GenUI v2 Blueprint JSON">{ } Blueprint JSON</button>
       <span id="ledger-pill" class="pill pill-cyan">Ledger: --</span>
     </div>
@@ -258,6 +259,68 @@
       <div id="skills-grid" class="skills-grid"></div>
     </section>
   </main>
+
+  <!-- AI Model Choice, BYOK & Third-Party "AS IS" Disclosure Modal -->
+  <div id="ai-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ai-settings-title">
+    <div class="modal-card">
+      <div class="panel-head">
+        <div>
+          <h2 id="ai-settings-title">Choose Your AI Model &amp; Third-Party &ldquo;AS IS&rdquo; Disclosure</h2>
+          <span class="muted">Pick a lightweight workstation model, any custom third-party Ollama tag, BYOK Cloud AI, or zero-AI Deterministic mode.</span>
+        </div>
+        <button id="btn-close-ai-settings" class="btn btn-danger btn-sm" type="button">Close</button>
+      </div>
+
+      <div style="display:grid;gap:0.75rem;margin-top:0.5rem;">
+        <label style="display:grid;gap:0.25rem;">
+          <strong>1. Execution Mode / Provider</strong>
+          <select id="modal-ai-provider" class="compact-select">
+            <option value="deterministic">Deterministic ($0 / 0 MB RAM &mdash; No Third-Party AI)</option>
+            <option value="local_ollama">Local Ollama (100% Local Loopback 127.0.0.1:11434)</option>
+            <option value="cloud_gemini">Cloud AI (Bring-Your-Own-Key Google Gemini)</option>
+            <option value="hybrid_auto">Hybrid Auto (Local Ollama &rarr; BYOK Cloud &rarr; Deterministic)</option>
+          </select>
+        </label>
+
+        <label style="display:grid;gap:0.25rem;">
+          <strong>2. Quick-Select Local Model (Workstation Lightweight vs. Host GPU)</strong>
+          <select id="modal-ollama-preset" class="compact-select">
+            <option value="">-- Choose a detected or recommended model --</option>
+            <option value="qwen2.5:0.5b">qwen2.5:0.5b (~400 MB &mdash; 4-6 GB Laptops)</option>
+            <option value="qwen2.5:1.5b">qwen2.5:1.5b (~1.0 GB &mdash; Standard CPU Workstations)</option>
+            <option value="gemma4-fast">gemma4-fast (GPU / 16 GB+ Workstation &amp; Host)</option>
+            <option value="gemma4-smart">gemma4-smart (Host / 8 GB+ VRAM GPU)</option>
+          </select>
+        </label>
+
+        <label style="display:grid;gap:0.25rem;">
+          <strong>3. Or Enter Any Custom Local Ollama Model Tag</strong>
+          <input id="modal-ollama-custom" class="compact-input" type="text" placeholder="e.g. qwen2.5:1.5b, llama3.2:1b, phi4-mini, mistral, gemma4-fast" autocomplete="off">
+          <span class="muted" id="modal-ollama-status">Checking local Ollama models on 127.0.0.1:11434...</span>
+        </label>
+
+        <label style="display:grid;gap:0.25rem;">
+          <strong>4. Optional BYOK Cloud Model &amp; API Key (0600 Write-Only Local Vault)</strong>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <input id="modal-cloud-model" class="compact-input" style="flex:1;min-width:180px;" type="text" placeholder="gemini-flash-lite-latest" autocomplete="off">
+            <input id="modal-cloud-key" class="compact-input" style="flex:2;min-width:220px;" type="password" placeholder="Optional: paste Google AI Studio API key (leave blank to keep existing)" autocomplete="off">
+            <button id="btn-clear-cloud-key" class="btn btn-ghost btn-sm" type="button">Clear Key</button>
+          </div>
+          <span class="muted" id="modal-cloud-key-status">Cloud key: not configured</span>
+        </label>
+
+        <div style="padding:0.75rem 0.9rem;border-radius:8px;border:1px solid rgba(245,158,11,0.4);background:rgba(245,158,11,0.08);font-size:0.82rem;line-height:1.45;">
+          <strong style="color:var(--gold);">Third-Party AI &ldquo;AS IS&rdquo; &amp; Non-Affiliation Notice:</strong>
+          Ollama, Qwen, Gemma, Gemini, and any custom third-party AI models are independent software owned by their respective authors and provided strictly <strong>&ldquo;AS IS&rdquo;</strong> without warranty of any kind under their upstream licenses. Fritbj&ouml;rn Labs is not affiliated with or endorsed by any AI vendor. AI outputs can hallucinate or err; every mutating or privileged skill remains gated by FritShield&rsquo;s zero-shell allowlist and human operator approval.
+        </div>
+      </div>
+
+      <div id="ai-settings-msg" class="muted" style="margin-top:0.45rem;"></div>
+      <div class="btn-row" style="margin-top:0.65rem;justify-content:flex-end;">
+        <button id="btn-save-ai-settings" class="btn btn-emerald btn-sm" type="button">Save AI Choice</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Live GenUI v2 Blueprint JSON Inspector & Editor Modal -->
   <div id="inspector-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="inspector-title">
