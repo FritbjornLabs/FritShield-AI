@@ -347,8 +347,11 @@ home = sys.argv[1]
 repos = []
 console_unit = os.path.join(home, ".config", "systemd", "user", "sentinel-console.service")
 console_units = ["sentinel-console.service"] if os.path.isfile(console_unit) else []
+stack_units = ["fritnet-client-ai.service"]
+if not os.path.isfile("/etc/fritshield-unity/disabled"):
+    stack_units.append("fritshield-unity-hud.service")
 specs = [
-    ("sentinel-stack", os.path.join(home, "sentinel-stack"), ["fritnet-client-ai.service", "fritshield-unity-hud.service"]),
+    ("sentinel-stack", os.path.join(home, "sentinel-stack"), stack_units),
     ("sentinel-console", os.path.join(home, "sentinel-console"), console_units),
     ("fritshield-net", os.path.join(home, "fritshield-net"), []),
 ]
@@ -374,17 +377,25 @@ if not os.path.exists("/etc/fritnet/updater.conf"):
     os.chmod("/etc/fritnet/updater.conf", 0o644)
 PY
 
-if [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
+UNITY_OPTED_OUT=0
+if [ -f /etc/fritshield-unity/disabled ]; then
+    UNITY_OPTED_OUT=1
+fi
+if [ "$UNITY_OPTED_OUT" -eq 0 ] && [ -d "${SCRIPT_DIR}/fritshield_unity" ]; then
     rm -rf /opt/sentinel-healer/fritshield_unity
     cp -r "${SCRIPT_DIR}/fritshield_unity" /opt/sentinel-healer/fritshield_unity
     find /opt/sentinel-healer/fritshield_unity -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
     chmod -R a+rX /opt/sentinel-healer/fritshield_unity
 fi
-if [ -f "${SCRIPT_DIR}/scripts/install-unity-hud.sh" ]; then
-    mkdir -p /opt/sentinel-healer/scripts
-    install -m 755 "${SCRIPT_DIR}/scripts/install-unity-hud.sh" /opt/sentinel-healer/scripts/install-unity-hud.sh
-fi
-if [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
+mkdir -p /opt/sentinel-healer/scripts
+for unity_sc in install-unity-hud.sh uninstall-unity-hud.sh; do
+    if [ -f "${SCRIPT_DIR}/scripts/${unity_sc}" ]; then
+        install -m 755 "${SCRIPT_DIR}/scripts/${unity_sc}" "/opt/sentinel-healer/scripts/${unity_sc}"
+    fi
+done
+if [ "$UNITY_OPTED_OUT" -eq 1 ]; then
+    echo "[INFO] FritShield Unity opt-out active (/etc/fritshield-unity/disabled); skipping Unity HUD deployment. Run scripts/install-unity-hud.sh to re-enable."
+elif [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
     TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
     if [ -n "${TARGET_UID}" ]; then
         su - "${TARGET_USER}" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus bash /opt/sentinel-healer/scripts/install-unity-hud.sh --role node" || true

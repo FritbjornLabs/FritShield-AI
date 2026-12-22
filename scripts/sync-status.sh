@@ -107,6 +107,8 @@ if [ -d /opt/sentinel-healer/fritshield_unity ]; then
         fail "fritshield_unity/: differs from repo (/opt/sentinel-healer/fritshield_unity)"
         NEED_INSTALL=1
     fi
+elif [ -f /etc/fritshield-unity/disabled ]; then
+    ok "fritshield_unity/: opted out (/etc/fritshield-unity/disabled)"
 else
     fail "fritshield_unity/: missing at /opt/sentinel-healer/fritshield_unity"
     NEED_INSTALL=1

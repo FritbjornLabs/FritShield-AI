@@ -112,7 +112,9 @@ else
     fi
 
     if [ ! -f "$HUD_UNIT" ]; then
-        if [ -x "${SCRIPT_DIR}/install-unity-hud.sh" ]; then
+        if [ -f /etc/fritshield-unity/disabled ]; then
+            ok "fritshield-unity-hud.service opted out (/etc/fritshield-unity/disabled)"
+        elif [ -x "${SCRIPT_DIR}/install-unity-hud.sh" ]; then
             fail "fritshield-unity-hud.service not installed"
             USER_FIXES+=("reinstall_unity_hud")
         elif [ -x "${CONSOLE_DIR}/install.sh" ]; then

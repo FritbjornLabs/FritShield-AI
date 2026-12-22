@@ -245,7 +245,13 @@ sentinel-stack/
 ├── opencode/
 │   ├── opencode.json                   # Local-first OpenCode configuration (Ollama + tool permissions)
 │   └── tools/agent_hands.ts            # OpenCode native tool bridge to /usr/local/bin/agent-hands
+├── deb_builder/
+│   └── build_debs.py                   # Builds fritshield-unity, fritshield-unity-host & fritshield-unity-node .debs
+├── fritshield_unity/                   # Loopback (127.0.0.1:8797) Zero-CLI HUD, CLI dropdown & Composable GenUI engine
 ├── scripts/
+│   ├── install-unity-hud.sh            # Self-service Unity HUD installer (clears /etc/fritshield-unity/disabled opt-out)
+│   ├── uninstall-unity-hud.sh          # Self-service Unity HUD uninstaller (--dry-run, --purge, opt-out & verification)
+│   ├── post-install-check.sh           # Read-only Host Post-Install Doctor & single-pkexec auto-fixer
 │   ├── sync-status.sh                  # Read-only 3-layer drift check (Repo vs Live PC vs Remote)
 │   ├── release.sh                      # Resumable test -> pkexec install -> SFTP mirror -> verify
 │   └── mirror_sftp.py                  # Idempotent SFTP bare-repo mirror publisher (objects-first)
@@ -364,6 +370,40 @@ sudo sentinel-healer verify-ledger
 sudo sentinel-healer escalate <index>
 sudo sentinel-healer apply-advice <index>
 ```
+
+### FritShield Unity HUD Lifecycle, Uninstallation & Artifact Separation
+
+FritShield Unity HUD (`127.0.0.1:8797`) can be removed or re-installed independently on any Host or Workstation without disabling `fritshield-updater.service` or affecting core security daemons (`sentinel-healer`, `fritnet-host-hive`, `fritnet-client-ai`, `sentinel-console`).
+
+```bash
+# Preview every service, file, symlink, plugin hook, and directory that would be removed (zero changes)
+./scripts/uninstall-unity-hud.sh --dry-run
+
+# Cleanly uninstall Unity HUD runtime & write persistent updater opt-out (/etc/fritshield-unity/disabled)
+./scripts/uninstall-unity-hud.sh
+
+# Uninstall Unity HUD AND purge user config/audit/webapp state
+./scripts/uninstall-unity-hud.sh --purge
+
+# Explicitly re-install Unity HUD (automatically clears /etc/fritshield-unity/disabled opt-out)
+./scripts/install-unity-hud.sh
+
+# Build & manage standalone fritshield-unity Debian package via apt/dpkg
+python3 deb_builder/build_debs.py --role unity
+sudo apt install ./dist/fritshield-unity_0.4.0_amd64.deb
+sudo apt remove fritshield-unity      # or: sudo apt purge fritshield-unity
+```
+
+#### Installed Runtime Artifacts vs. Local Source Checkouts
+
+| Category | Paths | Uninstall Behavior |
+|---|---|---|
+| **Installed System Runtime** | `/opt/sentinel-healer/fritshield_unity/` | Removed by `uninstall-unity-hud.sh` (single `sudo`/`pkexec` prompt) or `apt remove fritshield-unity`. |
+| **Updater Opt-Out & Role State** | `/etc/fritshield-unity/disabled`, `/etc/fritshield-unity/role.conf`, `/etc/fritnet/updater.conf` (`unity_auto_upgrade: false`) | Written on uninstall/`apt remove` so `fritshield-updater.service` stays active for other suite components without reinstalling Unity; cleared automatically by `install-unity-hud.sh` or `apt install`. |
+| **User Service, Launchers, Shortcuts & Icons** | `~/.config/systemd/user/fritshield-unity-hud.service`, `~/.local/bin/fritshield-unity-*`, `~/.local/share/applications/fritshield-unity.desktop`, `~/Desktop/fritshield-unity.desktop`, `~/.local/share/icons/hicolor/*/apps/fritshield-unity.*` | Stopped, disabled, and removed on uninstall (restoring `sentinel-console.desktop` if redirected). |
+| **Plugin / Carrier Hooks & Routes** | `~/.config/fritshield-unity/{plugins,carriers,hooks,mobileman*}`, BashCraft/OpenCode/Antigravity Unity carrier symlinks & stale `:8797` MobileMan route keys | Removed/pruned cleanly so no dangling symlinks or stale MobileMan routing entries remain (preserving Antigravity `agy`, OpenCode, and BashCraft audit ledgers). |
+| **User Config & Audit State** | `~/.config/fritshield-unity`, `~/.local/state/fritshield-unity`, `~/.local/state/fritshield-unity-sandbox` | Preserved by default; deleted only when `--purge` (or `apt purge fritshield-unity`) is passed. |
+| **Local Source Checkouts** | `~/sentinel-stack` (`~/sentinel-stack/fritshield_unity`), `~/fritshield-unity`, `~/bashcraft` | **Strictly protected — NEVER modified or deleted.** `uninstall-unity-hud.sh` checks `git status` and warns if uncommitted work is present while leaving all source checkouts untouched. |
 
 ### Automated Test Suite
 
