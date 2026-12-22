@@ -2167,6 +2167,13 @@
     document.getElementById("btn-role-host").classList.toggle("active", currentState.role === "host");
     document.getElementById("btn-role-node").classList.toggle("active", currentState.role === "node");
     document.getElementById("sel-ai-provider").value = currentState.ai_engine?.provider || "deterministic";
+    const lblAiModel = document.getElementById("lbl-ai-model");
+    if (lblAiModel) {
+      const prov = currentState.ai_engine?.provider || "deterministic";
+      lblAiModel.textContent = prov === "deterministic"
+        ? "Off (0MB)"
+        : (prov === "cloud_gemini" ? (currentState.ai_engine?.cloud_model || "gemini") : (currentState.ai_engine?.ollama_model || "auto"));
+    }
     document.getElementById("ledger-pill").textContent = `Ledger: ${currentState.audit_verify.valid ? "INTACT" : "TAMPERED"} (${currentState.audit_verify.entries})`;
     document.getElementById("cli-prompt-label").textContent = currentState.cli_prompt || "fritshield $";
     renderChips(currentState.role);
@@ -2442,6 +2449,89 @@
   document.getElementById("sel-ai-provider").addEventListener("change", async (e) => {
     await apiPost("/api/v1/ai/engine", { provider: e.target.value });
     await refreshState();
+  });
+
+  async function openAiSettingsModal() {
+    const modal = document.getElementById("ai-settings-modal");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    const eng = currentState?.ai_engine || {};
+    document.getElementById("modal-ai-provider").value = eng.provider || "deterministic";
+    document.getElementById("modal-ollama-custom").value = eng.ollama_model || "";
+    document.getElementById("modal-cloud-model").value = eng.cloud_model || "gemini-flash-lite-latest";
+    document.getElementById("modal-cloud-key").value = "";
+    document.getElementById("ai-settings-msg").textContent = "";
+    const ck = eng.cloud_key || {};
+    document.getElementById("modal-cloud-key-status").textContent = ck.configured
+      ? `Cloud key configured (${ck.source}, ${ck.fingerprint || "hidden"})`
+      : "Cloud key: not configured (100% optional)";
+
+    try {
+      const mres = await apiGet("/api/v1/ai/models");
+      const presetSel = document.getElementById("modal-ollama-preset");
+      const statusEl = document.getElementById("modal-ollama-status");
+      if (mres && mres.ok && presetSel) {
+        const seen = new Set();
+        const opts = ['<option value="">-- Choose a detected or recommended model --</option>'];
+        (mres.installed_models || []).forEach((m) => {
+          seen.add(m);
+          opts.push(`<option value="${esc(m)}">${esc(m)} (Installed locally)</option>`);
+        });
+        (mres.recommended_models || []).forEach((rec) => {
+          if (!seen.has(rec.id)) {
+            opts.push(`<option value="${esc(rec.id)}">${esc(rec.id)} — ${esc(rec.tier)}</option>`);
+          }
+        });
+        presetSel.innerHTML = opts.join("");
+        if (eng.ollama_model) presetSel.value = eng.ollama_model;
+        if (statusEl) {
+          statusEl.textContent = mres.ollama_reachable
+            ? `Ollama online (127.0.0.1:11434) — ${(mres.installed_models || []).length} model(s) installed locally. Pull any model via 'ollama pull <tag>'.`
+            : "Local Ollama not currently running on 127.0.0.1:11434 (you can still pre-select a model or use Deterministic 0MB mode).";
+        }
+      }
+    } catch (_err) {
+      // ignore offline probe
+    }
+  }
+
+  document.getElementById("btn-ai-settings")?.addEventListener("click", openAiSettingsModal);
+  document.getElementById("btn-close-ai-settings")?.addEventListener("click", () => {
+    document.getElementById("ai-settings-modal")?.classList.add("hidden");
+  });
+  document.getElementById("modal-ollama-preset")?.addEventListener("change", (e) => {
+    if (e.target.value) {
+      document.getElementById("modal-ollama-custom").value = e.target.value;
+    }
+  });
+  document.getElementById("btn-clear-cloud-key")?.addEventListener("click", async () => {
+    await fetch("/api/v1/ai/cloud-key", {
+      method: "DELETE",
+      headers: { "X-Unity-Token": TOKEN },
+    });
+    await refreshState();
+    document.getElementById("modal-cloud-key-status").textContent = "Cloud key cleared.";
+  });
+  document.getElementById("btn-save-ai-settings")?.addEventListener("click", async () => {
+    const provider = document.getElementById("modal-ai-provider").value;
+    const ollama_model = document.getElementById("modal-ollama-custom").value.trim();
+    const cloud_model = document.getElementById("modal-cloud-model").value.trim();
+    const apiKey = document.getElementById("modal-cloud-key").value.trim();
+    const msgEl = document.getElementById("ai-settings-msg");
+    if (apiKey) {
+      const kres = await apiPost("/api/v1/ai/cloud-key", { api_key: apiKey });
+      if (!kres.ok) {
+        msgEl.textContent = kres.error || "Invalid API key.";
+        return;
+      }
+    }
+    const res = await apiPost("/api/v1/ai/engine", { provider, ollama_model, cloud_model });
+    if (!res.ok) {
+      msgEl.textContent = res.error || "Failed to update AI settings.";
+      return;
+    }
+    await refreshState();
+    document.getElementById("ai-settings-modal")?.classList.add("hidden");
   });
   document.getElementById("btn-clear-stage").addEventListener("click", async () => {
     await apiPost("/api/v1/stage/clear");

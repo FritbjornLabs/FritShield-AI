@@ -39,6 +39,12 @@ LIVE_SYSTEMD_UNIT_PREFIXES = (
     "/lib/systemd/system/",
 )
 MIN_FREE_RAM_MB = 512.0
+THIRD_PARTY_AI_NOTICE = (
+    "Third-party AI runtimes and models (e.g., Ollama, Qwen, Gemma, Gemini, or user-selected models) "
+    "are independent third-party software provided strictly 'AS IS' without warranty under their "
+    "respective upstream licenses. Fritbjorn Labs is not affiliated with any AI vendor. You may "
+    "choose any compatible model (--model <tag>) or disable local AI entirely (--no-ai / --tier 0)."
+)
 
 
 def is_ollama_service_installed(unit_paths: tuple[str, ...] = OLLAMA_UNIT_PATHS) -> bool:
@@ -139,6 +145,7 @@ def build_tier_profile(
 ) -> Dict[str, Any]:
     """Builds the exact configuration dictionary for Tier 0, 1, 2, or 3."""
     t = max(0, min(3, int(tier)))
+    user_overridden = bool(model_override)
     if t == 0:
         return {
             "tier": 0,
@@ -153,6 +160,8 @@ def build_tier_profile(
             "cpu_quota": "25%",
             "nice": 10,
             "delegation_eligible": False,
+            "user_overridden": user_overridden,
+            "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
             "arch": arch,
             "cpu_cores": cpu_cores,
             "ram_gb": ram_gb,
@@ -163,7 +172,7 @@ def build_tier_profile(
         model = model_override or ("qwen2.5:0.5b" if ram_gb < 6.0 else "qwen2.5:1.5b")
         return {
             "tier": 1,
-            "tier_name": "modern_dual_core_64bit",
+            "tier_name": "lightweight_laptop_64bit",
             "ai_mode": "ollama",
             "model": model,
             "fallback_model": "qwen2.5:0.5b",
@@ -174,6 +183,8 @@ def build_tier_profile(
             "cpu_quota": "50%",
             "nice": 10,
             "delegation_eligible": True,
+            "user_overridden": user_overridden,
+            "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
             "arch": arch,
             "cpu_cores": cpu_cores,
             "ram_gb": ram_gb,
@@ -181,13 +192,14 @@ def build_tier_profile(
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
     if t == 2:
-        model = model_override or "gemma4-fast"
+        # Standard CPU-only workstations (4+ cores, 7-15 GB RAM, no discrete GPU) get fast ~1 GB qwen2.5:1.5b
+        model = model_override or "qwen2.5:1.5b"
         return {
             "tier": 2,
-            "tier_name": "standard_multicore_64bit",
+            "tier_name": "standard_cpu_workstation_64bit",
             "ai_mode": "ollama",
             "model": model,
-            "fallback_model": "qwen2.5:1.5b",
+            "fallback_model": "qwen2.5:0.5b",
             "num_threads": max(2, cpu_cores - 2),
             "num_ctx": 2048,
             "keep_alive": "180s",
@@ -195,19 +207,23 @@ def build_tier_profile(
             "cpu_quota": "75%",
             "nice": 10,
             "delegation_eligible": True,
+            "user_overridden": user_overridden,
+            "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
             "arch": arch,
             "cpu_cores": cpu_cores,
             "ram_gb": ram_gb,
             "vram_gb": vram_gb,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-    model = model_override or "gemma4-smart"
+    # Tier 3: Discrete GPU (>=4 GB VRAM) or 16 GB+ RAM workstation -> gemma4-fast (or gemma4-smart on 8 GB+ VRAM)
+    default_t3_model = "gemma4-smart" if vram_gb >= 8.0 else "gemma4-fast"
+    model = model_override or default_t3_model
     return {
         "tier": 3,
         "tier_name": "high_spec_or_gpu_64bit",
         "ai_mode": "ollama",
         "model": model,
-        "fallback_model": "gemma4-fast",
+        "fallback_model": "qwen2.5:1.5b" if model == "gemma4-fast" else "gemma4-fast",
         "num_threads": max(2, cpu_cores - 2),
         "num_ctx": 8192,
         "keep_alive": "300s",
@@ -215,6 +231,8 @@ def build_tier_profile(
         "cpu_quota": "90%",
         "nice": 10,
         "delegation_eligible": True,
+        "user_overridden": user_overridden,
+        "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
         "arch": arch,
         "cpu_cores": cpu_cores,
         "ram_gb": ram_gb,
@@ -241,15 +259,23 @@ def detect_hardware_profile(
 
     if tier_override is not None:
         selected_tier = max(0, min(3, int(tier_override)))
-    elif gpu_vram >= 6.0 or (cores >= 8 and total_gb >= 15.0):
+    elif model_override and str(model_override).strip().lower() in ("none", "off", "disabled", "deterministic"):
+        selected_tier = 0
+        model_override = None
+    elif gpu_vram >= 4.0 or (cores >= 4 and total_gb >= 15.5):
+        # Discrete GPU (>=4 GB VRAM) or 16 GB+ RAM workstation -> Tier 3 (gemma4-fast, or gemma4-smart if >=8 GB VRAM)
         selected_tier = 3
     elif cores >= 4 and total_gb >= 7.0:
+        # Standard CPU-only PC (4+ cores, 8-15 GB RAM) -> Tier 2 lightweight qwen2.5:1.5b (~1 GB)
         selected_tier = 2
+    elif cores >= 2 and total_gb >= 3.5:
+        # Lightweight 4-6 GB laptop / dual-core PC -> Tier 1 (qwen2.5:0.5b ~400 MB on <6 GB, qwen2.5:1.5b on >=6 GB)
+        selected_tier = 1
     else:
-        # Low-resource laptops (<8 GB RAM or <4 cores) default to Tier 0 (deterministic_only + Host-delegated gemma4-smart)
+        # Ultra-constrained (<3.5 GB RAM or 1 core) -> Tier 0 (0 MB RAM deterministic_only + Host-delegated AI)
         selected_tier = 0
 
-    return build_tier_profile(
+    prof = build_tier_profile(
         selected_tier,
         arch=norm_arch,
         cpu_cores=cores,
@@ -257,6 +283,9 @@ def detect_hardware_profile(
         vram_gb=round(gpu_vram, 2),
         model_override=model_override,
     )
+    if tier_override is not None:
+        prof["user_overridden"] = True
+    return prof
 
 
 def write_tier_config(profile: Dict[str, Any], config_path: str = DEFAULT_TIER_CONFIG_PATH) -> str:
@@ -320,7 +349,7 @@ def write_ollama_systemd_dropin(
     if tier_num <= 1:
         mem_high, mem_max = "1G", "1536M"
     elif tier_num == 2:
-        mem_high, mem_max = "3G", "4G"
+        mem_high, mem_max = "2G", "3G"
     else:
         mem_high, mem_max = "6G", "8G"
     content = (
@@ -575,9 +604,10 @@ def downgrade_tier(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Fritnet 64-bit Hardware Profiler & Tier Selector")
+    parser = argparse.ArgumentParser(description="Fritnet 64-bit Hardware Profiler & Lightweight Workstation AI Selector")
     parser.add_argument("--tier", type=int, choices=[0, 1, 2, 3], default=None)
-    parser.add_argument("--model", default=None, help="Override Ollama model for selected tier")
+    parser.add_argument("--no-ai", action="store_true", help="Disable local AI model (force Tier 0 deterministic_only + Host-delegated AI)")
+    parser.add_argument("--model", default=None, help="Choose any custom Ollama model tag (e.g. qwen2.5:1.5b, qwen2.5:0.5b, llama3.2:1b, gemma4-fast, or 'none')")
     parser.add_argument("--write-config", action="store_true", help="Write client_tier.json (0640)")
     parser.add_argument("--apply-systemd", action="store_true", help="Write Ollama systemd drop-in limits")
     parser.add_argument("--downgrade", action="store_true", help="Step down one tier in client_tier.json")
@@ -602,7 +632,12 @@ def main() -> int:
                 dropin_path=args.dropin_path if args.apply_systemd else None,
             )
         else:
-            profile = detect_hardware_profile(tier_override=args.tier, model_override=args.model)
+            eff_tier = 0 if args.no_ai else args.tier
+            if eff_tier is None and args.model and str(args.model).strip().lower() not in ("none", "off", "disabled", "deterministic"):
+                # Ensure user-chosen model activates local Ollama mode even on ultra-low-spec hardware if explicitly requested
+                probe = detect_hardware_profile()
+                eff_tier = max(1, int(probe.get("tier", 1)))
+            profile = detect_hardware_profile(tier_override=eff_tier, model_override=None if args.no_ai else args.model)
             if args.write_config:
                 write_tier_config(profile, config_path=args.config_path)
             if args.apply_systemd and (

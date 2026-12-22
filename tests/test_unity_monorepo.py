@@ -81,6 +81,8 @@ class TestUnityMonorepo(unittest.TestCase):
             "/opt/sentinel-healer/updater/suite_updater.py",
             "/usr/local/libexec/fritshield-nft-lockdown",
             "/usr/local/libexec/fritshield-key-promote",
+            "/usr/bin/fritshield-workstation-setup",
+            "/etc/audit/rules.d/99-fritshield-client.rules",
             "/etc/sudoers.d/fritshield-c2",
             "/usr/lib/systemd/system/fritnet-client-ai.service",
             "/usr/lib/systemd/system/fritshield-updater.service",
@@ -716,6 +718,104 @@ class TestUnityMonorepo(unittest.TestCase):
             optout_flag_path=str(optout_file),
         )
         self.assertFalse(opted_after)
+
+    def test_static_apt_repo_lan_workstation_bootstrap_and_user_ai_choice(self) -> None:
+        from deb_builder.build_apt_repo import build_static_apt_repo
+        from sentinel_modules.fritnet_host_hive import FritnetHostHive
+        from sentinel_modules.fritnet_transport import FritnetHiveServer
+        from sentinel_modules.ledger import ForensicLedger
+
+        # 1. Build static APT repo (Packages, Packages.gz, Release, install-workstation.sh, latest .debs)
+        apt_dir = self.root / "apt_repo"
+        built = build_static_apt_repo(apt_dir, version="0.4.0", apt_base_url="https://fritbjornlabs.com/apt")
+        self.assertTrue(built["packages"].is_file())
+        self.assertTrue(built["packages_gz"].is_file())
+        self.assertTrue(built["release"].is_file())
+        self.assertTrue(built["install_script"].is_file())
+        self.assertTrue((apt_dir / "fritshield-unity-node_latest_amd64.deb").is_file())
+        self.assertTrue((apt_dir / "fritshield-unity_latest_amd64.deb").is_file())
+
+        pkg_index_txt = built["packages"].read_text(encoding="utf-8")
+        self.assertIn("Package: fritshield-unity-node", pkg_index_txt)
+        self.assertIn("Package: fritshield-unity\n", pkg_index_txt)
+        self.assertIn("Filename: pool/main/f/fritshield-unity-node_0.4.0_amd64.deb", pkg_index_txt)
+
+        rel_txt = built["release"].read_text(encoding="utf-8")
+        self.assertIn("Suite: stable", rel_txt)
+        self.assertIn("SHA256:", rel_txt)
+
+        inst_txt = built["install_script"].read_text(encoding="utf-8")
+        self.assertIn("AS IS", inst_txt)
+        self.assertIn("fritshield-unity-node", inst_txt)
+        self.assertNotIn("git clone", inst_txt)
+        chk = subprocess.run(["bash", "-n", str(built["install_script"])], capture_output=True, text=True, timeout=10)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # 2. Host Hive LAN /workstation & /workstation/install.sh bootstrap routes
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from sentinel_modules.c2_protocol import HostC2Signer
+
+        hive = FritnetHostHive(
+            ledger=ForensicLedger(str(self.root / "lan_boot_ledger.jsonl")),
+            token_dir=str(self.root / "lan_tokens"),
+            snapshot_path=str(self.root / "lan_snap.json"),
+            c2_signer=HostC2Signer(Ed25519PrivateKey.generate()),
+        )
+        hive_srv = FritnetHiveServer(hive, bind_host="127.0.0.1", port=0)
+        h_addr, h_port = hive_srv.start()
+        try:
+            conn = http.client.HTTPConnection(h_addr, h_port, timeout=5)
+            conn.request("GET", "/workstation", headers={"Host": f"{h_addr}:{h_port}"})
+            r1 = conn.getresponse()
+            html_body = r1.read().decode("utf-8")
+            self.assertEqual(r1.status, 200)
+            self.assertIn("Zero-Clone LAN Deployment", html_body)
+            self.assertIn("AS IS", html_body)
+            conn.close()
+
+            conn = http.client.HTTPConnection(h_addr, h_port, timeout=5)
+            conn.request("GET", "/workstation/install.sh", headers={"Host": f"{h_addr}:{h_port}"})
+            r2 = conn.getresponse()
+            sh_body = r2.read().decode("utf-8")
+            self.assertEqual(r2.status, 200)
+            self.assertIn("fritshield-workstation-setup", sh_body)
+            self.assertIn("--host-pubkey-b64", sh_body)
+            conn.close()
+        finally:
+            hive_srv.stop()
+
+        # 3. Unity Node AI defaults to lightweight workstation model, supports custom 3rd-party choice + persistence + AS-IS disclosure
+        ai_state_dir = self.root / "unity_ai_choice"
+        rt_node = UnityRuntime(role="node", state_dir=ai_state_dir, sandbox_mode=True)
+        st = rt_node.ai_router.engine_status()
+        self.assertIn("AS IS", st["third_party_ai_notice"])
+        self.assertIn(st["ollama_model"], ("qwen2.5:1.5b", "qwen2.5:0.5b", "gemma4-fast", "gemma4-smart"))
+
+        rt_node.ai_router.configure_engine(provider="local_ollama", ollama_model="llama3.2:1b")
+        rt_reloaded = UnityRuntime(role="node", state_dir=ai_state_dir, sandbox_mode=True)
+        self.assertEqual(rt_reloaded.ai_router.provider, "local_ollama")
+        self.assertEqual(rt_reloaded.ai_router.ollama_model, "llama3.2:1b")
+
+        u_srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt_reloaded)
+        u_port = u_srv.server_address[1]
+        ut = threading.Thread(target=u_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        ut.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", u_port, timeout=5)
+            conn.request("GET", "/api/v1/ai/models", headers={"Host": f"127.0.0.1:{u_port}"})
+            resp = conn.getresponse()
+            mdata = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(mdata["ok"])
+            self.assertEqual(mdata["active_ollama_model"], "llama3.2:1b")
+            self.assertIn("AS IS", mdata["third_party_ai_notice"])
+            rec_ids = [m["id"] for m in mdata["recommended_models"]]
+            self.assertIn("qwen2.5:0.5b", rec_ids)
+            self.assertIn("qwen2.5:1.5b", rec_ids)
+            conn.close()
+        finally:
+            u_srv.shutdown()
+            u_srv.server_close()
 
 
 if __name__ == "__main__":

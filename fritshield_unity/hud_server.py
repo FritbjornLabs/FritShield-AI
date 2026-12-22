@@ -140,7 +140,7 @@ class UnityRuntime:
         sandbox_mode: bool = True,
         provider: str = "deterministic",
         use_ollama: bool = False,
-        ollama_model: str = "gemma4-fast",
+        ollama_model: Optional[str] = None,
         cloud_model: str = "gemini-flash-lite-latest",
     ) -> None:
         self.sandbox_mode = bool(sandbox_mode)
@@ -169,6 +169,8 @@ class UnityRuntime:
             ollama_model=ollama_model,
             cloud_model=cloud_model,
             use_ollama=use_ollama,
+            prefs_path=self.state_dir / "ai_engine_prefs.json",
+            default_role=role,
         )
         self._lock = threading.RLock()
         self.active_blueprint: Dict[str, Any] = copy.deepcopy(
@@ -652,6 +654,9 @@ def create_unity_server(
                 return
             if path == "/api/v1/cli/knowledge":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
+                return
+            if path == "/api/v1/ai/models":
+                self._send_json(HTTPStatus.OK, {"ok": True, **rt.ai_router.list_available_ollama_models()})
                 return
             if path == "/api/v1/chat/room":
                 qs = parse_qs(urlparse(self.path).query)

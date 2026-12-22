@@ -17,9 +17,11 @@ LAN or overlay VPN (Tailscale / WireGuard):
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -29,6 +31,7 @@ import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .fritnet_client_ai import FritnetClientAI
@@ -329,10 +332,32 @@ class FritnetHiveServer:
                 except Exception:
                     return None
 
+            def _find_staged_node_deb(self) -> Optional[Path]:
+                candidates = [
+                    Path("/opt/sentinel-healer/packages/fritshield-unity-node_latest_amd64.deb"),
+                    Path(__file__).resolve().parent.parent / "dist" / "apt" / "fritshield-unity-node_latest_amd64.deb",
+                ]
+                dist_dir = Path(__file__).resolve().parent.parent / "dist"
+                if dist_dir.is_dir():
+                    candidates.extend(sorted(dist_dir.glob("fritshield-unity-node_*_amd64.deb"), reverse=True))
+                for cand in candidates:
+                    if cand.is_file() and not cand.is_symlink():
+                        return cand
+                return None
+
+            def _resolve_host_origin(self) -> str:
+                host_hdr = (self.headers.get("Host") or "").strip()
+                if re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host_hdr):
+                    return f"http://{host_hdr}"
+                srv_addr = self.server.server_address
+                return f"http://{srv_addr[0]}:{srv_addr[1]}"
+
             def do_GET(self) -> None:
                 if gateway is not None and gateway.handle(self, "GET"):
                     return
-                if self.path == "/hive/v1/discover":
+                req_path = self.path.split("?", 1)[0]
+                if req_path == "/hive/v1/discover":
+                    deb_file = self._find_staged_node_deb()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -340,8 +365,115 @@ class FritnetHiveServer:
                             "schema_version": HIVE_SCHEMA_VERSION,
                             "hostname": hive.hostname,
                             "rule_version": hive.rule_version,
+                            "workstation_bootstrap_url": f"{self._resolve_host_origin()}/workstation",
+                            "node_deb_available": deb_file is not None,
                         },
                     )
+                    return
+                if req_path in ("/workstation", "/workstation/"):
+                    origin = self._resolve_host_origin()
+                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
+                    fp = str(pub_info.get("host_pubkey_fingerprint") or "uninitialized")
+                    deb_avail = self._find_staged_node_deb() is not None
+                    html_doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>FritShield Workstation LAN Bootstrap</title>
+<style>body{{font-family:system-ui,sans-serif;background:#09101a;color:#e2e8f0;max-width:840px;margin:2rem auto;padding:0 1.25rem;line-height:1.55}}
+code,pre{{font-family:monospace;background:#0f1b2d;border:1px solid #1e293b;border-radius:8px}}
+pre{{padding:1rem;overflow-x:auto}}code{{padding:0.15rem 0.35rem}}
+.box{{background:#0d1726;border:1px solid #1e3a5f;border-radius:10px;padding:1rem 1.25rem;margin:1rem 0}}
+.warn{{border-color:#b45309;background:#1c1508}}</style></head>
+<body>
+<h1>FritShield Workstation Node &mdash; Zero-Clone LAN Deployment</h1>
+<p>Host Hive: <code>{origin}</code> (<code>{hive.hostname}</code>) &bull; Ed25519 C2 Key Fingerprint: <code>{fp}</code> &bull; Local Node <code>.deb</code> Cached: <code>{'yes' if deb_avail else 'fallback to fritbjornlabs.com/apt'}</code></p>
+<div class="box">
+  <h3>1-Command Workstation Install &amp; Pairing (Zero Git Clone / Zero Host Bloat)</h3>
+  <pre>curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX</pre>
+  <p>Choose your own AI model or run zero-AI mode anytime:</p>
+  <pre># Auto-tiered defaults: qwen2.5:0.5b (~400 MB) on 4-6 GB laptops | qwen2.5:1.5b (~1 GB) on CPU PCs | gemma4-fast on GPU/16 GB+
+curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX --model qwen2.5:1.5b
+curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX --no-ai</pre>
+</div>
+<div class="box warn">
+  <strong>Third-Party AI &ldquo;AS IS&rdquo; &amp; User Choice Disclosure:</strong>
+  Ollama, Qwen, Gemma, Gemini, and any user-selected AI models are independent third-party software provided strictly
+  <strong>&ldquo;AS IS&rdquo;</strong> under their respective upstream licenses without warranty or affiliation. You have unrestricted freedom
+  to choose any model (<code>--model &lt;tag&gt;</code>) or disable local AI (<code>--no-ai</code>).
+</div>
+</body></html>"""
+                    raw = html_doc.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    self.close_connection = True
+                    return
+                if req_path == "/workstation/install.sh":
+                    origin = self._resolve_host_origin()
+                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
+                    pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
+                    has_local_deb = self._find_staged_node_deb() is not None
+                    script = f"""#!/usr/bin/env bash
+# FritShield Host-Served LAN Workstation Node Bootstrap (Zero Git Clone)
+set -euo pipefail
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root: curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- [--pair CODE] [--model TAG | --no-ai]" >&2
+    exit 1
+fi
+echo "================================================================================"
+echo "  FritShield LAN Workstation Bootstrap -> Host {origin}"
+echo "  Third-Party AI Notice: Ollama/Qwen/Gemma/Gemini models are 3rd-party software"
+echo "  provided strictly 'AS IS' under upstream licenses. Override via --model/--no-ai."
+echo "================================================================================"
+TMP_DEB="$(mktemp /tmp/fritshield-unity-node.XXXXXX.deb)"
+trap 'rm -f "$TMP_DEB"' EXIT
+if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "{origin}/workstation/fritshield-unity-node.deb" -o "$TMP_DEB"; then
+    echo "[1/2] Installing fritshield-unity-node.deb from LAN Host Hive ({origin})..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$TMP_DEB"
+else
+    echo "[1/2] Installing fritshield-unity-node from https://fritbjornlabs.com/apt..."
+    mkdir -p /etc/apt/sources.list.d
+    echo "deb [arch=amd64 trusted=yes] https://fritbjornlabs.com/apt stable main" > /etc/apt/sources.list.d/fritshield.list
+    chmod 644 /etc/apt/sources.list.d/fritshield.list
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y fritshield-unity-node
+fi
+SETUP_ARGS=(--host "{origin}")
+if [ -n "{pub_b64}" ]; then
+    SETUP_ARGS+=(--host-pubkey-b64 "{pub_b64}")
+fi
+echo "[2/2] Configuring lightweight Workstation AI & Host pairing..."
+exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
+"""
+                    raw = script.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "text/x-shellscript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    self.close_connection = True
+                    return
+                if req_path == "/workstation/fritshield-unity-node.deb":
+                    deb_file = self._find_staged_node_deb()
+                    if deb_file is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "node_deb_not_staged"})
+                        return
+                    data = deb_file.read_bytes()
+                    sha = hashlib.sha256(data).hexdigest()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/vnd.debian.binary-package")
+                    self.send_header("Content-Disposition", 'attachment; filename="fritshield-unity-node_latest_amd64.deb"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("X-Content-SHA256", sha)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.close_connection = True
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 

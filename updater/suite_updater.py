@@ -40,6 +40,7 @@ from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in
 DEFAULT_REPOS_MANIFEST = "/etc/fritnet/update_repos.json"
 DEFAULT_UPDATER_CONF = "/etc/fritnet/updater.conf"
 DEFAULT_UNITY_OPTOUT_FLAG = "/etc/fritshield-unity/disabled"
+DEFAULT_APT_SOURCE_LIST = "/etc/apt/sources.list.d/fritshield.list"
 DEFAULT_UPDATER_STATUS_PATH = "/run/sentinel-healer/updater_status.json"
 DEFAULT_NOTIFY_STATE_PATH = "/run/sentinel-healer/updater_notify_state.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
@@ -1179,6 +1180,107 @@ def ensure_unity_coinstall_upgrade(
     return out_repos, None
 
 
+def check_and_upgrade_apt_packages(
+    *,
+    auto_update: bool = True,
+    unity_opted_out: bool = False,
+    apt_source_list: str = DEFAULT_APT_SOURCE_LIST,
+    ledger: Optional[ForensicLedger] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Pull-only APT package auto-updater for `.deb`-deployed workstations/hosts
+    (zero git repository in `$HOME` required). Checks installed `fritshield-unity-*`
+    packages against `/etc/apt/sources.list.d/fritshield.list` and upgrades cleanly.
+    """
+    if os.geteuid() != 0 or not apt_source_list or not os.path.isfile(apt_source_list) or os.path.islink(apt_source_list):
+        return None
+
+    tracked_pkgs = ["fritshield-unity-node", "fritshield-unity-host"]
+    if not unity_opted_out:
+        tracked_pkgs.append("fritshield-unity")
+
+    installed_versions: Dict[str, str] = {}
+    for pkg in tracked_pkgs:
+        try:
+            q = subprocess.run(
+                ["dpkg-query", "-W", "-f=${db:Status-Abbrev}|${Version}", pkg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if q.returncode == 0 and "|" in q.stdout:
+                st, ver = q.stdout.strip().split("|", 1)
+                if st.strip().startswith("ii") and ver.strip():
+                    installed_versions[pkg] = ver.strip()
+        except Exception:
+            continue
+
+    if not installed_versions:
+        return None
+
+    if not auto_update:
+        return {"status": "checked_only", "installed": installed_versions}
+
+    try:
+        upd = subprocess.run(
+            [
+                "apt-get",
+                "update",
+                "-qq",
+                f"-o=Dir::Etc::sourcelist={apt_source_list}",
+                "-o=Dir::Etc::sourceparts=-",
+                "-o=APT::Get::List-Cleanup=0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if upd.returncode != 0:
+            err = (upd.stderr or upd.stdout or "").strip()[:200]
+            return {"status": "apt_update_error", "installed": installed_versions, "error": err}
+
+        env = dict(os.environ)
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        upg = subprocess.run(
+            ["apt-get", "install", "--only-upgrade", "-y", "-qq", *sorted(installed_versions.keys())],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if upg.returncode != 0:
+            err = (upg.stderr or upg.stdout or "").strip()[:200]
+            return {"status": "apt_upgrade_error", "installed": installed_versions, "error": err}
+
+        after_versions: Dict[str, str] = {}
+        upgraded: Dict[str, Dict[str, str]] = {}
+        for pkg, old_ver in installed_versions.items():
+            q2 = subprocess.run(
+                ["dpkg-query", "-W", "-f=${Version}", pkg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            new_ver = q2.stdout.strip() if q2.returncode == 0 and q2.stdout.strip() else old_ver
+            after_versions[pkg] = new_ver
+            if new_ver != old_ver:
+                upgraded[pkg] = {"old_version": old_ver, "new_version": new_ver}
+
+        if upgraded:
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update",
+                severity="info",
+                code="APT_PACKAGE_UPDATED",
+                description=f"Upgraded FritShield APT package(s): {upgraded}",
+                metadata={"upgraded": upgraded},
+            )
+            return {"status": "updated", "installed": after_versions, "upgraded": upgraded}
+        return {"status": "up_to_date", "installed": after_versions}
+    except Exception as exc:
+        return {"status": "apt_error", "installed": installed_versions, "error": str(exc)[:200]}
+
+
 def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
     if os.geteuid() != 0:
         return
@@ -1278,6 +1380,14 @@ def run_update_cycle(
     elif os.geteuid() == 0 and reconciler is _default_reconciler and manifest_path == DEFAULT_REPOS_MANIFEST:
         ollama_health = _reconcile_and_verify_ollama(ledger=ledger)
 
+    apt_status: Optional[Dict[str, Any]] = None
+    if os.geteuid() == 0 and reconciler is _default_reconciler and manifest_path == DEFAULT_REPOS_MANIFEST:
+        apt_status = check_and_upgrade_apt_packages(
+            auto_update=cfg["auto_update"],
+            unity_opted_out=unity_opted_out,
+            ledger=ledger,
+        )
+
     summary_payload: Dict[str, Any] = {
         "last_check_epoch": round(time.time(), 3),
         "last_check_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1288,6 +1398,8 @@ def run_update_cycle(
         "restart_self_required": restart_self_required,
         "repos": results,
     }
+    if apt_status is not None:
+        summary_payload["apt_packages"] = apt_status
     if ollama_health is not None:
         summary_payload["ollama_health"] = ollama_health
     summary = redact_secrets_in_obj(summary_payload)
