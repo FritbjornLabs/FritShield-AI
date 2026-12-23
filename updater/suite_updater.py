@@ -1304,15 +1304,37 @@ def _default_service_restarter(units: List[str], repo_path: str = "") -> None:
             if owner:
                 _restart_user_unit(owner, unit)
             continue
-        # Revive enabled units stuck in `failed` state (e.g. after StartLimitBurst) while
-        # leaving intentionally stopped/paused units untouched via `try-restart`.
-        is_failed = subprocess.run(["systemctl", "is-failed", "--quiet", unit], capture_output=True, timeout=10).returncode == 0
-        is_enabled = subprocess.run(["systemctl", "is-enabled", "--quiet", unit], capture_output=True, timeout=10).returncode == 0
-        if is_failed and is_enabled:
+        # Revive masked or enabled units stuck in `failed` state (e.g. after StartLimitBurst or package deconfigure)
+        # while leaving intentionally stopped/paused units untouched via `try-restart`.
+        en_proc = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=10)
+        en_state = ((en_proc.stdout or en_proc.stderr or "").strip().splitlines() or [""])[0].lower()
+        was_masked = "masked" in en_state or (
+            os.path.islink(f"/etc/systemd/system/{unit}")
+            and os.readlink(f"/etc/systemd/system/{unit}") == "/dev/null"
+        )
+        if was_masked and unit in (
+            "sentinel-healer.service",
+            "fritnet-host-hive.service",
+            "fritnet-client-ai.service",
+            "fritshield-updater.service",
+        ):
+            if os.path.islink(f"/etc/systemd/system/{unit}") and os.readlink(f"/etc/systemd/system/{unit}") == "/dev/null":
+                try:
+                    os.unlink(f"/etc/systemd/system/{unit}")
+                except OSError:
+                    pass
+            subprocess.run(["systemctl", "unmask", unit], capture_output=True, timeout=15)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True, timeout=15)
             subprocess.run(["systemctl", "reset-failed", unit], capture_output=True, timeout=15)
-            res = subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=15)
+            res = subprocess.run(["systemctl", "enable", "--now", unit], capture_output=True, timeout=15)
         else:
-            res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
+            is_failed = subprocess.run(["systemctl", "is-failed", "--quiet", unit], capture_output=True, timeout=10).returncode == 0
+            is_enabled = en_proc.returncode == 0
+            if is_failed and is_enabled:
+                subprocess.run(["systemctl", "reset-failed", unit], capture_output=True, timeout=15)
+                res = subprocess.run(["systemctl", "restart", unit], capture_output=True, timeout=15)
+            else:
+                res = subprocess.run(["systemctl", "try-restart", unit], capture_output=True, timeout=15)
         if res.returncode != 0 and owner:
             _restart_user_unit(owner, unit)
 

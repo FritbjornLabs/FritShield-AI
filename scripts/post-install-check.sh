@@ -431,6 +431,8 @@ EOF
                     printf 'chown -R %q:%q %q\n' "$CURRENT_USER" "$CURRENT_GROUP" "$arg"
                     ;;
                 restart_hive)
+                    echo 'systemctl unmask fritnet-host-hive.service 2>/dev/null || true'
+                    echo 'systemctl daemon-reload || true'
                     echo 'systemctl enable --now fritnet-host-hive.service'
                     echo 'systemctl restart fritnet-host-hive.service'
                     ;;
@@ -439,6 +441,8 @@ EOF
                     echo 'ufw --force enable || true'
                     ;;
                 start_service)
+                    printf 'if [ -L "/etc/systemd/system/%s" ] && [ "$(readlink "/etc/systemd/system/%s" 2>/dev/null || true)" = "/dev/null" ]; then rm -f "/etc/systemd/system/%s"; fi\n' "$arg" "$arg" "$arg"
+                    printf 'systemctl unmask %q 2>/dev/null || true\n' "$arg"
                     echo 'systemctl daemon-reload || true'
                     printf 'systemctl reset-failed %q 2>/dev/null || true\n' "$arg"
                     printf 'systemctl enable --now %q || true\n' "$arg"

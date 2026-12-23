@@ -1199,8 +1199,9 @@
       if (svcs.length) {
         return `<div>${svcs
           .map((s) => {
-            const st = String(s.active_state || "unknown");
-            const pill = st === "active" ? "pill-emerald" : st === "failed" ? "pill-red" : "pill-muted";
+            const loadSt = String(s.load_state || "");
+            const st = loadSt === "masked" ? "masked" : String(s.active_state || "unknown");
+            const pill = st === "active" ? "pill-emerald" : st === "failed" || st === "masked" ? "pill-red" : "pill-muted";
             return `<div class="node-row"><code>${esc(s.unit)}</code><span class="pill ${pill}">${esc(st)}${s.pid ? ` (${esc(s.pid)})` : ""}</span></div>`;
           })
           .join("")}</div>`;

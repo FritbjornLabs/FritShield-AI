@@ -439,12 +439,12 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             id="restart_sentinel_service",
             title="Restart Allowlisted Security Service",
             category="Security",
-            description="Safely reset-failed and restart an allowlisted role-appropriate systemd service via pkexec.",
+            description="Safely unmask (if masked), reset-failed, enable, and restart an allowlisted role-appropriate systemd service via pkexec.",
             role="shared",
             risk="privileged",
             requires_root=True,
             params_schema={"service": "Allowlisted systemd unit name"},
-            examples=("restart auditd.service",),
+            examples=("restart auditd.service", "unmask fritnet-client-ai.service", "repair fritshield-updater.service"),
         ),
         SkillSpec(
             id="pull_suite_updates",
@@ -470,11 +470,11 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             id="resume_monitoring",
             title="Resume Monitoring",
             category="Policy",
-            description="Resume all role-scoped FritShield monitoring services immediately.",
+            description="Unmask (if masked), enable, and resume all role-scoped FritShield monitoring services immediately.",
             role="shared",
             risk="privileged",
             requires_root=True,
-            examples=("resume monitoring",),
+            examples=("resume monitoring", "unmask services"),
         ),
         # --- HOST-ONLY READ-ONLY SKILLS ---
         SkillSpec(
@@ -942,7 +942,24 @@ class SkillExecutor:
             if svc not in allowed:
                 raise SkillSecurityError(f"Service {svc!r} not in allowlist for role={self.role}: {allowed}")
             clean["service"] = svc
-            argv = ["pkexec", "/usr/bin/systemctl", "restart", svc]
+            argv = [
+                "pkexec",
+                "/bin/sh",
+                "-c",
+                (
+                    'svc="$1"; '
+                    'if [ -L "/etc/systemd/system/${svc}" ] && [ "$(readlink "/etc/systemd/system/${svc}" 2>/dev/null || true)" = "/dev/null" ]; then '
+                    'rm -f "/etc/systemd/system/${svc}"; '
+                    'fi; '
+                    '/usr/bin/systemctl unmask "$svc" >/dev/null 2>&1 || true; '
+                    '/usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true; '
+                    '/usr/bin/systemctl reset-failed "$svc" >/dev/null 2>&1 || true; '
+                    '/usr/bin/systemctl enable "$svc" >/dev/null 2>&1 || true; '
+                    'exec /usr/bin/systemctl restart "$svc"'
+                ),
+                "_",
+                svc,
+            ]
         elif spec.id == "pull_suite_updates":
             argv = ["pkexec", "/usr/bin/python3", "/opt/sentinel-healer/updater/suite_updater.py", "--check-now"]
         elif spec.id == "pause_monitoring":
@@ -958,7 +975,28 @@ class SkillExecutor:
                 if self.role == "host"
                 else "fritnet-client-ai.service,fritshield-updater.service"
             )
-            argv = ["pkexec", "/usr/bin/systemctl", "start", *units.split(",")]
+            unit_list = units.split(",")
+            argv = [
+                "pkexec",
+                "/bin/sh",
+                "-c",
+                (
+                    'for u in "$@"; do '
+                    'if [ -L "/etc/systemd/system/${u}" ] && [ "$(readlink "/etc/systemd/system/${u}" 2>/dev/null || true)" = "/dev/null" ]; then '
+                    'rm -f "/etc/systemd/system/${u}"; '
+                    'fi; '
+                    '/usr/bin/systemctl unmask "$u" >/dev/null 2>&1 || true; '
+                    'done; '
+                    '/usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true; '
+                    'for u in "$@"; do '
+                    '/usr/bin/systemctl reset-failed "$u" >/dev/null 2>&1 || true; '
+                    '/usr/bin/systemctl enable "$u" >/dev/null 2>&1 || true; '
+                    'done; '
+                    'exec /usr/bin/systemctl start "$@"'
+                ),
+                "_",
+                *unit_list,
+            ]
         elif spec.id == "escalate_advice":
             idx = _validate_int_id(params.get("index", 1), "index")
             clean["index"] = int(idx)
@@ -1542,6 +1580,14 @@ class SkillExecutor:
 
     @staticmethod
     def _probe_unit_state(unit: str, *, user: bool = False) -> str:
+        en_cmd = ["systemctl", "--user", "is-enabled", unit] if user else ["systemctl", "is-enabled", unit]
+        try:
+            en_res = subprocess.run(en_cmd, shell=False, capture_output=True, text=True, timeout=5)
+            en_out = ((en_res.stdout or en_res.stderr or "").strip().splitlines() or [""])[0].lower()
+            if "masked" in en_out:
+                return "masked"
+        except Exception:
+            pass
         cmd = ["systemctl", "--user", "is-active", unit] if user else ["systemctl", "is-active", unit]
         try:
             res = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=5)

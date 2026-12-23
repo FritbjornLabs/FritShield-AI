@@ -775,10 +775,12 @@ class UnityAIRouter:
         if m_usb_b:
             return {"intent": "run_skill", "skill_id": "usbguard_block_device", "params": {"device_id": int(m_usb_b.group(1))}}
 
-        # Pause / Resume
+        # Pause / Resume / Unmask
         if "pause" in low and ("monitor" in low or "game" in low or "sentinel" in low):
             return {"intent": "run_skill", "skill_id": "pause_monitoring", "params": {}}
-        if "resume" in low and ("monitor" in low or "sentinel" in low):
+        if ("resume" in low and ("monitor" in low or "sentinel" in low or "service" in low)) or (
+            "unmask" in low and ("all" in low or "services" in low or "monitor" in low)
+        ):
             return {"intent": "run_skill", "skill_id": "resume_monitoring", "params": {}}
 
         # WebShield
@@ -816,7 +818,7 @@ class UnityAIRouter:
                 return {"intent": "run_skill", "skill_id": "updater_status", "params": {}}
             return {"intent": "run_skill", "skill_id": "pull_suite_updates", "params": {}}
 
-        m_rst = re.search(r"restart\s+([A-Za-z0-9._-]+(?:\.service)?)", text, re.I)
+        m_rst = re.search(r"(?:restart|unmask)\s+([A-Za-z0-9._-]+(?:\.service)?)", text, re.I)
         if m_rst:
             svc = m_rst.group(1)
             if not svc.endswith(".service"):

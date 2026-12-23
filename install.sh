@@ -558,6 +558,12 @@ if not os.path.exists("/etc/fritnet/updater.conf"):
     os.chmod("/etc/fritnet/updater.conf", 0o644)
 PY
 
+for _mask_unit in sentinel-healer.service fritnet-host-hive.service fritshield-updater.service; do
+    if [ -L "/etc/systemd/system/${_mask_unit}" ]; then
+        rm -f "/etc/systemd/system/${_mask_unit}"
+    fi
+done
+systemctl unmask sentinel-healer.service fritnet-host-hive.service fritshield-updater.service >/dev/null 2>&1 || true
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritnet-host-hive.service" /etc/systemd/system/fritnet-host-hive.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
@@ -567,10 +573,13 @@ systemctl daemon-reload
 /usr/local/bin/sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline || true
 
 systemctl enable sentinel-healer.service
+systemctl reset-failed sentinel-healer.service >/dev/null 2>&1 || true
 systemctl restart sentinel-healer.service
 systemctl enable fritnet-host-hive.service
+systemctl reset-failed fritnet-host-hive.service >/dev/null 2>&1 || true
 systemctl restart fritnet-host-hive.service
 systemctl enable fritshield-updater.service
+systemctl reset-failed fritshield-updater.service >/dev/null 2>&1 || true
 if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
     systemctl restart fritshield-updater.service
 fi
