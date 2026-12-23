@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PKG_VERSION = "0.4.1"
+PKG_VERSION = "0.4.2"
 ARCH = "amd64"
 
 FORBIDDEN_PACKAGE_PATTERNS = (
@@ -345,12 +345,19 @@ EOF
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
+    for _munit in fritnet-client-ai.service fritshield-updater.service; do
+        if [ -L "/etc/systemd/system/${_munit}" ] && [ "$(readlink "/etc/systemd/system/${_munit}" 2>/dev/null || true)" = "/dev/null" ]; then
+            rm -f "/etc/systemd/system/${_munit}"
+        fi
+    done
+    systemctl unmask fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
     systemctl daemon-reload || true
     if [ "${TIER_NUM:-0}" -le 2 ] 2>/dev/null; then
         systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
     fi
     systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
     systemctl enable --now auditd.service >/dev/null 2>&1 || true
+    systemctl reset-failed fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
     systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true
     systemctl restart fritnet-client-ai.service >/dev/null 2>&1 || true
     systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
@@ -936,7 +943,23 @@ Description: {spec['summary']}
             _write_text(debian / "conffiles", "\n".join(conffiles_list) + "\n", 0o644)
 
             node_postinst_extra = ""
-            if role == "node":
+            if role == "host":
+                node_postinst_extra = """
+    if command -v systemctl >/dev/null 2>&1; then
+        for _munit in sentinel-healer.service fritnet-host-hive.service fritshield-updater.service; do
+            if [ -L "/etc/systemd/system/${_munit}" ] && [ "$(readlink "/etc/systemd/system/${_munit}" 2>/dev/null || true)" = "/dev/null" ]; then
+                rm -f "/etc/systemd/system/${_munit}"
+            fi
+        done
+        systemctl unmask sentinel-healer.service fritnet-host-hive.service fritshield-updater.service >/dev/null 2>&1 || true
+        systemctl daemon-reload || true
+        systemctl reset-failed sentinel-healer.service fritnet-host-hive.service fritshield-updater.service >/dev/null 2>&1 || true
+        systemctl enable --now sentinel-healer.service >/dev/null 2>&1 || true
+        systemctl enable --now fritnet-host-hive.service >/dev/null 2>&1 || true
+        systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
+    fi
+"""
+            elif role == "node":
                 node_postinst_extra = """
     if [ ! -f /etc/fritnet/client_tier.json ] && [ -f /opt/sentinel-healer/client/hardware_profiler.py ]; then
         /usr/bin/python3 /opt/sentinel-healer/client/hardware_profiler.py --write-config --apply-systemd >/dev/null 2>&1 || true
@@ -947,6 +970,12 @@ Description: {spec['summary']}
         augenrules --load >/dev/null 2>&1 || true
     fi
     if command -v systemctl >/dev/null 2>&1; then
+        for _munit in fritnet-client-ai.service fritshield-updater.service; do
+            if [ -L "/etc/systemd/system/${_munit}" ] && [ "$(readlink "/etc/systemd/system/${_munit}" 2>/dev/null || true)" = "/dev/null" ]; then
+                rm -f "/etc/systemd/system/${_munit}"
+            fi
+        done
+        systemctl unmask fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
         systemctl daemon-reload || true
         systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
         systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
@@ -964,6 +993,7 @@ Description: {spec['summary']}
             ufw allow in from 10.0.0.0/8 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
             ufw allow in from 172.16.0.0/12 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
         fi
+        systemctl reset-failed fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
         systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true
         systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
     fi

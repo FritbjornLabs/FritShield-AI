@@ -344,6 +344,14 @@ fi
 # Install hardened tier-matched fritnet-client-ai.service (system unit running as fritshield)
 HOST_FLAG=""
 [ -n "$HOST_ARG" ] && HOST_FLAG="--host ${HOST_ARG} "
+# Unlink any prior /dev/null mask symlink BEFORE writing the unit file (cat > would otherwise follow the symlink into /dev/null)
+if [ -L /etc/systemd/system/fritnet-client-ai.service ]; then
+    rm -f /etc/systemd/system/fritnet-client-ai.service
+fi
+if [ -L /etc/systemd/system/fritshield-updater.service ]; then
+    rm -f /etc/systemd/system/fritshield-updater.service
+fi
+systemctl unmask fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
 cat > /etc/systemd/system/fritnet-client-ai.service <<EOF
 [Unit]
 Description=Fritnet Adaptive Client Edge Sentinel & C2 Agent
@@ -463,11 +471,13 @@ if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
 fi
 
 systemctl daemon-reload
+systemctl unmask fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
 systemctl enable fritnet-client-ai.service
 systemctl reset-failed fritnet-client-ai.service >/dev/null 2>&1 || true
 systemctl restart fritnet-client-ai.service
-if [ -f /etc/systemd/system/fritshield-updater.service ]; then
+if [ -f /etc/systemd/system/fritshield-updater.service ] || [ -f /usr/lib/systemd/system/fritshield-updater.service ]; then
     systemctl enable fritshield-updater.service
+    systemctl reset-failed fritshield-updater.service >/dev/null 2>&1 || true
     if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
         systemctl restart fritshield-updater.service
     fi

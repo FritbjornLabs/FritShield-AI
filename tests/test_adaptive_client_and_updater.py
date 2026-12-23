@@ -691,6 +691,27 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertIn(["systemctl", "restart", "fritnet-client-ai.service"], calls)
         self.assertNotIn(["systemctl", "try-restart", "fritnet-client-ai.service"], calls)
 
+        # Also verify masked FritShield units are unmasked, reloaded, reset-failed, and enabled --now
+        masked_calls: list[list[str]] = []
+
+        def _fake_masked_run(cmd, **kwargs):
+            masked_calls.append(list(cmd))
+            if cmd[:2] == ["systemctl", "is-enabled"]:
+                return subprocess.CompletedProcess(cmd, 1, "masked\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.path.exists", return_value=True),
+            mock.patch("updater.suite_updater.subprocess.run", side_effect=_fake_masked_run),
+        ):
+            _default_service_restarter(["fritnet-client-ai.service", "fritshield-updater.service"])
+
+        self.assertIn(["systemctl", "unmask", "fritnet-client-ai.service"], masked_calls)
+        self.assertIn(["systemctl", "unmask", "fritshield-updater.service"], masked_calls)
+        self.assertIn(["systemctl", "enable", "--now", "fritnet-client-ai.service"], masked_calls)
+        self.assertIn(["systemctl", "enable", "--now", "fritshield-updater.service"], masked_calls)
+
     def test_install_client_provisions_auditd(self) -> None:
         inst_text = (Path(__file__).resolve().parent.parent / "install-client.sh").read_text(encoding="utf-8")
         self.assertIn("NEED_PKGS+=(auditd)", inst_text)

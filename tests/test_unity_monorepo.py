@@ -858,16 +858,45 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertIn("PubkeyAuthentication yes", sshd_dropin)
 
         postinst = (extract_dir / "DEBIAN" / "postinst").read_text(encoding="utf-8")
-        # daemon-reload must precede enabling newly installed system units
+        # unmask and daemon-reload must precede enabling newly installed system units
+        self.assertIn("systemctl unmask fritnet-client-ai.service fritshield-updater.service", postinst)
+        self.assertLess(
+            postinst.index("systemctl unmask fritnet-client-ai.service fritshield-updater.service"),
+            postinst.index("systemctl daemon-reload"),
+        )
         self.assertLess(
             postinst.index("systemctl daemon-reload"),
             postinst.index("systemctl enable --now fritnet-client-ai.service"),
         )
+        ws_setup = (extract_dir / "usr" / "bin" / "fritshield-workstation-setup").read_text(encoding="utf-8")
+        self.assertIn("systemctl unmask fritnet-client-ai.service fritshield-updater.service", ws_setup)
         self.assertIn("systemctl enable --now ssh.service", postinst)
         self.assertIn("sentinel-console-app", postinst)
         self.assertIn("try-restart fritshield-unity-hud.service", postinst)
         chk = subprocess.run(["sh", "-n", str(extract_dir / "DEBIAN" / "postinst")], capture_output=True, text=True)
         self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # Verify Unity Node HUD restart_sentinel_service and resume_monitoring unmask before starting/restarting
+        rt_node = UnityRuntime(role="node", state_dir=self.root / "unity_unmask_node", sandbox_mode=True)
+        rst_argv, rst_clean, _ = rt_node.executor.build_argv(
+            rt_node.executor.get_skill("restart_sentinel_service"),
+            {"service": "fritnet-client-ai.service"},
+        )
+        self.assertEqual(rst_clean["service"], "fritnet-client-ai.service")
+        self.assertEqual(rst_argv[0], "pkexec")
+        self.assertIn("/usr/bin/systemctl unmask", rst_argv[3])
+        self.assertEqual(rst_argv[-1], "fritnet-client-ai.service")
+
+        res_argv, _, _ = rt_node.executor.build_argv(rt_node.executor.get_skill("resume_monitoring"), {})
+        self.assertEqual(res_argv[0], "pkexec")
+        self.assertIn("/usr/bin/systemctl unmask", res_argv[3])
+        self.assertIn("fritnet-client-ai.service", res_argv)
+        self.assertIn("fritshield-updater.service", res_argv)
+
+        # Natural language unmask intent routes to restart_sentinel_service
+        routed = rt_node.ai_router._deterministic_plan("unmask fritnet-client-ai.service")
+        self.assertEqual(routed.get("skill_id"), "restart_sentinel_service")
+        self.assertEqual(routed.get("params", {}).get("service"), "fritnet-client-ai.service")
 
 
 if __name__ == "__main__":
