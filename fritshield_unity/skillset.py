@@ -1199,24 +1199,35 @@ class SkillExecutor:
 
                 nid = validate_node_id(str(params.get("node_id") or ""))
                 raw_user = str(params.get("ssh_user") or "").strip()
-                ssh_user = validate_ssh_user(raw_user if raw_user else infer_node_ssh_user(nid))
                 ssh_port = validate_ssh_port(params.get("ssh_port", 22))
                 ttl_min = max(1, min(60, int(params.get("ttl_minutes") or DEFAULT_TTL_MINUTES)))
+                matched_node: Optional[Dict[str, Any]] = None
+                if self.hive_bus is not None:
+                    for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
+                        if str(node.get("node_id") or "") == nid:
+                            matched_node = node
+                            break
                 raw_host = str(params.get("host_target") or "").strip()
                 if raw_host:
                     host_target = validate_lan_target(raw_host)
                 else:
                     # Prefer live fleet snapshot peer_ip if hive_bus already knows it
-                    known_ip = None
-                    if self.hive_bus is not None:
-                        for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
-                            if str(node.get("node_id") or "") == nid and node.get("peer_ip"):
-                                known_ip = str(node["peer_ip"])
-                                break
+                    known_ip = str(matched_node["peer_ip"]) if (matched_node and matched_node.get("peer_ip")) else None
                     if known_ip:
                         host_target = validate_lan_target(known_ip)
                     else:
                         host_target, _src = resolve_node_target(nid)
+                ssh_user = validate_ssh_user(
+                    raw_user
+                    if raw_user
+                    else infer_node_ssh_user(
+                        nid,
+                        node_info=matched_node,
+                        host_target=host_target,
+                        ssh_port=ssh_port,
+                        probe_lan=not self.sandbox_mode,
+                    )
+                )
                 raw_rcmd = str(params.get("remote_cmd") or "").strip()
                 remote_cmd = validate_remote_command(raw_rcmd) if raw_rcmd else ""
             except (RemoteAdminError, ValueError, TypeError) as exc:
@@ -1279,20 +1290,35 @@ class SkillExecutor:
                     ssh_port = sess.ssh_port
 
                 nid = validate_node_id(raw_nid)
-                ssh_user = validate_ssh_user(raw_user if raw_user else infer_node_ssh_user(nid))
+                matched_node_send: Optional[Dict[str, Any]] = None
+                if self.hive_bus is not None:
+                    for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
+                        if str(node.get("node_id") or "") == nid:
+                            matched_node_send = node
+                            break
                 if raw_host:
                     host_target = validate_lan_target(raw_host)
                 else:
-                    known_ip = None
-                    if self.hive_bus is not None:
-                        for node in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
-                            if str(node.get("node_id") or "") == nid and node.get("peer_ip"):
-                                known_ip = str(node["peer_ip"])
-                                break
+                    known_ip = (
+                        str(matched_node_send["peer_ip"])
+                        if (matched_node_send and matched_node_send.get("peer_ip"))
+                        else None
+                    )
                     if known_ip:
                         host_target = validate_lan_target(known_ip)
                     else:
                         host_target, _src = resolve_node_target(nid)
+                ssh_user = validate_ssh_user(
+                    raw_user
+                    if raw_user
+                    else infer_node_ssh_user(
+                        nid,
+                        node_info=matched_node_send,
+                        host_target=host_target,
+                        ssh_port=ssh_port,
+                        probe_lan=not self.sandbox_mode,
+                    )
+                )
 
                 resolved_local = validate_local_transfer_source(str(params.get("local_path") or ""))
                 clean_dest = validate_remote_transfer_dest(str(params.get("remote_dest") or "") or ".")

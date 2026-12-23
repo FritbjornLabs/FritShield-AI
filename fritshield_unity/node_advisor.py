@@ -47,18 +47,60 @@ _GENERIC_HOST_PREFIXES = {
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
 
-def infer_node_ssh_user(node_id: str, *, state_file_path: Optional[Any] = None) -> str:
+def infer_node_ssh_user(
+    node_id: str,
+    *,
+    state_file_path: Optional[Any] = None,
+    hive_snapshot_path: Optional[Any] = None,
+    node_info: Optional[Dict[str, Any]] = None,
+    host_target: Optional[str] = None,
+    ssh_port: int = 22,
+    probe_lan: bool = False,
+) -> str:
     """
     Pick a helpful default SSH username for a paired node:
-    1. Most recent ssh_user used on a verified session for `node_id` in BashCraft history.
-    2. Leading username prefix if hostname follows Ubuntu's `<user>-<model>`
+    1. Telemetry-reported `ssh_user` from `node_info` or live `hive_snapshot.json`.
+    2. Most recent *verified* `ssh_user` (at least one rc=0 command/transfer) for `node_id`
+       in BashCraft history (never poisoned by failed Permission-denied sessions).
+    3. Leading username prefix if hostname follows Ubuntu's `<user>-<model>`
        convention (e.g., `aaron-HP-Laptop-14-fq0xxx` -> `aaron`), skipping
-       generic device prefixes (`laptop`, `ws`, `node`, etc.).
-    3. Current local Host username fallback.
+       generic device prefixes (`laptop`, `ws`, `node`, `fritshield`, etc.).
+    4. Optional fast key-only BatchMode LAN probe across candidate usernames (`probe_lan=True`).
+    5. Current local Host username fallback.
     """
+    if isinstance(node_info, dict):
+        sec_info = node_info.get("security_telemetry") if isinstance(node_info.get("security_telemetry"), dict) else {}
+        for raw_cand in (node_info.get("ssh_user"), sec_info.get("ssh_user")):
+            cand_str = str(raw_cand or "").strip()
+            if cand_str and _SSH_USER_RE.match(cand_str):
+                return cand_str
+
     try:
         from pathlib import Path
-        from bashcraft.remote_admin import DEFAULT_STATE_FILE, SSH_USER_RE
+        from bashcraft.remote_admin import (
+            COMMON_LAN_SSH_USERS,
+            DEFAULT_HIVE_SNAPSHOT,
+            DEFAULT_STATE_FILE,
+            SSH_USER_RE,
+            probe_lan_ssh_user,
+            session_has_verified_ssh_auth,
+        )
+
+        hf = Path(hive_snapshot_path) if hive_snapshot_path is not None else DEFAULT_HIVE_SNAPSHOT
+        if hf.is_file():
+            try:
+                snap = json.loads(hf.read_text(encoding="utf-8"))
+                for section in ("connected_nodes", "registered_nodes"):
+                    for item in snap.get(section) or []:
+                        if not isinstance(item, dict) or str(item.get("node_id") or "") != node_id:
+                            continue
+                        sec = item.get("security_telemetry") if isinstance(item.get("security_telemetry"), dict) else {}
+                        for raw_cand in (item.get("ssh_user"), sec.get("ssh_user")):
+                            cand_str = str(raw_cand or "").strip()
+                            if cand_str and SSH_USER_RE.match(cand_str):
+                                return cand_str
+            except Exception:
+                pass
 
         sf = Path(state_file_path) if state_file_path is not None else DEFAULT_STATE_FILE
         if sf.is_file():
@@ -70,7 +112,7 @@ def infer_node_ssh_user(node_id: str, *, state_file_path: Optional[Any] = None) 
                     if isinstance(item, dict)
                     and str(item.get("node_id") or "") == node_id
                     and item.get("ssh_user")
-                    and (item.get("commands_run") or item.get("status") == "closed")
+                    and session_has_verified_ssh_auth(item)
                 ]
                 matching.sort(key=lambda x: float(x.get("created_at") or 0.0), reverse=True)
                 for item in matching:
@@ -78,8 +120,10 @@ def infer_node_ssh_user(node_id: str, *, state_file_path: Optional[Any] = None) 
                     if SSH_USER_RE.match(cand):
                         return cand
     except Exception:
-        pass
+        COMMON_LAN_SSH_USERS = ("ubuntu", "debian", "admin", "fritshield", "user")  # type: ignore[assignment]
+        probe_lan_ssh_user = None  # type: ignore[assignment]
 
+    prefix_cand: Optional[str] = None
     clean = str(node_id or "").strip()
     if "-" in clean:
         prefix = clean.split("-", 1)[0].strip()
@@ -90,15 +134,31 @@ def infer_node_ssh_user(node_id: str, *, state_file_path: Optional[Any] = None) 
             and _SSH_USER_RE.match(prefix)
             and len(prefix) >= 2
         ):
-            return prefix
+            prefix_cand = prefix
 
+    local_usr = "root"
     try:
         usr = getpass.getuser()
         if _SSH_USER_RE.match(usr):
-            return usr
+            local_usr = usr
     except Exception:
         pass
-    return "root"
+
+    eff_target = str(host_target or (node_info or {}).get("peer_ip") or "").strip()
+    if probe_lan and eff_target and probe_lan_ssh_user is not None:
+        cands: List[str] = []
+        if prefix_cand:
+            cands.append(prefix_cand)
+        if local_usr != "root":
+            cands.append(local_usr)
+        cands.extend(COMMON_LAN_SSH_USERS)
+        probed = probe_lan_ssh_user(eff_target, cands, ssh_port=ssh_port)
+        if probed:
+            return probed
+
+    if prefix_cand:
+        return prefix_cand
+    return local_usr
 
 
 def build_node_suggestions(
@@ -122,7 +182,7 @@ def build_node_suggestions(
     ]
 
     peer_ip = str((node or {}).get("peer_ip") or "").strip()
-    ssh_user = infer_node_ssh_user(node_id)
+    ssh_user = infer_node_ssh_user(node_id, node_info=node)
     online = bool((node or {}).get("online", False))
     kind = str((node or {}).get("kind") or "node")
     posture = str((node or {}).get("posture") or ("UNKNOWN" if node is None else "OFFLINE"))

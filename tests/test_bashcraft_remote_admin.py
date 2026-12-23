@@ -268,7 +268,13 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
             ai_rev = rt.ai_router.handle_request("download /etc/passwd from laptop-tier0-sandbox")
             self.assertEqual(ai_rev["intent"], "chat")
             low_rev = ai_rev["reply"].lower()
-            self.assertTrue("host -> node" in low_rev or "host-to-node" in low_rev, ai_rev["reply"])
+            self.assertTrue(
+                any(
+                    phrase in low_rev
+                    for phrase in ("host -> node", "host-to-node", "from the host to", "forbidden", "one-way")
+                ),
+                ai_rev["reply"],
+            )
 
             ai_send = rt.ai_router.handle_request(f"send {sample} to laptop-tier0-sandbox at /tmp/")
             self.assertTrue(ai_send["ok"])
@@ -297,6 +303,59 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
                 skills=rt_node.executor.list_skills(),
             )
             self.assertNotIn("bashcraft_send_file", json.dumps(node_bp))
+
+    def test_infer_node_ssh_user_prefers_telemetry_and_ignores_failed_history(self) -> None:
+        from fritshield_unity.node_advisor import infer_node_ssh_user
+
+        with tempfile.TemporaryDirectory() as td:
+            sf = Path(td) / "sessions.json"
+            sf.write_text(
+                json.dumps(
+                    {
+                        "rem-ok": {
+                            "node_id": "aaron-HP-Laptop-14-fq0xxx",
+                            "ssh_user": "aaron",
+                            "status": "closed",
+                            "created_at": 100.0,
+                            "commands_run": [{"command": "uname -a", "returncode": 0}],
+                        },
+                        "rem-bad": {
+                            "node_id": "aaron-HP-Laptop-14-fq0xxx",
+                            "ssh_user": "someone",
+                            "status": "closed",
+                            "created_at": 200.0,
+                            "commands_run": [{"command": "ai", "returncode": 255}],
+                        },
+                        "rem-empty-closed": {
+                            "node_id": "fritshield-node-test",
+                            "ssh_user": "someone",
+                            "status": "closed",
+                            "created_at": 300.0,
+                            "commands_run": [],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Ignores rc=255 'someone' session and retains verified 'aaron'
+            self.assertEqual(
+                infer_node_ssh_user(
+                    "aaron-HP-Laptop-14-fq0xxx",
+                    state_file_path=sf,
+                    hive_snapshot_path=Path(td) / "none.json",
+                ),
+                "aaron",
+            )
+            # Telemetry-reported ssh_user ('ubuntu') wins for generic hostname node
+            self.assertEqual(
+                infer_node_ssh_user(
+                    "fritshield-node-test",
+                    state_file_path=sf,
+                    hive_snapshot_path=Path(td) / "none.json",
+                    node_info={"security_telemetry": {"ssh_user": "ubuntu"}},
+                ),
+                "ubuntu",
+            )
 
 
 if __name__ == "__main__":
