@@ -813,9 +813,61 @@ class TestUnityMonorepo(unittest.TestCase):
             self.assertIn("qwen2.5:0.5b", rec_ids)
             self.assertIn("qwen2.5:1.5b", rec_ids)
             conn.close()
+
+            # 4. Verify Server header matches package __version__ and /api/health alias works
+            from fritshield_unity import __version__ as unity_ver
+
+            conn = http.client.HTTPConnection("127.0.0.1", u_port, timeout=5)
+            conn.request("GET", "/api/health", headers={"Host": f"127.0.0.1:{u_port}"})
+            hresp = conn.getresponse()
+            hdata = json.loads(hresp.read().decode("utf-8"))
+            self.assertEqual(hresp.status, 200)
+            self.assertTrue(hdata["ok"])
+            self.assertEqual(hdata["version"], unity_ver)
+            self.assertIn(f"FritShieldUnityHUD/{unity_ver}", hresp.getheader("Server") or "")
+            conn.close()
         finally:
             u_srv.shutdown()
             u_srv.server_close()
+
+    def test_node_deb_remote_tty_readiness_and_postinst_ordering(self) -> None:
+        from deb_builder.build_debs import PKG_VERSION, build_deb
+
+        out_dir = self.root / "deb_tty_test"
+        node_deb = build_deb("node", out_dir, version=PKG_VERSION)
+        ctrl = subprocess.run(
+            ["dpkg-deb", "-f", str(node_deb)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("openssh-server", ctrl)
+
+        contents = subprocess.run(
+            ["dpkg-deb", "-c", str(node_deb)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("etc/ssh/sshd_config.d/60-fritshield-remote-tty.conf", contents)
+
+        extract_dir = self.root / "deb_tty_extract"
+        subprocess.run(["dpkg-deb", "-R", str(node_deb), str(extract_dir)], check=True, capture_output=True)
+        sshd_dropin = (extract_dir / "etc" / "ssh" / "sshd_config.d" / "60-fritshield-remote-tty.conf").read_text(encoding="utf-8")
+        self.assertIn("PermitTTY yes", sshd_dropin)
+        self.assertIn("PubkeyAuthentication yes", sshd_dropin)
+
+        postinst = (extract_dir / "DEBIAN" / "postinst").read_text(encoding="utf-8")
+        # daemon-reload must precede enabling newly installed system units
+        self.assertLess(
+            postinst.index("systemctl daemon-reload"),
+            postinst.index("systemctl enable --now fritnet-client-ai.service"),
+        )
+        self.assertIn("systemctl enable --now ssh.service", postinst)
+        self.assertIn("sentinel-console-app", postinst)
+        self.assertIn("try-restart fritshield-unity-hud.service", postinst)
+        chk = subprocess.run(["sh", "-n", str(extract_dir / "DEBIAN" / "postinst")], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
 
 
 if __name__ == "__main__":

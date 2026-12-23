@@ -110,9 +110,37 @@ fi
 if ! command -v auditd >/dev/null 2>&1; then
     NEED_PKGS+=(auditd)
 fi
+if ! command -v sshd >/dev/null 2>&1; then
+    NEED_PKGS+=(openssh-server)
+fi
 if [ "${#NEED_PKGS[@]}" -gt 0 ]; then
     echo "[install-client] Installing ${NEED_PKGS[*]}..."
     DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${NEED_PKGS[@]}" || echo "[WARN] Could not install ${NEED_PKGS[*]} automatically."
+fi
+
+# Ensure remote CLI interactive PTY sessions (sudo, agy, :tty, :shell) work over LAN SSH
+if [ -d /etc/ssh/sshd_config.d ]; then
+    cat > /etc/ssh/sshd_config.d/60-fritshield-remote-tty.conf <<'EOF'
+# FritShield Workstation Remote CLI & Interactive PTY Readiness
+# Ensures interactive TTY prompts (sudo, agy, :tty, :shell) work during LAN SSH sessions.
+PermitTTY yes
+PubkeyAuthentication yes
+EOF
+    chmod 644 /etc/ssh/sshd_config.d/60-fritshield-remote-tty.conf
+    if ! command -v sshd >/dev/null 2>&1 || sshd -t >/dev/null 2>&1; then
+        if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
+            systemctl enable --now ssh.service >/dev/null 2>&1 || true
+            systemctl reload-or-restart ssh.service >/dev/null 2>&1 || true
+        elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
+            systemctl enable --now sshd.service >/dev/null 2>&1 || true
+            systemctl reload-or-restart sshd.service >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    ufw allow in from 192.168.0.0/16 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+    ufw allow in from 10.0.0.0/8 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+    ufw allow in from 172.16.0.0/12 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
 fi
 
 # Install root-owned C2 privilege-separated helpers and scoped sudoers policy

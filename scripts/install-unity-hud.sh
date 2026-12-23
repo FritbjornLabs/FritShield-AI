@@ -305,6 +305,13 @@ if [[ -d "${ICON_SRC_DIR}" ]]; then
     fi
 fi
 
+# Clean up dangling legacy sentinel-console symlinks when ~/sentinel-console is absent
+for stale_lnk in "${BIN_DIR}/sentinel-console-app" "${BIN_DIR}/sentinel-console-ui"; do
+    if [[ -L "${stale_lnk}" && ! -e "${stale_lnk}" ]]; then
+        rm -f "${stale_lnk}"
+    fi
+done
+
 # 2. CLI launcher (~/.local/bin/fritshield-unity-hud)
 cat > "${BIN_DIR}/fritshield-unity-hud" <<EOF
 #!/usr/bin/env bash

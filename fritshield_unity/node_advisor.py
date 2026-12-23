@@ -34,6 +34,15 @@ _GENERIC_HOST_PREFIXES = {
     "vm",
     "test",
     "sandbox",
+    "fritshield",
+    "sentinel",
+    "fritnet",
+    "unity",
+    "bashcraft",
+    "hive",
+    "root",
+    "nobody",
+    "daemon",
 }
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
