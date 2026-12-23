@@ -521,7 +521,7 @@ def create_unity_server(
     rt = runtime or UnityRuntime()
 
     class UnityRequestHandler(BaseHTTPRequestHandler):
-        server_version = "FritShieldUnityHUD/0.3"
+        server_version = f"FritShieldUnityHUD/{__version__}"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -595,7 +595,7 @@ def create_unity_server(
             if path == "/app.js":
                 self._send_file(STATIC_DIR / "app.js", "application/javascript; charset=utf-8")
                 return
-            if path == "/api/v1/health":
+            if path in ("/api/v1/health", "/api/health"):
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -994,7 +994,7 @@ def create_legacy_redirect_server(
     clean_target = target_url.rstrip("/") + "/"
 
     class LegacyRedirectHandler(BaseHTTPRequestHandler):
-        server_version = "FritShieldUnityRedirect/0.3"
+        server_version = f"FritShieldUnityRedirect/{__version__}"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -1015,7 +1015,7 @@ def create_legacy_redirect_server(
                 return
 
             req_path = urlparse(self.path).path
-            if req_path == "/api/v1/health":
+            if req_path in ("/api/v1/health", "/api/health"):
                 payload = json.dumps(
                     {"ok": True, "redirect_to_unity": True, "unity_url": clean_target, "local_only": True}
                 ).encode("utf-8")

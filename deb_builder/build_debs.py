@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PKG_VERSION = "0.4.0"
+PKG_VERSION = "0.4.1"
 ARCH = "amd64"
 
 FORBIDDEN_PACKAGE_PATTERNS = (
@@ -98,7 +98,7 @@ ROLE_SPECS: Dict[str, Dict[str, str]] = {
         "conflicts": "fritshield-unity-host",
         "depends": (
             "python3 (>= 3.10), python3-cryptography, python3-pydantic, "
-            "auditd, ufw, clamav, clamav-freshclam, libnotify-bin, polkitd | policykit-1"
+            "auditd, ufw, clamav, clamav-freshclam, openssh-server, libnotify-bin, polkitd | policykit-1"
         ),
         "summary": "FritShield Unity Node Edition — Lightweight Workstation Agent & Zero-CLI HUD",
         "description": (
@@ -858,6 +858,16 @@ exit 0
                     ),
                     0o640,
                 )
+                _write_text(
+                    root / "etc" / "ssh" / "sshd_config.d" / "60-fritshield-remote-tty.conf",
+                    (
+                        "# FritShield Workstation Remote CLI & Interactive PTY Readiness\n"
+                        "# Ensures interactive TTY prompts (sudo, agy, :tty, :shell) work during LAN SSH sessions.\n"
+                        "PermitTTY yes\n"
+                        "PubkeyAuthentication yes\n"
+                    ),
+                    0o644,
+                )
                 _write_text(bin_dir / "fritshield-workstation-setup", _build_workstation_setup_cli(), 0o755)
                 for unit_name in ("fritnet-client-ai.service", "fritshield-updater.service"):
                     _copy_file(REPO_ROOT / "systemd" / unit_name, sys_unit_dir / unit_name, 0o644)
@@ -922,6 +932,7 @@ Description: {spec['summary']}
             conffiles_list = ["/etc/fritshield-unity/role.conf"]
             if role == "node":
                 conffiles_list.append("/etc/audit/rules.d/99-fritshield-client.rules")
+                conffiles_list.append("/etc/ssh/sshd_config.d/60-fritshield-remote-tty.conf")
             _write_text(debian / "conffiles", "\n".join(conffiles_list) + "\n", 0o644)
 
             node_postinst_extra = ""
@@ -936,12 +947,28 @@ Description: {spec['summary']}
         augenrules --load >/dev/null 2>&1 || true
     fi
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
         systemctl disable --now clamav-daemon.service >/dev/null 2>&1 || true
         systemctl enable --now clamav-freshclam.service >/dev/null 2>&1 || true
+        if ! command -v sshd >/dev/null 2>&1 || sshd -t >/dev/null 2>&1; then
+            if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
+                systemctl enable --now ssh.service >/dev/null 2>&1 || true
+                systemctl reload-or-restart ssh.service >/dev/null 2>&1 || true
+            elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
+                systemctl enable --now sshd.service >/dev/null 2>&1 || true
+                systemctl reload-or-restart sshd.service >/dev/null 2>&1 || true
+            fi
+        fi
+        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+            ufw allow in from 192.168.0.0/16 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+            ufw allow in from 10.0.0.0/8 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+            ufw allow in from 172.16.0.0/12 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+        fi
         systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true
         systemctl enable --now fritshield-updater.service >/dev/null 2>&1 || true
     fi
     echo "[FritShield Node] Auto-tiered lightweight workstation AI configured."
+    echo "[FritShield Node] Remote CLI PTY readiness enabled (openssh-server + PermitTTY yes)."
     echo "[FritShield Node] Third-Party AI Notice: Ollama/Qwen/Gemma/Gemini models are 3rd-party software provided AS IS."
     echo "[FritShield Node] Pair & customize AI anytime: sudo fritshield-workstation-setup --pair <CODE> [--model <tag> | --no-ai]"
 """
@@ -975,6 +1002,37 @@ if [ "$1" = "configure" ]; then
                 systemctl enable --now ollama.service || true
             fi
         fi
+    fi
+    if [ -d /run/user ] && command -v systemctl >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+        for udir in /run/user/*; do
+            [ -d "$udir" ] || continue
+            uid="$(basename "$udir")"
+            case "$uid" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "$uid" -ge 1000 ] 2>/dev/null || continue
+            uname="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)"
+            uhome="$(getent passwd "$uid" 2>/dev/null | cut -d: -f6 || true)"
+            [ -n "$uname" ] || continue
+            if [ -n "$uhome" ] && [ -d "${{uhome}}/.local/bin" ]; then
+                for stale_lnk in "${{uhome}}/.local/bin/sentinel-console-app" "${{uhome}}/.local/bin/sentinel-console-ui"; do
+                    if [ -L "$stale_lnk" ] && [ ! -e "$stale_lnk" ]; then
+                        rm -f "$stale_lnk" || true
+                    fi
+                done
+            fi
+            [ -S "${{udir}}/bus" ] || continue
+            runuser -u "$uname" -- env \
+                HOME="${{uhome:-/tmp}}" \
+                XDG_RUNTIME_DIR="$udir" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=${{udir}}/bus" \
+                systemctl --user daemon-reload >/dev/null 2>&1 || true
+            runuser -u "$uname" -- env \
+                HOME="${{uhome:-/tmp}}" \
+                XDG_RUNTIME_DIR="$udir" \
+                DBUS_SESSION_BUS_ADDRESS="unix:path=${{udir}}/bus" \
+                systemctl --user try-restart fritshield-unity-hud.service >/dev/null 2>&1 || true
+        done
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q /usr/share/applications || true

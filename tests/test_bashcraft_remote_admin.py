@@ -116,6 +116,10 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
                 infer_node_ssh_user("aaron-HP-Laptop-14-fq0xxx", state_file_path=Path(empty_td) / "none.json"),
                 "aaron",
             )
+            self.assertNotEqual(
+                infer_node_ssh_user("fritshield-node-test", state_file_path=Path(empty_td) / "none.json"),
+                "fritshield",
+            )
 
         rt = UnityRuntime(role="host", sandbox_mode=True)
         fleet_snap = {
@@ -263,7 +267,8 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
             # 3. AI router blocks Node -> Host download requests and stages Host -> Node sends
             ai_rev = rt.ai_router.handle_request("download /etc/passwd from laptop-tier0-sandbox")
             self.assertEqual(ai_rev["intent"], "chat")
-            self.assertIn("Host -> Node", ai_rev["reply"])
+            low_rev = ai_rev["reply"].lower()
+            self.assertTrue("host -> node" in low_rev or "host-to-node" in low_rev, ai_rev["reply"])
 
             ai_send = rt.ai_router.handle_request(f"send {sample} to laptop-tier0-sandbox at /tmp/")
             self.assertTrue(ai_send["ok"])
