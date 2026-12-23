@@ -114,6 +114,7 @@ class HubAndSpokeHiveBus:
                         for k in (
                             "posture_state",
                             "containment_active",
+                            "ssh_user",
                             "exposed_ports_count",
                             "auth_failures_5m",
                             "sudo_events_5m",
@@ -131,6 +132,7 @@ class HubAndSpokeHiveBus:
                             "hostname": str(n.get("hostname") or n["node_id"]),
                             "kind": "node",
                             "peer_ip": n.get("peer_ip"),
+                            "ssh_user": raw_sec.get("ssh_user") or n.get("ssh_user"),
                             "online": True,
                             "hardware_tier": n.get("hardware_tier", 0),
                             "ai_mode": str(n.get("inference_mode") or "deterministic_only"),

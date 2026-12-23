@@ -20,6 +20,7 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -728,10 +729,39 @@ class FritnetClientAI:
                     new_usb_devices.append(desc)
         self._known_usb_ids = set(current_usb.keys())
 
+        # Detect primary local login user (prefers non-root UID >= 1000 with ~/.ssh/authorized_keys)
+        ssh_login_user: Optional[str] = None
+        try:
+            fallback_login: Optional[str] = None
+            for pw_entry in sorted(pwd.getpwall(), key=lambda e: e.pw_uid):
+                if pw_entry.pw_uid < 1000 or pw_entry.pw_uid >= 60000:
+                    continue
+                if not pw_entry.pw_dir.startswith("/home/") or not os.path.isdir(pw_entry.pw_dir):
+                    continue
+                shell_base = os.path.basename(pw_entry.pw_shell or "")
+                if shell_base in ("nologin", "false", "sync"):
+                    continue
+                if fallback_login is None:
+                    fallback_login = pw_entry.pw_name
+                ak_path = os.path.join(pw_entry.pw_dir, ".ssh", "authorized_keys")
+                try:
+                    if os.path.isfile(ak_path) and os.path.getsize(ak_path) > 0:
+                        ssh_login_user = pw_entry.pw_name
+                        break
+                except OSError:
+                    if os.path.exists(os.path.join(pw_entry.pw_dir, ".ssh")):
+                        ssh_login_user = pw_entry.pw_name
+                        break
+            if ssh_login_user is None:
+                ssh_login_user = fallback_login
+        except Exception:
+            pass
+
         return {
             "posture_state": posture_state,
             "containment_active": self._is_containment_active(),
             "host_pubkey_fingerprint": pubkey_fp,
+            "ssh_user": ssh_login_user,
             "listening_ports": ports_info["listening_ports"],
             "exposed_ports_count": ports_info["exposed_count"],
             "loopback_ports_count": ports_info["loopback_count"],
