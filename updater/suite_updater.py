@@ -13,9 +13,11 @@ via `systemctl try-restart`, and exports status for `FritShield-HUD`.
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,7 +25,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -53,6 +55,9 @@ DEFAULT_STAGED_UPDATES_PATH = "/run/sentinel-healer/staged_updates.json"
 DEFAULT_HOST_PUBKEY_PATH = "/etc/fritshield/host_pubkey.ed25519"
 DEFAULT_LAST_HOST_CACHE_PATH = "/var/lib/fritshield/last_host.json"
 DEFAULT_POSTURE_STATE_PATH = "/var/lib/fritshield/posture_state.json"
+DEFAULT_ROLLBACK_CACHE_DIR = "/var/cache/fritshield-rollback"
+DEFAULT_ROLLBACK_STATUS_PATH = "/var/lib/fritshield/rollback_status.json"
+DEFAULT_UPDATER_TRIGGER_PATH = "/var/lib/fritshield/updater_trigger.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
 DEFAULT_NOTIFY_COOLDOWN_SEC = 21600  # 6 hours per repo+error state
 GIT_FETCH_TIMEOUT_SEC = 30
@@ -1652,11 +1657,692 @@ def ensure_unity_coinstall_upgrade(
     return out_repos, None
 
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _repack_installed_package_to_deb(pkg: str, version: str, dest_deb: str) -> bool:
+    """
+    Offline fallback `.deb` snapshot builder when an installed package's original
+    `.deb` is not yet in `/var/cache/fritshield-rollback/lkg/` or `/var/cache/apt/archives/`.
+    Stages installed regular files & symlinks from `dpkg-query -L <pkg>` plus a clean
+    `DEBIAN/control` header and builds an archive via `dpkg-deb --build`.
+    """
+    if shutil.which("dpkg-deb") is None:
+        return False
+    stage_dir = tempfile.mkdtemp(prefix=f"fs-repack-{pkg}-")
+    try:
+        q_status = subprocess.run(["dpkg-query", "-s", pkg], capture_output=True, text=True, timeout=10)
+        q_list = subprocess.run(["dpkg-query", "-L", pkg], capture_output=True, text=True, timeout=15)
+        if q_status.returncode != 0 or q_list.returncode != 0:
+            return False
+
+        deb_meta = os.path.join(stage_dir, "DEBIAN")
+        os.makedirs(deb_meta, mode=0o755, exist_ok=True)
+        ctrl_lines: List[str] = []
+        keep_keys = {"Package", "Version", "Architecture", "Maintainer", "Section", "Priority", "Depends", "Description"}
+        in_desc = False
+        for line in q_status.stdout.splitlines():
+            if line.startswith(" ") and in_desc:
+                ctrl_lines.append(line)
+                continue
+            in_desc = False
+            if ":" in line:
+                k = line.split(":", 1)[0].strip()
+                if k in keep_keys:
+                    ctrl_lines.append(line)
+                    if k == "Description":
+                        in_desc = True
+        if not any(l.startswith("Package:") for l in ctrl_lines):
+            ctrl_lines = [
+                f"Package: {pkg}",
+                f"Version: {version}",
+                "Architecture: amd64",
+                "Maintainer: Fritbjorn Labs <security@fritbjornlabs.com>",
+                f"Description: FritShield rollback snapshot for {pkg}",
+            ]
+        with open(os.path.join(deb_meta, "control"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(ctrl_lines) + "\n")
+
+        copied_any = False
+        for raw_p in q_list.stdout.splitlines():
+            fp = raw_p.strip()
+            if not fp or fp in ("/", "/.") or fp.startswith(("/proc/", "/sys/", "/run/", "/dev/")):
+                continue
+            rel = fp.lstrip("/")
+            dst = os.path.join(stage_dir, rel)
+            try:
+                if os.path.islink(fp):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    target = os.readlink(fp)
+                    if not os.path.lexists(dst):
+                        os.symlink(target, dst)
+                    copied_any = True
+                elif os.path.isdir(fp):
+                    os.makedirs(dst, exist_ok=True)
+                elif os.path.isfile(fp):
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(fp, dst)
+                    copied_any = True
+            except OSError:
+                continue
+        if not copied_any:
+            return False
+
+        os.makedirs(os.path.dirname(os.path.abspath(dest_deb)), mode=0o700, exist_ok=True)
+        b = subprocess.run(["dpkg-deb", "--root-owner-group", "--build", stage_dir, dest_deb], capture_output=True, text=True, timeout=120)
+        if b.returncode == 0 and os.path.isfile(dest_deb):
+            os.chmod(dest_deb, 0o600)
+            return True
+        return False
+    except Exception:
+        return False
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def cache_verified_installed_deb(
+    pkg: str,
+    version: str,
+    deb_source_path: str,
+    *,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+) -> Optional[str]:
+    """Stores a verified healthy `.deb` in `<rollback_cache_dir>/lkg/` for future 0-latency rollbacks."""
+    if not deb_source_path or not os.path.isfile(deb_source_path) or os.path.islink(deb_source_path):
+        return None
+    if os.path.islink(rollback_cache_dir):
+        return None
+    safe_ver = "".join(ch if (ch.isalnum() or ch in "._+-~") else "_" for ch in str(version))
+    lkg_dir = os.path.join(rollback_cache_dir, "lkg")
+    try:
+        os.makedirs(lkg_dir, mode=0o700, exist_ok=True)
+        dst = os.path.join(lkg_dir, f"{pkg}_{safe_ver}.deb")
+        if os.path.islink(dst):
+            return None
+        shutil.copy2(deb_source_path, dst)
+        os.chmod(dst, 0o600)
+        # Prune older LKG archives for this package beyond 3 versions
+        existing = sorted(
+            glob.glob(os.path.join(lkg_dir, f"{pkg}_*.deb")),
+            key=lambda p: os.path.getmtime(p),
+        )
+        for old_p in existing[:-3]:
+            if old_p != dst and not os.path.islink(old_p):
+                try:
+                    os.unlink(old_p)
+                except OSError:
+                    pass
+        return dst
+    except OSError:
+        return None
+
+
+def _query_installed_fritshield_packages(
+    tracked_pkgs: Tuple[str, ...] = ("fritshield-unity-node", "fritshield-unity-host", "fritshield-unity"),
+) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    for pkg in tracked_pkgs:
+        try:
+            q = subprocess.run(
+                ["dpkg-query", "-W", "-f=${db:Status-Abbrev}|${Version}", pkg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if q.returncode == 0 and "|" in q.stdout:
+                st, ver = q.stdout.strip().split("|", 1)
+                if st.strip().startswith("ii") and ver.strip():
+                    out[pkg] = ver.strip()
+        except Exception:
+            continue
+    return out
+
+
+def read_rollback_status(rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH) -> Dict[str, Any]:
+    if rollback_status_path and os.path.isfile(rollback_status_path) and not os.path.islink(rollback_status_path):
+        try:
+            with open(rollback_status_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {
+        "rollback_available": False,
+        "current_version": None,
+        "previous_version": None,
+        "health_gate_status": "untested",
+        "last_action": "none",
+    }
+
+
+def write_rollback_status(
+    payload: Dict[str, Any],
+    *,
+    rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH,
+) -> None:
+    if not rollback_status_path or os.path.islink(rollback_status_path):
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(rollback_status_path))
+        if parent:
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+        atomic_write_json(rollback_status_path, payload, mode=0o644)
+        if os.geteuid() == 0:
+            try:
+                import grp
+
+                gid = grp.getgrnam("fritshield").gr_gid
+                os.chown(rollback_status_path, 0, gid)
+            except (KeyError, OSError):
+                pass
+    except OSError:
+        pass
+
+
+def capture_rollback_snapshot(
+    repos: Optional[List[Dict[str, Any]]] = None,
+    *,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+    apt_archives_dir: str = "/var/cache/apt/archives",
+    installed_packages_override: Optional[Dict[str, str]] = None,
+    deb_repacker: Callable[[str, str, str], bool] = _repack_installed_package_to_deb,
+) -> Dict[str, Any]:
+    """
+    Captures a Last-Known-Good (`.deb` + clean git HEAD commit) rollback snapshot
+    before an upgrade is applied. Stored in root-owned `0700` `rollback_cache_dir`.
+    """
+    if os.path.islink(rollback_cache_dir):
+        raise ValueError(f"Refusing symlink rollback_cache_dir: {rollback_cache_dir}")
+    os.makedirs(rollback_cache_dir, mode=0o700, exist_ok=True)
+    snap_pkg_dir = os.path.join(rollback_cache_dir, "packages")
+    lkg_dir = os.path.join(rollback_cache_dir, "lkg")
+    os.makedirs(snap_pkg_dir, mode=0o700, exist_ok=True)
+    os.makedirs(lkg_dir, mode=0o700, exist_ok=True)
+
+    installed = (
+        dict(installed_packages_override)
+        if installed_packages_override is not None
+        else _query_installed_fritshield_packages()
+    )
+    pkg_snapshots: Dict[str, Dict[str, Any]] = {}
+    for pkg, ver in installed.items():
+        safe_ver = "".join(ch if (ch.isalnum() or ch in "._+-~") else "_" for ch in str(ver))
+        dest_deb = os.path.join(snap_pkg_dir, f"{pkg}_{safe_ver}.deb")
+        lkg_cand = os.path.join(lkg_dir, f"{pkg}_{safe_ver}.deb")
+        cached_ok = False
+
+        if os.path.isfile(lkg_cand) and not os.path.islink(lkg_cand):
+            shutil.copy2(lkg_cand, dest_deb)
+            os.chmod(dest_deb, 0o600)
+            cached_ok = True
+        elif os.path.isfile(dest_deb) and not os.path.islink(dest_deb):
+            cached_ok = True
+        elif apt_archives_dir and os.path.isdir(apt_archives_dir):
+            matches = sorted(glob.glob(os.path.join(apt_archives_dir, f"{pkg}_{ver}*.deb")))
+            if not matches and ":" in ver:
+                no_epoch = ver.split(":", 1)[1]
+                matches = sorted(glob.glob(os.path.join(apt_archives_dir, f"{pkg}_*{no_epoch}*.deb")))
+            for cand in matches:
+                if os.path.isfile(cand) and not os.path.islink(cand):
+                    shutil.copy2(cand, dest_deb)
+                    os.chmod(dest_deb, 0o600)
+                    cached_ok = True
+                    break
+
+        if not cached_ok:
+            cached_ok = bool(deb_repacker(pkg, ver, dest_deb))
+
+        if cached_ok and os.path.isfile(dest_deb) and not os.path.islink(dest_deb):
+            pkg_snapshots[pkg] = {
+                "version": ver,
+                "deb_path": dest_deb,
+                "sha256": _sha256_file(dest_deb),
+                "size_bytes": os.path.getsize(dest_deb),
+            }
+
+    git_snapshots: Dict[str, Dict[str, Any]] = {}
+    for r in repos or []:
+        rname = str(r.get("name") or "").strip()
+        rpath = str(r.get("local_path") or "").strip()
+        if not rname or not rpath or not os.path.isdir(os.path.join(rpath, ".git")):
+            continue
+        git_proc = _run_git(rpath, ["rev-parse", "HEAD"], timeout=10)
+        head_sha = (git_proc.stdout or "").strip()
+        if git_proc.returncode == 0 and len(head_sha) >= 7:
+            git_snapshots[rname] = {
+                "local_path": rpath,
+                "commit": head_sha,
+                "short_commit": head_sha[:12],
+                "branch": str(r.get("branch") or "main"),
+                "service_units": list(r.get("service_units") or []),
+            }
+
+    now = time.time()
+    snapshot = {
+        "snapshot_id": f"snap-{int(now)}-{os.urandom(3).hex()}",
+        "created_epoch": round(now, 3),
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "packages": pkg_snapshots,
+        "git_repos": git_snapshots,
+        "has_rollback_artifacts": bool(pkg_snapshots or git_snapshots),
+    }
+    snap_manifest = os.path.join(rollback_cache_dir, "last_known_good.json")
+    if snapshot["has_rollback_artifacts"]:
+        atomic_write_json(snap_manifest, snapshot, mode=0o600)
+    return snapshot
+
+
+def run_post_update_health_gate(
+    *,
+    lan_host_url: str = "",
+    max_wait_sec: float = 8.0,
+    custom_probe: Optional[Callable[[], Tuple[bool, List[str], Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """
+    Post-update / post-rollback health gate for FritShield nodes & hosts.
+    Verifies:
+      1. Core Python module import sanity (`sentinel_modules.c2_protocol`, `hive_protocol`)
+      2. Active systemd daemon continuity for installed & enabled FritShield services
+      3. Optional LAN Hive Host heartbeat reachability metadata
+    """
+    now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if custom_probe is not None:
+        ok_p, reasons, details = custom_probe()
+        return {
+            "healthy": bool(ok_p),
+            "checked_utc": now_utc,
+            "failed_reasons": list(reasons or []),
+            "checks": dict(details or {}),
+        }
+
+    failed_reasons: List[str] = []
+    checks: Dict[str, Any] = {}
+
+    # 1. Core module import check
+    py_root = "/opt/sentinel-healer" if os.path.isdir("/opt/sentinel-healer/sentinel_modules") else str(REPO_ROOT)
+    imp = subprocess.run(
+        [sys.executable, "-c", "import sentinel_modules.c2_protocol, sentinel_modules.hive_protocol"],
+        cwd=py_root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    checks["python_imports_ok"] = imp.returncode == 0
+    if imp.returncode != 0:
+        failed_reasons.append(f"python_import_failed:{(imp.stderr or imp.stdout or '').strip()[:140]}")
+
+    # 2. Installed & enabled systemd service health (with brief retry window for daemon restarts)
+    candidate_units = (
+        ("sentinel-healer.service", "fritnet-host-hive.service")
+        if os.path.isfile("/run/sentinel-healer/hive_snapshot.json")
+        else ("fritnet-client-ai.service",)
+    )
+    unit_states: Dict[str, str] = {}
+    for unit in candidate_units:
+        unit_exists = any(
+            os.path.exists(p)
+            for p in (
+                f"/etc/systemd/system/{unit}",
+                f"/usr/lib/systemd/system/{unit}",
+                f"/lib/systemd/system/{unit}",
+            )
+        )
+        if not unit_exists:
+            continue
+        en = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=5)
+        if en.returncode != 0:
+            unit_states[unit] = "not_enabled"
+            continue
+        deadline = time.time() + max(0.5, float(max_wait_sec))
+        active_ok = False
+        last_state = "inactive"
+        while True:
+            act = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=5)
+            last_state = (act.stdout or act.stderr or "unknown").strip()
+            if act.returncode == 0 and last_state == "active":
+                active_ok = True
+                break
+            if time.time() >= deadline:
+                break
+            time.sleep(1.0)
+        unit_states[unit] = last_state
+        if not active_ok:
+            failed_reasons.append(f"service_unhealthy:{unit}={last_state}")
+    checks["systemd_units"] = unit_states
+
+    # 3. Optional LAN Hive Host heartbeat reachability metadata (informational if LAN is offline)
+    if lan_host_url:
+        try:
+            with urllib.request.urlopen(f"{lan_host_url.rstrip('/')}/hive/v1/health", timeout=4) as resp:
+                checks["lan_hive_reachable"] = resp.status == 200
+        except Exception:
+            checks["lan_hive_reachable"] = False
+
+    return {
+        "healthy": len(failed_reasons) == 0,
+        "checked_utc": now_utc,
+        "failed_reasons": failed_reasons,
+        "checks": checks,
+    }
+
+
+def execute_rollback(
+    *,
+    reason: str = "operator_requested",
+    auto_triggered: bool = False,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+    rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH,
+    ledger: Optional[ForensicLedger] = None,
+    reconciler: Optional[Callable[[Dict[str, Any]], None]] = None,
+    service_restarter: Optional[Callable[[List[str]], None]] = None,
+    dpkg_installer: Optional[Callable[[str], Tuple[int, str]]] = None,
+    health_gate_runner: Optional[Callable[[], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Restores the cached Last-Known-Good `.deb` package(s) and/or clean git repository
+    commits from `<rollback_cache_dir>/last_known_good.json`, restarts services,
+    verifies the post-rollback health gate, and writes `rollback_status.json`.
+    """
+    snap_manifest = os.path.join(rollback_cache_dir, "last_known_good.json")
+    if os.path.islink(rollback_cache_dir) or os.path.islink(snap_manifest) or not os.path.isfile(snap_manifest):
+        return {
+            "ok": False,
+            "status": "no_snapshot",
+            "error": "No cached Last-Known-Good rollback snapshot available.",
+        }
+
+    try:
+        with open(snap_manifest, "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+    except Exception as exc:
+        return {"ok": False, "status": "corrupt_snapshot", "error": str(exc)[:180]}
+
+    restored_pkgs: Dict[str, Dict[str, str]] = {}
+    restored_repos: Dict[str, Dict[str, str]] = {}
+    errors: List[str] = []
+
+    # 1. Restore cached .deb packages with strict SHA-256 verification
+    for pkg, meta in (snap.get("packages") or {}).items():
+        deb_path = str(meta.get("deb_path") or "")
+        expected_sha = str(meta.get("sha256") or "").lower().strip()
+        target_ver = str(meta.get("version") or "").strip()
+        if not deb_path or os.path.islink(deb_path) or not os.path.isfile(deb_path):
+            errors.append(f"{pkg}:missing_cached_deb")
+            continue
+        actual_sha = _sha256_file(deb_path)
+        if len(expected_sha) != 64 or actual_sha != expected_sha:
+            errors.append(f"{pkg}:sha256_mismatch")
+            continue
+        if dpkg_installer is not None:
+            rc, out_msg = dpkg_installer(deb_path)
+        else:
+            if os.geteuid() != 0:
+                errors.append(f"{pkg}:root_required_for_dpkg_rollback")
+                continue
+            env = dict(os.environ)
+            env["DEBIAN_FRONTEND"] = "noninteractive"
+            inst = subprocess.run(
+                ["dpkg", "-i", "--force-downgrade", deb_path],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            rc = inst.returncode
+            out_msg = (inst.stderr or inst.stdout or "").strip()[:200]
+            if rc != 0:
+                subprocess.run(["apt-get", "install", "-f", "-y", "-qq"], env=env, capture_output=True, text=True, timeout=180)
+                q_chk = subprocess.run(["dpkg-query", "-W", "-f=${Version}", pkg], capture_output=True, text=True, timeout=5)
+                if q_chk.returncode == 0 and q_chk.stdout.strip() == target_ver:
+                    rc = 0
+        if rc == 0:
+            restored_pkgs[pkg] = {"restored_version": target_ver, "sha256": actual_sha[:16]}
+        else:
+            errors.append(f"{pkg}:dpkg_failed:{out_msg}")
+
+    # 2. Restore clean git repository commits
+    eff_reconciler = reconciler if reconciler is not None else _default_reconciler
+    eff_restarter = service_restarter if service_restarter is not None else _default_service_restarter
+    for rname, rmeta in (snap.get("git_repos") or {}).items():
+        rpath = str(rmeta.get("local_path") or "")
+        target_sha = str(rmeta.get("commit") or "").strip()
+        if not rpath or not target_sha or not os.path.isdir(os.path.join(rpath, ".git")):
+            continue
+        clean_ok, dirty_reason = check_working_tree_clean_for_ff(rpath, target_sha)
+        if not clean_ok:
+            errors.append(f"{rname}:dirty_tree:{dirty_reason}")
+            continue
+        cur_proc = _run_git(rpath, ["rev-parse", "HEAD"], timeout=10)
+        cur_sha = (cur_proc.stdout or "").strip()
+        rst_proc = _run_git(rpath, ["reset", "--hard", target_sha], timeout=20)
+        if rst_proc.returncode != 0:
+            errors.append(f"{rname}:git_reset_failed:{(rst_proc.stderr or rst_proc.stdout or '').strip()[:120]}")
+            continue
+        restored_repos[rname] = {"from_commit": cur_sha[:12], "restored_commit": target_sha[:12]}
+        try:
+            eff_reconciler({"name": rname, "local_path": rpath})
+        except Exception as exc:
+            errors.append(f"{rname}:reconcile_error:{exc}")
+        units = list(rmeta.get("service_units") or [])
+        if units:
+            try:
+                eff_restarter(units, rpath)  # type: ignore[misc]
+            except TypeError:
+                eff_restarter(units)
+
+    gate = health_gate_runner() if health_gate_runner is not None else run_post_update_health_gate()
+    ok = bool(restored_pkgs or restored_repos) and not errors and bool(gate.get("healthy", True))
+    now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    cur_ver = next(iter(p["restored_version"] for p in restored_pkgs.values()), None)
+    if cur_ver is None and restored_repos:
+        cur_ver = next(iter(r["restored_commit"] for r in restored_repos.values()), None)
+
+    rb_status = {
+        "rollback_available": True,
+        "snapshot_id": snap.get("snapshot_id"),
+        "current_version": cur_ver,
+        "previous_version": cur_ver,
+        "health_gate_status": "rolled_back" if ok else "degraded",
+        "last_action": "auto_rollback" if auto_triggered else "rollback",
+        "last_rollback_utc": now_utc,
+        "last_rollback_reason": reason,
+        "restored_packages": restored_pkgs,
+        "restored_repos": restored_repos,
+        "errors": errors,
+    }
+    write_rollback_status(rb_status, rollback_status_path=rollback_status_path)
+
+    _record_ledger_event(
+        ledger,
+        event_type="suite_auto_rollback" if auto_triggered else "suite_rollback",
+        severity="warning" if auto_triggered else "info",
+        code="SUITE_AUTO_ROLLBACK_COMPLETED" if auto_triggered else "SUITE_ROLLBACK_COMPLETED",
+        description=f"FritShield {'auto-' if auto_triggered else ''}rollback ({reason}): pkgs={list(restored_pkgs)}, repos={list(restored_repos)}, ok={ok}",
+        metadata={"reason": reason, "restored_packages": restored_pkgs, "restored_repos": restored_repos, "health_gate": gate, "errors": errors},
+    )
+    return {
+        "ok": ok,
+        "status": "rolled_back" if ok else "rollback_failed",
+        "auto_triggered": auto_triggered,
+        "reason": reason,
+        "restored_packages": restored_pkgs,
+        "restored_repos": restored_repos,
+        "health_gate": gate,
+        "errors": errors,
+    }
+
+
+def write_updater_trigger(
+    action: str,
+    *,
+    signed_c2_envelope: Optional[Dict[str, Any]] = None,
+    requested_by: str = "fritnet_client",
+    trigger_path: str = DEFAULT_UPDATER_TRIGGER_PATH,
+) -> Dict[str, Any]:
+    """
+    Writes a strictly typed wakeup trigger (`/var/lib/fritshield/updater_trigger.json`)
+    for `fritshield-updater.service`. `action` MUST be `'update'` or `'rollback'`.
+    For `'rollback'`, a Host Ed25519-signed `ROLLBACK_NODE` C2 envelope is embedded so
+    the root updater daemon independently verifies the Host signature before downgrading.
+    """
+    if action not in ("update", "rollback"):
+        raise ValueError(f"Unsupported updater trigger action: {action!r}")
+    if os.path.islink(trigger_path):
+        raise ValueError(f"Refusing symlink trigger_path: {trigger_path}")
+    payload: Dict[str, Any] = {
+        "action": action,
+        "requested_by": str(requested_by)[:64],
+        "requested_epoch": round(time.time(), 3),
+        "requested_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    if signed_c2_envelope is not None:
+        payload["signed_c2_envelope"] = dict(signed_c2_envelope)
+    parent = os.path.dirname(os.path.abspath(trigger_path))
+    if parent:
+        os.makedirs(parent, mode=0o750, exist_ok=True)
+    atomic_write_json(trigger_path, payload, mode=0o600)
+    return payload
+
+
+def process_updater_trigger(
+    *,
+    trigger_path: str = DEFAULT_UPDATER_TRIGGER_PATH,
+    host_pubkey_path: str = DEFAULT_HOST_PUBKEY_PATH,
+    node_id: Optional[str] = None,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+    rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH,
+    manifest_path: str = DEFAULT_REPOS_MANIFEST,
+    conf_path: str = DEFAULT_UPDATER_CONF,
+    status_path: str = DEFAULT_UPDATER_STATUS_PATH,
+    ledger: Optional[ForensicLedger] = None,
+    update_runner: Optional[Callable[[], Dict[str, Any]]] = None,
+    rollback_runner: Optional[Callable[[str], Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Consumes a pending `updater_trigger.json` wakeup request inside `fritshield-updater`.
+    - `update` triggers an immediate verified pull-only `run_update_cycle` (ignoring any untrusted paths).
+    - `rollback` verifies the embedded Host Ed25519 signature + anti-replay `command_id`
+      against `host_pubkey_path` before invoking `execute_rollback`.
+    """
+    if not trigger_path or not os.path.exists(trigger_path):
+        return None
+    if os.path.islink(trigger_path):
+        try:
+            os.unlink(trigger_path)
+        except OSError:
+            pass
+        return {"ok": False, "error": "symlink_trigger_rejected"}
+
+    try:
+        with open(trigger_path, "r", encoding="utf-8") as fh:
+            req = json.load(fh)
+    except Exception as exc:
+        try:
+            os.unlink(trigger_path)
+        except OSError:
+            pass
+        return {"ok": False, "error": f"invalid_trigger_json:{exc}"}
+    finally:
+        try:
+            if os.path.exists(trigger_path):
+                os.unlink(trigger_path)
+        except OSError:
+            pass
+
+    if not isinstance(req, dict):
+        return {"ok": False, "error": "trigger_not_dict"}
+
+    action = str(req.get("action") or "").strip()
+    if action == "update":
+        if update_runner is not None:
+            return {"ok": True, "action": "update", "result": update_runner()}
+        res = run_update_cycle(
+            manifest_path=manifest_path,
+            conf_path=conf_path,
+            status_path=status_path,
+            ledger=ledger,
+        )
+        return {"ok": True, "action": "update", "result": res}
+
+    if action == "rollback":
+        signed_env = req.get("signed_c2_envelope")
+        if not isinstance(signed_env, dict):
+            _record_ledger_event(
+                ledger,
+                event_type="suite_rollback_rejected",
+                severity="high",
+                code="UNSIGNED_ROLLBACK_TRIGGER_REJECTED",
+                description="Rejected remote rollback trigger missing Ed25519-signed Host C2 envelope.",
+                metadata={"requested_by": req.get("requested_by")},
+            )
+            return {"ok": False, "action": "rollback", "error": "missing_ed25519_c2_envelope"}
+
+        try:
+            import socket as _sock
+            from sentinel_modules.c2_protocol import (
+                NonceLedger,
+                verify_node_rollback_authorization,
+            )
+
+            os.makedirs(rollback_cache_dir, mode=0o700, exist_ok=True)
+            replay_db = os.path.join(rollback_cache_dir, "updater_c2_nonce.db")
+            replay_ledger = NonceLedger(db_path=replay_db)
+            eff_nid = node_id or _sock.gethostname()
+            ok_auth, auth_msg = verify_node_rollback_authorization(
+                signed_env,
+                local_node_id=eff_nid,
+                host_pubkey_path=host_pubkey_path,
+                nonce_ledger=replay_ledger,
+                max_skew_sec=120.0,
+            )
+            if not ok_auth:
+                raise ValueError(auth_msg)
+            verified_cmd_id = auth_msg
+        except Exception as exc:
+            _record_ledger_event(
+                ledger,
+                event_type="suite_rollback_rejected",
+                severity="critical",
+                code="INVALID_ROLLBACK_C2_SIGNATURE",
+                description=f"Rejected remote rollback trigger: Ed25519 verification failed ({exc})",
+                metadata={"error": str(exc)[:180]},
+            )
+            return {"ok": False, "action": "rollback", "error": f"c2_verification_failed:{exc}"}
+
+        reason = f"remote_c2_rollback:{verified_cmd_id}"
+        if rollback_runner is not None:
+            rb = rollback_runner(reason)
+        else:
+            rb = execute_rollback(
+                reason=reason,
+                auto_triggered=False,
+                rollback_cache_dir=rollback_cache_dir,
+                rollback_status_path=rollback_status_path,
+                ledger=ledger,
+            )
+        return {"ok": bool(rb.get("ok")), "action": "rollback", "command_id": verified_cmd_id, "result": rb}
+
+    return {"ok": False, "error": f"unsupported_trigger_action:{action}"}
+
+
 def check_and_upgrade_lan_host_deb(
     lan_host_manifest: Dict[str, Any],
     *,
     auto_update: bool = True,
     ledger: Optional[ForensicLedger] = None,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+    rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH,
+    health_gate_runner: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Host-first LAN `.deb` auto-updater for workstations where `fritshield-unity-node`
@@ -1730,6 +2416,12 @@ def check_and_upgrade_lan_host_deb(
             )
             return {"status": "integrity_mismatch", "source": "lan_host", "error": "sha256_or_size_mismatch"}
 
+        # Capture Last-Known-Good rollback snapshot BEFORE applying the new .deb
+        pre_snap = capture_rollback_snapshot(
+            rollback_cache_dir=rollback_cache_dir,
+            installed_packages_override={pkg: installed_ver},
+        )
+
         env = dict(os.environ)
         env["DEBIAN_FRONTEND"] = "noninteractive"
         inst = subprocess.run(["dpkg", "-i", tmp_deb], env=env, capture_output=True, text=True, timeout=180)
@@ -1738,7 +2430,61 @@ def check_and_upgrade_lan_host_deb(
             q2 = subprocess.run(["dpkg-query", "-W", "-f=${Version}", pkg], capture_output=True, text=True, timeout=5)
             if q2.returncode != 0 or q2.stdout.strip() != remote_ver:
                 err = (inst.stderr or inst.stdout or "").strip()[:200]
+                if pre_snap.get("has_rollback_artifacts"):
+                    rb = execute_rollback(
+                        reason="lan_deb_install_failed",
+                        auto_triggered=True,
+                        rollback_cache_dir=rollback_cache_dir,
+                        rollback_status_path=rollback_status_path,
+                        ledger=ledger,
+                    )
+                    return {"status": "auto_rolled_back", "source": "lan_host", "error": err, "rollback": rb}
                 return {"status": "lan_deb_install_error", "source": "lan_host", "error": err}
+
+        gate = (
+            health_gate_runner()
+            if health_gate_runner is not None
+            else run_post_update_health_gate()
+        )
+        if not gate.get("healthy", True):
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update_error",
+                severity="critical",
+                code="POST_UPDATE_HEALTH_GATE_FAILED",
+                description=f"Post-update health gate failed after upgrading {pkg} ({installed_ver} -> {remote_ver}): {gate.get('failed_reasons')}",
+                metadata={"package": pkg, "old_version": installed_ver, "new_version": remote_ver, "health_gate": gate},
+            )
+            rb = execute_rollback(
+                reason="post_update_health_gate_failed",
+                auto_triggered=True,
+                rollback_cache_dir=rollback_cache_dir,
+                rollback_status_path=rollback_status_path,
+                ledger=ledger,
+            )
+            return {
+                "status": "auto_rolled_back",
+                "source": "lan_host",
+                "failed_version": remote_ver,
+                "restored_version": installed_ver,
+                "health_gate": gate,
+                "rollback": rb,
+            }
+
+        # Promote verified healthy .deb into LKG cache for future instant rollbacks
+        cache_verified_installed_deb(pkg, remote_ver, tmp_deb, rollback_cache_dir=rollback_cache_dir)
+        write_rollback_status(
+            {
+                "rollback_available": bool(pre_snap.get("has_rollback_artifacts")),
+                "snapshot_id": pre_snap.get("snapshot_id"),
+                "current_version": remote_ver,
+                "previous_version": installed_ver,
+                "health_gate_status": "healthy",
+                "last_action": "update",
+                "last_update_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            rollback_status_path=rollback_status_path,
+        )
 
         _record_ledger_event(
             ledger,
@@ -1746,13 +2492,15 @@ def check_and_upgrade_lan_host_deb(
             severity="info",
             code="LAN_HOST_DEB_UPDATED",
             description=f"Upgraded {pkg} ({installed_ver} -> {remote_ver}) directly from Ed25519-verified LAN Host",
-            metadata={"package": pkg, "old_version": installed_ver, "new_version": remote_ver, "sha256": actual_sha, "deb_url": deb_url},
+            metadata={"package": pkg, "old_version": installed_ver, "new_version": remote_ver, "sha256": actual_sha, "deb_url": deb_url, "health_gate": gate},
         )
         return {
             "status": "updated",
             "source": "lan_host",
             "installed": {pkg: remote_ver},
             "upgraded": {pkg: {"old_version": installed_ver, "new_version": remote_ver}},
+            "health_gate": gate,
+            "rollback_available": bool(pre_snap.get("has_rollback_artifacts")),
         }
     except Exception as exc:
         return {"status": "lan_deb_error", "source": "lan_host", "error": str(exc)[:200]}
@@ -1770,6 +2518,9 @@ def check_and_upgrade_apt_packages(
     unity_opted_out: bool = False,
     apt_source_list: str = DEFAULT_APT_SOURCE_LIST,
     ledger: Optional[ForensicLedger] = None,
+    rollback_cache_dir: str = DEFAULT_ROLLBACK_CACHE_DIR,
+    rollback_status_path: str = DEFAULT_ROLLBACK_STATUS_PATH,
+    health_gate_runner: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Pull-only APT package auto-updater for `.deb`-deployed workstations/hosts
@@ -1841,6 +2592,11 @@ def check_and_upgrade_apt_packages(
             err = (upd.stderr or upd.stdout or "").strip()[:200]
             return {"status": "apt_update_error", "installed": installed_versions, "error": err}
 
+        pre_snap = capture_rollback_snapshot(
+            rollback_cache_dir=rollback_cache_dir,
+            installed_packages_override=installed_versions,
+        )
+
         env = dict(os.environ)
         env["DEBIAN_FRONTEND"] = "noninteractive"
         upg = subprocess.run(
@@ -1869,15 +2625,53 @@ def check_and_upgrade_apt_packages(
                 upgraded[pkg] = {"old_version": old_ver, "new_version": new_ver}
 
         if upgraded:
+            gate = health_gate_runner() if health_gate_runner is not None else run_post_update_health_gate()
+            if not gate.get("healthy", True):
+                _record_ledger_event(
+                    ledger,
+                    event_type="suite_auto_update_error",
+                    severity="critical",
+                    code="APT_POST_UPDATE_HEALTH_GATE_FAILED",
+                    description=f"Post-update health gate failed after APT upgrade {upgraded}: {gate.get('failed_reasons')}",
+                    metadata={"upgraded": upgraded, "health_gate": gate},
+                )
+                rb = execute_rollback(
+                    reason="apt_post_update_health_gate_failed",
+                    auto_triggered=True,
+                    rollback_cache_dir=rollback_cache_dir,
+                    rollback_status_path=rollback_status_path,
+                    ledger=ledger,
+                )
+                return {"status": "auto_rolled_back", "upgraded": upgraded, "health_gate": gate, "rollback": rb}
+
+            first_pkg, first_meta = next(iter(upgraded.items()))
+            write_rollback_status(
+                {
+                    "rollback_available": bool(pre_snap.get("has_rollback_artifacts")),
+                    "snapshot_id": pre_snap.get("snapshot_id"),
+                    "current_version": first_meta["new_version"],
+                    "previous_version": first_meta["old_version"],
+                    "health_gate_status": "healthy",
+                    "last_action": "update",
+                    "last_update_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
+                rollback_status_path=rollback_status_path,
+            )
             _record_ledger_event(
                 ledger,
                 event_type="suite_auto_update",
                 severity="info",
                 code="APT_PACKAGE_UPDATED",
                 description=f"Upgraded FritShield APT package(s): {upgraded}",
-                metadata={"upgraded": upgraded},
+                metadata={"upgraded": upgraded, "health_gate": gate},
             )
-            return {"status": "updated", "installed": after_versions, "upgraded": upgraded}
+            return {
+                "status": "updated",
+                "installed": after_versions,
+                "upgraded": upgraded,
+                "health_gate": gate,
+                "rollback_available": bool(pre_snap.get("has_rollback_artifacts")),
+            }
         return {"status": "up_to_date", "installed": after_versions}
     except Exception as exc:
         return {"status": "apt_error", "installed": installed_versions, "error": str(exc)[:200]}
@@ -2004,6 +2798,19 @@ def run_update_cycle(
             if not ok_lan:
                 verified_lan_manifest = None
 
+    rollback_cache_dir = str(cfg.get("rollback_cache_dir") or DEFAULT_ROLLBACK_CACHE_DIR)
+    rollback_status_path = str(cfg.get("rollback_status_path") or DEFAULT_ROLLBACK_STATUS_PATH)
+    pre_git_snapshot: Optional[Dict[str, Any]] = None
+    if cfg["auto_update"] and repos and (manifest_path == DEFAULT_REPOS_MANIFEST or cfg.get("rollback_cache_dir")):
+        try:
+            pre_git_snapshot = capture_rollback_snapshot(
+                repos,
+                rollback_cache_dir=rollback_cache_dir,
+                installed_packages_override={} if manifest_path != DEFAULT_REPOS_MANIFEST else None,
+            )
+        except Exception:
+            pre_git_snapshot = None
+
     results = pre_results + [
         update_single_repo(
             r,
@@ -2020,6 +2827,36 @@ def run_update_cycle(
         )
         for r in repos
     ]
+    any_git_updated = any(r.get("status") == "updated" for r in results)
+    git_health_gate: Optional[Dict[str, Any]] = None
+    git_auto_rollback: Optional[Dict[str, Any]] = None
+    if any_git_updated and pre_git_snapshot and pre_git_snapshot.get("has_rollback_artifacts"):
+        if os.geteuid() == 0 and manifest_path == DEFAULT_REPOS_MANIFEST:
+            git_health_gate = run_post_update_health_gate(lan_host_url=lan_host_url)
+            if not git_health_gate.get("healthy", True):
+                git_auto_rollback = execute_rollback(
+                    reason="git_update_health_gate_failed",
+                    auto_triggered=True,
+                    rollback_cache_dir=rollback_cache_dir,
+                    rollback_status_path=rollback_status_path,
+                    ledger=ledger,
+                    reconciler=reconciler,
+                    service_restarter=service_restarter,
+                )
+            else:
+                updated_first = next((r for r in results if r.get("status") == "updated"), {})
+                write_rollback_status(
+                    {
+                        "rollback_available": True,
+                        "snapshot_id": pre_git_snapshot.get("snapshot_id"),
+                        "current_version": updated_first.get("commit"),
+                        "previous_version": updated_first.get("old_commit"),
+                        "health_gate_status": "healthy",
+                        "last_action": "update",
+                        "last_update_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    },
+                    rollback_status_path=rollback_status_path,
+                )
     restart_self_required = any(bool(r.get("restart_self")) for r in results)
     ollama_health: Optional[Dict[str, Any]] = None
     if ollama_health_checker is not None:
@@ -2064,6 +2901,12 @@ def run_update_cycle(
         }
     if ollama_health is not None:
         summary_payload["ollama_health"] = ollama_health
+    if git_health_gate is not None:
+        summary_payload["health_gate"] = git_health_gate
+    if git_auto_rollback is not None:
+        summary_payload["auto_rollback"] = git_auto_rollback
+    if manifest_path == DEFAULT_REPOS_MANIFEST or cfg.get("rollback_status_path"):
+        summary_payload["rollback"] = read_rollback_status(rollback_status_path)
     summary = redact_secrets_in_obj(summary_payload)
     try:
         parent = os.path.dirname(os.path.abspath(status_path))
@@ -2110,16 +2953,45 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="FritShield Suite Auto-Update Daemon")
     parser.add_argument("--check-now", action="store_true", help="Run one update check cycle and exit")
     parser.add_argument("--daemon", action="store_true", help="Run continuously on poll_interval_sec")
+    parser.add_argument("--rollback", action="store_true", help="Restore cached Last-Known-Good .deb & git snapshot as root")
+    parser.add_argument("--rollback-status", action="store_true", help="Print current Last-Known-Good rollback readiness JSON")
+    parser.add_argument("--health-gate", action="store_true", help="Run post-update health gate check and print JSON result")
     parser.add_argument("--list-staged", action="store_true", help="List unverified updates staged for operator approval")
     parser.add_argument("--approve-staged", metavar="REPO_OR_ALL", help="Approve a staged repo commit ('sentinel-stack' or 'all') as root")
     parser.add_argument("--sha", default="", help="Explicit commit SHA to approve with --approve-staged")
     parser.add_argument("--manifest", default=DEFAULT_REPOS_MANIFEST)
     parser.add_argument("--conf", default=DEFAULT_UPDATER_CONF)
     parser.add_argument("--status-path", default=DEFAULT_UPDATER_STATUS_PATH)
+    parser.add_argument("--rollback-cache-dir", default=DEFAULT_ROLLBACK_CACHE_DIR)
+    parser.add_argument("--rollback-status-path", default=DEFAULT_ROLLBACK_STATUS_PATH)
+    parser.add_argument("--trigger-path", default=DEFAULT_UPDATER_TRIGGER_PATH)
     parser.add_argument("--ledger-path", default="/var/lib/sentinel-healer/forensic_ledger.jsonl")
     args = parser.parse_args()
 
     cfg = load_updater_config(args.conf)
+    if args.rollback_status:
+        print(json.dumps(read_rollback_status(args.rollback_status_path), indent=2, sort_keys=True))
+        return 0
+
+    if args.health_gate:
+        gate = run_post_update_health_gate()
+        print(json.dumps(gate, indent=2, sort_keys=True))
+        return 0 if gate.get("healthy") else 1
+
+    if args.rollback:
+        if os.geteuid() != 0:
+            print("Error: --rollback requires root privileges (use pkexec).", file=sys.stderr)
+            return 1
+        ledger_rb = ForensicLedger(args.ledger_path) if os.access(os.path.dirname(args.ledger_path) or "/", os.W_OK) else None
+        out_rb = execute_rollback(
+            reason="local_cli_rollback",
+            auto_triggered=False,
+            rollback_cache_dir=args.rollback_cache_dir,
+            rollback_status_path=args.rollback_status_path,
+            ledger=ledger_rb,
+        )
+        print(json.dumps(out_rb, indent=2, sort_keys=True))
+        return 0 if out_rb.get("ok") else 1
     if args.list_staged:
         sp = str(cfg.get("staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH)
         data = {}
@@ -2180,6 +3052,23 @@ def main() -> int:
         interval = int(res.get("poll_interval_sec", DEFAULT_POLL_INTERVAL_SEC))
         slept = 0
         while not stop and slept < interval:
+            trig_res = process_updater_trigger(
+                trigger_path=args.trigger_path,
+                host_pubkey_path=str(cfg.get("host_pubkey_path") or DEFAULT_HOST_PUBKEY_PATH),
+                rollback_cache_dir=args.rollback_cache_dir,
+                rollback_status_path=args.rollback_status_path,
+                manifest_path=args.manifest,
+                conf_path=args.conf,
+                status_path=args.status_path,
+                ledger=ledger,
+            )
+            if trig_res is not None:
+                print(f"[fritshield-updater] processed wakeup trigger: action={trig_res.get('action')} ok={trig_res.get('ok')}", flush=True)
+                if trig_res.get("action") == "update" and isinstance(trig_res.get("result"), dict):
+                    if trig_res["result"].get("restart_self_required"):
+                        print("[fritshield-updater] Updater code/unit updated via trigger; exiting for systemd restart.", flush=True)
+                        return 0
+                break
             time.sleep(1)
             slept += 1
     return 0

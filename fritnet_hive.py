@@ -243,7 +243,11 @@ def main() -> int:
 
     p_push = sub.add_parser("push-command", help="Push an allowlisted command to connected workstations")
     p_push.add_argument("--node", default="*", help="Target node_id or '*' for all connected nodes")
-    p_push.add_argument("--cmd", required=True, choices=["suite_update", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup"])
+    p_push.add_argument(
+        "--cmd",
+        required=True,
+        choices=["suite_update", "suite_rollback", "sniper_probe", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup"],
+    )
     p_push.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
 
     p_revoke = sub.add_parser("revoke-node", help="Revoke a paired node's token and remove it from the Host Hive")

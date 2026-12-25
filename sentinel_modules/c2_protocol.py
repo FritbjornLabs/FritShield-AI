@@ -72,6 +72,7 @@ CANONICAL_DOMAIN_C2_ACK = b"FRITSHIELD_C2_ACK_V1\x00"
 CANONICAL_DOMAIN_QUORUM_REQ = b"FRITSHIELD_QUORUM_REQ_V1\x00"
 CANONICAL_DOMAIN_AI_ADVISORY = b"FRITSHIELD_AI_ADVISORY_V1\x00"
 CANONICAL_DOMAIN_LAN_UPDATE = b"FRITSHIELD_LAN_UPDATE_V1\x00"
+CANONICAL_DOMAIN_NODE_ROLLBACK = b"FRITSHIELD_NODE_ROLLBACK_V1\x00"
 HKDF_NODE_HMAC_INFO = b"FRITSHIELD_NODE_HMAC_ROTATE_V1"
 
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -1220,6 +1221,37 @@ class HostC2Signer:
         out["ed25519_signature"] = sig_b64
         return out
 
+    def sign_node_rollback_authorization(
+        self,
+        *,
+        target_node_id: str = "BROADCAST",
+        reason: str = "operator_rollback",
+        ttl_seconds: int = 180,
+        command_id: Optional[str] = None,
+        nonce: Optional[str] = None,
+        issued_at_utc: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Builds and Ed25519-signs a domain-separated Host rollback authorization for a workstation."""
+        norm_target = _validate_target_node_id_str(target_node_id)
+        signed_fields: Dict[str, Any] = {
+            "schema_type": "node_rollback_authorization",
+            "schema_version": C2_SCHEMA_VERSION,
+            "command_id": _validate_uuid_str(command_id or str(uuid.uuid4())),
+            "nonce": _validate_nonce_str(nonce or secrets.token_hex(24)),
+            "issued_at_utc": issued_at_utc or utc_iso_now(),
+            "ttl_seconds": max(10, min(600, int(ttl_seconds))),
+            "target_node_id": norm_target,
+            "reason": str(reason or "operator_rollback")[:180],
+        }
+        parse_utc_timestamp(signed_fields["issued_at_utc"])
+        canon = CANONICAL_DOMAIN_NODE_ROLLBACK + json.dumps(
+            signed_fields, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        sig_b64 = base64.b64encode(self._privkey.sign(canon)).decode("ascii")
+        out = dict(signed_fields)
+        out["ed25519_signature"] = sig_b64
+        return out
+
     def sign_directive(
         self,
         *,
@@ -1342,6 +1374,76 @@ def verify_lan_update_manifest(
         return True, f"host_ed25519_verified:{signed_fields['version'] or signed_fields['git_short_commit']}"
     except (InvalidSignature, ValueError, TypeError, OSError) as exc:
         return False, f"bad_ed25519_signature:{type(exc).__name__}"
+
+
+def verify_node_rollback_authorization(
+    envelope: Dict[str, Any],
+    *,
+    local_node_id: str,
+    host_pubkey_path: str = DEFAULT_HOST_PUBKEY_PATH,
+    nonce_ledger: Optional["NonceLedger"] = None,
+    max_skew_sec: float = 120.0,
+) -> Tuple[bool, str]:
+    """
+    Verifies a Host Ed25519-signed `node_rollback_authorization` envelope on a workstation,
+    enforcing target binding, TTL freshness, and single-use replay rejection.
+    """
+    if not isinstance(envelope, dict) or envelope.get("schema_type") != "node_rollback_authorization":
+        return False, "invalid_rollback_envelope"
+    sig_b64 = str(envelope.get("ed25519_signature") or "").strip()
+    if not sig_b64:
+        return False, "missing_ed25519_signature"
+    if not host_pubkey_path or os.path.islink(host_pubkey_path) or not os.path.isfile(host_pubkey_path):
+        return False, f"missing_pinned_host_pubkey:{host_pubkey_path}"
+    try:
+        cmd_id = _validate_uuid_str(str(envelope.get("command_id") or ""))
+        nonce_val = _validate_nonce_str(str(envelope.get("nonce") or ""))
+        issued_str = str(envelope.get("issued_at_utc") or "")
+        issued_dt = parse_utc_timestamp(issued_str)
+        ttl_sec = int(envelope.get("ttl_seconds") or 0)
+        if ttl_sec < 5 or ttl_sec > 900:
+            return False, "invalid_ttl_seconds"
+        target_nid = _validate_target_node_id_str(str(envelope.get("target_node_id") or ""))
+        if target_nid != "BROADCAST" and target_nid != local_node_id:
+            return False, f"target_mismatch:{target_nid}!={local_node_id}"
+        now_ts = time.time()
+        issued_ts = issued_dt.timestamp()
+        if issued_ts > now_ts + float(max_skew_sec):
+            return False, "future_timestamp_skew"
+        if now_ts > issued_ts + float(ttl_sec) + float(max_skew_sec):
+            return False, "expired_rollback_authorization"
+
+        signed_fields = {
+            "schema_type": "node_rollback_authorization",
+            "schema_version": str(envelope.get("schema_version") or C2_SCHEMA_VERSION),
+            "command_id": cmd_id,
+            "nonce": nonce_val,
+            "issued_at_utc": issued_str,
+            "ttl_seconds": ttl_sec,
+            "target_node_id": target_nid,
+            "reason": str(envelope.get("reason") or ""),
+        }
+        pub = load_pinned_host_pubkey(host_pubkey_path)
+        canon = CANONICAL_DOMAIN_NODE_ROLLBACK + json.dumps(
+            signed_fields, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        pub.verify(base64.b64decode(sig_b64), canon)
+
+        if nonce_ledger is not None:
+            exp_epoch = issued_ts + float(ttl_sec) + float(max_skew_sec) + 60.0
+            ok_nonce, nonce_msg = nonce_ledger.check_and_record(
+                nonce=nonce_val,
+                command_id=cmd_id,
+                issued_at_epoch=issued_ts,
+                expires_at_epoch=exp_epoch,
+                action="ROLLBACK_NODE",
+                now_epoch=now_ts,
+            )
+            if not ok_nonce:
+                return False, f"replay_detected:{nonce_msg}"
+        return True, cmd_id
+    except Exception as exc:
+        return False, f"rollback_auth_rejected:{exc}"
 
 
 def sign_c2_hmac_payload(domain_tag: bytes, payload: Dict[str, Any], token: str) -> Dict[str, Any]:

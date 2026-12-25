@@ -67,20 +67,28 @@ class HubAndSpokeHiveBus:
                 "auditd": "active",
                 "c2_poll_ok": True,
                 "ed25519_pinned": True,
-                "version": "unity-0.1.0",
+                "version": "0.4.3",
+                "previous_version": "0.4.2",
+                "rollback_available": True,
+                "health_gate_status": "healthy",
+                "last_update_action": "update",
                 "last_seen_epoch": round(now - 8, 3),
                 "source": "sandbox_virtual",
             },
             "workstation-tier2-sandbox": {
                 "node_id": "workstation-tier2-sandbox",
                 "hardware_tier": 2,
-                "ai_mode": "local_ollama (gemma4-fast)",
+                "ai_mode": "local_ollama (fritshield-sniper-node)",
                 "posture": "NORMAL",
                 "attestation_score": 98.0,
                 "auditd": "active",
                 "c2_poll_ok": True,
                 "ed25519_pinned": True,
-                "version": "unity-0.1.0",
+                "version": "0.4.3",
+                "previous_version": "0.4.2",
+                "rollback_available": True,
+                "health_gate_status": "healthy",
+                "last_update_action": "update",
                 "last_seen_epoch": round(now - 14, 3),
                 "source": "sandbox_virtual",
             },
@@ -101,10 +109,12 @@ class HubAndSpokeHiveBus:
             live = self._read_live_json(self.live_hive_snapshot)
             host_name = socket.gethostname()
             host_posture = "NORMAL"
+            recent_tasks: List[Dict[str, Any]] = []
 
             if isinstance(live, dict):
                 host_name = str(live.get("host") or host_name)
                 host_posture = str((live.get("posture") or {}).get("host_posture") or "NORMAL")
+                recent_tasks = [dict(t) for t in (live.get("recent_tasks") or []) if isinstance(t, dict)]
                 for n in live.get("connected_nodes") or []:
                     if not isinstance(n, dict) or not n.get("node_id"):
                         continue
@@ -122,10 +132,16 @@ class HubAndSpokeHiveBus:
                             "clamscan_installed",
                             "last_clam_status",
                             "usb_count",
+                            "rollback_available",
+                            "previous_version",
+                            "health_gate_status",
+                            "last_update_action",
+                            "rollback_status",
                         )
                         if k in raw_sec
                     }
                     raw_ai = n.get("ai_report") if isinstance(n.get("ai_report"), dict) else {}
+                    rb_obj = raw_sec.get("rollback_status") if isinstance(raw_sec.get("rollback_status"), dict) else {}
                     nodes.append(
                         {
                             "node_id": str(n["node_id"]),
@@ -133,6 +149,7 @@ class HubAndSpokeHiveBus:
                             "kind": "node",
                             "peer_ip": n.get("peer_ip"),
                             "ssh_user": raw_sec.get("ssh_user") or n.get("ssh_user"),
+                            "ssh_ready": bool(raw_sec.get("ssh_user") or n.get("ssh_user")),
                             "online": True,
                             "hardware_tier": n.get("hardware_tier", 0),
                             "ai_mode": str(n.get("inference_mode") or "deterministic_only"),
@@ -142,6 +159,11 @@ class HubAndSpokeHiveBus:
                             "c2_poll_ok": True,
                             "ed25519_pinned": True,
                             "version": str(n.get("software_version") or n.get("version") or "live"),
+                            "previous_version": raw_sec.get("previous_version") or rb_obj.get("previous_version"),
+                            "rollback_available": bool(raw_sec.get("rollback_available", rb_obj.get("rollback_available", False))),
+                            "health_gate_status": str(raw_sec.get("health_gate_status") or rb_obj.get("health_gate_status") or "healthy"),
+                            "last_update_action": str(raw_sec.get("last_update_action") or rb_obj.get("last_action") or "none"),
+                            "rollback_status": rb_obj,
                             "last_seen_epoch": float(n.get("last_seen_epoch") or now),
                             "security_telemetry": sec_summary,
                             "service_health": n.get("service_health") if isinstance(n.get("service_health"), dict) else {},
@@ -200,6 +222,20 @@ class HubAndSpokeHiveBus:
                 "sandbox_mode": self.sandbox_mode,
                 "node_count": len(nodes),
                 "nodes": nodes,
+                "rollbacks": [
+                    {
+                        "node_id": n["node_id"],
+                        "online": bool(n.get("online", False)),
+                        "version": n.get("version") or "unknown",
+                        "previous_version": n.get("previous_version") or "--",
+                        "rollback_available": bool(n.get("rollback_available", False)),
+                        "health_gate_status": n.get("health_gate_status") or "untested",
+                        "last_update_action": n.get("last_update_action") or "none",
+                    }
+                    for n in nodes
+                    if n.get("kind", "node") == "node"
+                ],
+                "recent_tasks": recent_tasks,
                 "recent_messages": list(reversed(self._messages[-20:])),
                 "active_pair_codes": sum(
                     1 for c in self._pair_codes.values() if not c["redeemed"] and now < c["expires_at"]
@@ -318,6 +354,26 @@ class HubAndSpokeHiveBus:
             if node_id != "*" and node_id not in {n["node_id"] for n in snap["nodes"]}:
                 return {"ok": False, "error": f"Node '{node_id}' not found on Host Hub."}
             sig_preview = hashlib.sha256(f"{node_id}:{cmd}:{now}".encode("utf-8")).hexdigest()[:20]
+            if self.sandbox_mode:
+                base_cmd = cmd.split(":", 1)[0].strip()
+                for tid in targets:
+                    sn = self._sandbox_nodes.get(tid)
+                    if isinstance(sn, dict):
+                        if base_cmd == "suite_update":
+                            old_v = str(sn.get("version") or "0.4.3")
+                            sn["previous_version"] = old_v
+                            sn["version"] = "0.4.4" if old_v != "0.4.4" else old_v
+                            sn["rollback_available"] = True
+                            sn["health_gate_status"] = "healthy"
+                            sn["last_update_action"] = "update"
+                        elif base_cmd == "suite_rollback" and sn.get("rollback_available"):
+                            prev_v = str(sn.get("previous_version") or sn.get("version") or "0.4.2")
+                            sn["version"] = prev_v
+                            sn["health_gate_status"] = "rolled_back"
+                            sn["last_update_action"] = "rollback"
+                        elif base_cmd.startswith("enforce_posture:") or base_cmd.startswith("posture_"):
+                            lvl = base_cmd.split(":", 1)[1] if ":" in base_cmd else base_cmd.replace("posture_", "").upper()
+                            sn["posture"] = lvl
             self._record_message(
                 sender="host-hub",
                 recipient=node_id,
@@ -484,6 +540,8 @@ class HubAndSpokeHiveBus:
         confirm_id: Optional[str] = None,
         user: str = "operator",
     ) -> Dict[str, Any]:
+        if self.sandbox_mode and target_node in self._sandbox_nodes:
+            return self.dispatch_hub_command(target_node, f"{action}:{cmd}" if cmd else action)
         payload: Dict[str, Any] = {"action": action, "target_node": target_node}
         if cmd is not None:
             payload["cmd"] = cmd

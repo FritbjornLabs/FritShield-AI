@@ -679,3 +679,92 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
   color: var(--red);
 }
 
+/* GenUI v2: Split Diff View, Live Execution Timeline & Multi-Node Target Matrix */
+.g-diff-card,
+.g-timeline-box,
+.g-matrix-wrap {
+  background: rgba(9, 17, 30, 0.68);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 0.7rem;
+  margin-bottom: 0.55rem;
+}
+.g-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 0.55rem;
+  margin-top: 0.4rem;
+}
+.g-diff-col {
+  background: #050b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.6rem;
+}
+.g-diff-hdr {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.25rem;
+}
+.g-diff-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.77rem;
+  padding: 0.22rem 0.35rem;
+  border-radius: 5px;
+  margin-bottom: 0.18rem;
+}
+.g-diff-removed {
+  background: rgba(251, 191, 36, 0.09);
+  border-left: 2px solid var(--gold);
+}
+.g-diff-added {
+  background: rgba(52, 211, 153, 0.11);
+  border-left: 2px solid var(--emerald);
+}
+.g-tl-item {
+  background: #050b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.65rem;
+  margin-top: 0.42rem;
+}
+.g-tl-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.81rem;
+}
+.g-tl-preview {
+  margin-top: 0.3rem;
+  font-size: 0.75rem;
+  color: var(--cyan);
+  word-break: break-all;
+}
+.g-tl-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.35rem;
+}
+.g-matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.6rem;
+  margin-top: 0.45rem;
+}
+.g-matrix-card {
+  background: #050b14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.6rem 0.7rem;
+}
+

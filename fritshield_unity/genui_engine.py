@@ -78,6 +78,9 @@ ALLOWED_COMPONENT_KINDS: Set[str] = {
     "log_stream",
     "cli_snippet",
     "file_drop",
+    "diff_view",
+    "exec_timeline",
+    "target_matrix",
 }
 
 ALLOWED_TONES: Set[str] = {"emerald", "cyan", "gold", "red", "muted", "primary"}
@@ -87,16 +90,21 @@ ALLOWED_OPTION_SOURCES: Set[str] = {
     "$fleet_nodes",
     "$ssh_fleet_nodes",
     "$fleet_nodes_with_all",
+    "$rollback_ready_nodes",
     "$allowed_services",
     "$allowed_scan_roots",
     "$postures",
     "$c2_actions",
+    "$sniper_operations",
     "$role_skills",
     "$ai_providers",
     "$bashcraft_tools",
 }
 ALLOWED_TABLE_SOURCES: Set[str] = {
     "fleet.nodes",
+    "fleet.rollbacks",
+    "fleet.recent_tasks",
+    "sniper.executions",
     "remote_sessions",
     "skills",
     "audit_recent",
@@ -112,6 +120,8 @@ ALLOWED_TABLE_SOURCES: Set[str] = {
 ALLOWED_LOG_SOURCES: Set[str] = {
     "audit_recent",
     "fleet.recent_messages",
+    "fleet.recent_tasks",
+    "sniper.executions",
     "stage_transcript",
     "cli_history",
     "telemetry.journal_events",
@@ -191,6 +201,232 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
             {"id": "w2", "type": "c2_command_panel", "title": "Host Ed25519 C2 Console", "col_span": 6},
             {"id": "w3", "type": "service_matrix", "title": "Managed Security Daemons", "col_span": 6},
             {"id": "w4", "type": "updater_card", "title": "Pull-Only 15m Auto-Updater", "col_span": 6},
+        ],
+    },
+    "sniper_ops": {
+        "schema_version": 2,
+        "name": "Remote Sniper AI Command & Execution Cockpit",
+        "description": "Schema-strict Remote Sniper AI planner, Ed25519 Hive C2 / delegated execution, live before/after diff preview, and execution timeline.",
+        "widgets": [
+            {
+                "id": "w1",
+                "type": "composed",
+                "title": "Remote Sniper AI Command & Planner",
+                "subtitle": "fritshield-sniper profile + $0 deterministic guardrails • Hive C2/Task first, BashCraft SSH fallback",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "callout",
+                        "tone": "emerald",
+                        "title": "Precision Over Chatter (Zero Arbitrary Shell • Safe Abstention)",
+                        "text": "Sniper translates natural-language or structured commands into allowlisted workstation directives over Ed25519 Hive C2 / delegated tasks (no SSH required), staging explicit operator approval for mutating actions.",
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Dispatch Natural-Language or Structured Sniper Instruction",
+                        "cli_template": "sniper exec {node_id} {instruction}",
+                        "submit_label": "Plan & Execute Sniper Command",
+                        "submit_tone": "emerald",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node (or ALL NODES)", "type": "select", "default": "*", "options_source": "$fleet_nodes_with_all"},
+                            {"name": "instruction", "label": "Sniper Instruction", "type": "text", "default": "probe health and rollback status", "placeholder": "e.g. scan /tmp for malware, update suite, rollback to LKG, enforce ELEVATED posture"},
+                        ],
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Dry-Run Sniper Plan Preview (Zero Mutation)",
+                        "cli_template": "sniper plan {node_id} {operation}",
+                        "submit_label": "Preview Plan & Diff",
+                        "submit_tone": "cyan",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node", "type": "select", "default": "*", "options_source": "$fleet_nodes_with_all"},
+                            {"name": "operation", "label": "Allowlisted Sniper Operation", "type": "select", "default": "sniper_telemetry_probe", "options_source": "$sniper_operations"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w2",
+                "type": "composed",
+                "title": "Sniper Before / After Plan Diff & Shortcuts",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "diff_view",
+                        "title": "Latest Sniper Plan / Execution Diff",
+                        "source": "sniper.latest_diff",
+                        "left_label": "Current Node State",
+                        "right_label": "Planned Sniper Outcome",
+                    },
+                    {
+                        "kind": "cli_snippet",
+                        "title": "Quick Sniper CLI Commands",
+                        "commands": [
+                            {"label": "sniper status", "command": "sniper status"},
+                            {"label": "sniper probe *", "command": "sniper exec * probe"},
+                            {"label": "sniper history", "command": "sniper history"},
+                            {"label": "sniper profile", "command": "sniper profile"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w3",
+                "type": "composed",
+                "title": "Multi-Node Sniper Target Matrix",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "target_matrix",
+                        "title": "Paired Fleet Nodes — 1-Click Sniper & Rollback Controls",
+                        "source": "fleet.nodes",
+                        "show_rollback": True,
+                        "show_sniper": True,
+                    }
+                ],
+            },
+            {
+                "id": "w4",
+                "type": "composed",
+                "title": "Live Sniper & Hive Delegated Execution Timeline",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "tabs",
+                        "tabs": [
+                            {
+                                "label": "Sniper Executions",
+                                "components": [
+                                    {"kind": "exec_timeline", "title": "Recent Sniper Plans & Dispatches", "source": "sniper.executions", "limit": 8}
+                                ],
+                            },
+                            {
+                                "label": "Hive Task Results",
+                                "components": [
+                                    {"kind": "exec_timeline", "title": "Completed & Queued Node Tasks", "source": "fleet.recent_tasks", "limit": 10}
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+        ],
+    },
+    "fleet_updates_rollback": {
+        "schema_version": 2,
+        "name": "Fleet Node Updates, Health Gate & Rollback Center",
+        "description": "Remote pull-only workstation updates with Last-Known-Good .deb/git snapshot caching, post-update health gates, automatic self-rollback, and Ed25519-signed 1-click rollback.",
+        "widgets": [
+            {
+                "id": "w1",
+                "type": "composed",
+                "title": "Fleet Update & Rollback Readiness Overview",
+                "col_span": 12,
+                "components": [
+                    {
+                        "kind": "kpi_strip",
+                        "items": [
+                            {"label": "Paired Nodes", "bind": "fleet.node_count", "tone": "cyan"},
+                            {"label": "Host Posture", "bind": "fleet.host_posture", "tone": "emerald"},
+                            {"label": "Update Boundary", "value": "Pull-Only + Ed25519 LKG", "tone": "emerald"},
+                            {"label": "Health Gate", "value": "Auto Self-Rollback Armed", "tone": "gold"},
+                        ],
+                    },
+                    {
+                        "kind": "action_bar",
+                        "actions": [
+                            {"type": "cli", "label": "Probe All Nodes", "tone": "cyan", "command": "node probe *"},
+                            {"type": "cli", "label": "Pull Update on All Nodes", "tone": "emerald", "command": "node update *"},
+                            {"type": "cli", "label": "Rollback All Nodes to LKG", "tone": "gold", "command": "node rollback *"},
+                            {"type": "cli", "label": "Check Host Updater", "tone": "primary", "command": "updates status"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w2",
+                "type": "composed",
+                "title": "Node Version, Health Gate & 1-Click Rollback Matrix",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "target_matrix",
+                        "title": "Workstation Version & LKG Snapshot Matrix",
+                        "source": "fleet.nodes",
+                        "show_rollback": True,
+                        "show_sniper": False,
+                    }
+                ],
+            },
+            {
+                "id": "w3",
+                "type": "composed",
+                "title": "Version Diff & Governed Update / Rollback Launcher",
+                "col_span": 6,
+                "components": [
+                    {
+                        "kind": "diff_view",
+                        "title": "Fleet Active Version vs. Cached LKG Snapshot",
+                        "source": "fleet.version_diff",
+                        "left_label": "Cached LKG Snapshot (Rollback Target)",
+                        "right_label": "Active Running Version & Health Gate",
+                    },
+                    {
+                        "kind": "action_form",
+                        "title": "Targeted Node Update or Ed25519 Rollback",
+                        "cli_template": "node {operation} {node_id}",
+                        "submit_label": "Stage Node Lifecycle Action",
+                        "submit_tone": "gold",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Workstation", "type": "select", "default": "*", "options_source": "$fleet_nodes_with_all"},
+                            {
+                                "name": "operation",
+                                "label": "Lifecycle Operation",
+                                "type": "select",
+                                "default": "update",
+                                "options": [
+                                    {"value": "probe", "label": "probe — Read-Only Version & Health Gate Check"},
+                                    {"value": "update", "label": "update — Snapshot LKG + Pull Verified Update + Health Gate"},
+                                    {"value": "rollback", "label": "rollback — Ed25519-Signed Rollback to Cached LKG Snapshot"},
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+            {
+                "id": "w4",
+                "type": "composed",
+                "title": "Fleet Rollback Inventory & Delegated Task Timeline",
+                "col_span": 12,
+                "components": [
+                    {
+                        "kind": "data_table",
+                        "source": "fleet.rollbacks",
+                        "searchable": True,
+                        "limit": 15,
+                        "columns": [
+                            {"key": "node_id", "label": "Node ID"},
+                            {"key": "version", "label": "Active Version", "badge": True},
+                            {"key": "previous_version", "label": "Cached LKG"},
+                            {"key": "rollback_available", "label": "LKG Ready"},
+                            {"key": "health_gate_status", "label": "Health Gate", "badge": True},
+                            {"key": "last_update_action", "label": "Last Action"},
+                        ],
+                        "row_actions": [
+                            {"type": "cli", "label": "Probe", "tone": "cyan", "command": "node probe {node_id}"},
+                            {"type": "cli", "label": "Update", "tone": "emerald", "command": "node update {node_id}"},
+                            {"type": "cli", "label": "Rollback", "tone": "gold", "command": "node rollback {node_id}"},
+                        ],
+                    },
+                    {
+                        "kind": "exec_timeline",
+                        "title": "Recent Node Update, Rollback & Probe Task Lifecycle",
+                        "source": "fleet.recent_tasks",
+                        "limit": 8,
+                    },
+                ],
+            },
         ],
     },
     "bashcraft_ops": {
@@ -653,6 +889,71 @@ def _validate_component(
             "default_resume": bool(raw.get("default_resume", True)),
             "submit_label": _safe_str(raw.get("submit_label") or "Stage Host -> Node Transfer (Approval + pkexec)", 60),
             "submit_tone": _safe_tone(raw.get("submit_tone"), "cyan"),
+        }
+
+    if kind == "diff_view":
+        src = _safe_str(raw.get("source") or "static", 48)
+        if src not in ("sniper.latest_diff", "fleet.version_diff", "static"):
+            src = "static"
+        before_raw = raw.get("before") if isinstance(raw.get("before"), dict) else {}
+        after_raw = raw.get("after") if isinstance(raw.get("after"), dict) else {}
+        before = {_safe_str(k, 48): _safe_str(v, 140) for k, v in list(before_raw.items())[:12]}
+        after = {_safe_str(k, 48): _safe_str(v, 140) for k, v in list(after_raw.items())[:12]}
+        actions = []
+        for a in (raw.get("actions") or [])[:4]:
+            va = _validate_action(a, allowed_skill_ids=allowed_skill_ids)
+            if va:
+                actions.append(va)
+        return {
+            "kind": "diff_view",
+            "title": _safe_str(raw.get("title") or "State Comparison Diff", 80),
+            "source": src,
+            "left_label": _safe_str(raw.get("left_label") or "Before / Baseline", 56),
+            "right_label": _safe_str(raw.get("right_label") or "After / Target", 56),
+            "before": before,
+            "after": after,
+            "actions": actions,
+        }
+
+    if kind == "exec_timeline":
+        src = _safe_str(raw.get("source") or "sniper.executions", 48)
+        if src not in ("sniper.executions", "fleet.recent_tasks", "static"):
+            src = "sniper.executions"
+        items = []
+        for it in (raw.get("items") or [])[:12]:
+            if isinstance(it, dict):
+                items.append(
+                    {
+                        "title": _safe_str(it.get("title"), 80),
+                        "target": _safe_str(it.get("target"), 64),
+                        "status": _safe_str(it.get("status") or "done", 32),
+                        "detail": _safe_str(it.get("detail"), 220),
+                    }
+                )
+        return {
+            "kind": "exec_timeline",
+            "title": _safe_str(raw.get("title") or "Live Execution Timeline", 80),
+            "source": src,
+            "limit": max(1, min(25, int(raw.get("limit") or 8))),
+            "items": items,
+        }
+
+    if kind == "target_matrix":
+        src = _safe_str(raw.get("source") or "fleet.nodes", 48)
+        if src != "fleet.nodes":
+            src = "fleet.nodes"
+        node_actions = []
+        for na in (raw.get("node_actions") or [])[:4]:
+            va = _validate_action(na, allowed_skill_ids=allowed_skill_ids)
+            if va:
+                node_actions.append(va)
+        return {
+            "kind": "target_matrix",
+            "title": _safe_str(raw.get("title") or "Fleet Target Matrix", 80),
+            "source": src,
+            "show_rollback": bool(raw.get("show_rollback", True)),
+            "show_sniper": bool(raw.get("show_sniper", True)),
+            "node_actions": node_actions,
         }
 
     if kind == "tabs":
@@ -1522,6 +1823,58 @@ def synthesize_genui_blueprint(
             )
         )
 
+    if any(w in low for w in ("sniper", "precision", "target matrix", "execution timeline")) and is_host:
+        matched_topics.append("Remote Sniper AI")
+        composed_widgets.append(
+            _composed_panel(
+                "Remote Sniper AI Planner & Execution",
+                [
+                    {
+                        "kind": "action_form",
+                        "title": "Sniper Precision Remote Command",
+                        "cli_template": "sniper exec {node_id} {instruction}",
+                        "submit_label": "Plan & Execute Sniper Command",
+                        "submit_tone": "emerald",
+                        "fields": [
+                            {"name": "node_id", "label": "Target Node", "type": "select", "default": "*", "options_source": "$fleet_nodes_with_all"},
+                            {"name": "instruction", "label": "Sniper Instruction", "type": "text", "default": "probe health and rollback status"},
+                        ],
+                    },
+                    {"kind": "diff_view", "title": "Latest Sniper Plan Diff", "source": "sniper.latest_diff"},
+                    {"kind": "exec_timeline", "title": "Sniper Execution Timeline", "source": "sniper.executions", "limit": 6},
+                ],
+                col_span=6,
+            )
+        )
+        composed_widgets.append(
+            _composed_panel(
+                "Multi-Node Sniper Target Matrix",
+                [{"kind": "target_matrix", "title": "Paired Fleet Nodes", "source": "fleet.nodes", "show_rollback": True, "show_sniper": True}],
+                col_span=6,
+            )
+        )
+
+    if any(w in low for w in ("rollback", "health gate", "lkg", "downgrade", "node update", "fleet update")) and is_host:
+        matched_topics.append("Updates & Rollback")
+        composed_widgets.append(
+            _composed_panel(
+                "Fleet Updates, Health Gate & 1-Click Rollback",
+                [
+                    {"kind": "diff_view", "title": "Active Version vs. Cached LKG Snapshot", "source": "fleet.version_diff"},
+                    {
+                        "kind": "action_bar",
+                        "actions": [
+                            {"type": "cli", "label": "Probe All Nodes", "tone": "cyan", "command": "node probe *"},
+                            {"type": "cli", "label": "Update All Nodes", "tone": "emerald", "command": "node update *"},
+                            {"type": "cli", "label": "Rollback All to LKG", "tone": "gold", "command": "node rollback *"},
+                        ],
+                    },
+                    {"kind": "target_matrix", "title": "Node Rollback Matrix", "source": "fleet.nodes", "show_rollback": True, "show_sniper": False},
+                ],
+                col_span=6,
+            )
+        )
+
     if any(w in low for w in ("c2", "posture", "containment", "contain", "ed25519")) and is_host:
         matched_topics.append("Ed25519 C2")
         composed_widgets.append(
@@ -1742,6 +2095,10 @@ def synthesize_genui_blueprint(
         )
 
     # 6. Named preset intents (preserving existing test expectations!)
+    if "sniper" in low:
+        return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["sniper_ops"]), allowed_skill_ids=allowed_ids)
+    if "rollback" in low or "health gate" in low or ("update" in low and ("fleet" in low or "node" in low)):
+        return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["fleet_updates_rollback"]), allowed_skill_ids=allowed_ids)
     if "incident" in low or "breach" in low or "containment" in low:
         return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["incident_response"]), allowed_skill_ids=allowed_ids)
     if "fleet" in low or "c2" in low or "node" in low:
@@ -2107,5 +2464,8 @@ def genui_schema_prompt_hint() -> str:
         "- log_stream: {kind:'log_stream', source:'audit_recent|fleet.recent_messages|stage_transcript|cli_history|telemetry.journal_events', limit:8}\n"
         "- cli_snippet: {kind:'cli_snippet', title, commands:[{label, command}]}\n"
         "- file_drop: {kind:'file_drop', title, description, skill_id:'bashcraft_send_file', default_node, submit_label, submit_tone}\n"
+        "- diff_view: {kind:'diff_view', title, source:'sniper.latest_diff|fleet.version_diff|static', left_label, right_label, before:{}, after:{}}\n"
+        "- exec_timeline: {kind:'exec_timeline', title, source:'sniper.executions|fleet.recent_tasks|static', limit:8}\n"
+        "- target_matrix: {kind:'target_matrix', title, source:'fleet.nodes', show_rollback:true, show_sniper:true}\n"
         "Allowed tones: emerald, cyan, gold, red, muted, primary.\n"
     )
