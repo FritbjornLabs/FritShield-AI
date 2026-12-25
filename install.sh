@@ -476,10 +476,10 @@ for op_script in install-unity-hud.sh uninstall-unity-hud.sh post-install-check.
         install -m 755 "${SCRIPT_DIR}/scripts/${op_script}" "/opt/sentinel-healer/scripts/${op_script}"
     fi
 done
-# Stage lightweight Workstation Node .deb so Host Hive (:8790/workstation) can bootstrap LAN workstations with zero git clone
+# Stage git-stamped Workstation Node .deb and read-only bare git mirror so Host Hive (:8790) serves direct LAN updates
 if command -v dpkg-deb >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/deb_builder/build_debs.py" ]; then
     NODE_STAGE_TMP="$(mktemp -d /tmp/fritshield-node-deb.XXXXXX)"
-    if python3 "${SCRIPT_DIR}/deb_builder/build_debs.py" --role node --out-dir "$NODE_STAGE_TMP" >/dev/null 2>&1; then
+    if python3 "${SCRIPT_DIR}/deb_builder/build_debs.py" --role node --git-stamp --out-dir "$NODE_STAGE_TMP" >/dev/null 2>&1; then
         for built_node_deb in "${NODE_STAGE_TMP}"/fritshield-unity-node_*_amd64.deb; do
             if [ -f "$built_node_deb" ]; then
                 install -m 644 "$built_node_deb" /opt/sentinel-healer/packages/fritshield-unity-node_latest_amd64.deb
@@ -490,7 +490,19 @@ if command -v dpkg-deb >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/deb_builder/build_
     rm -rf "$NODE_STAGE_TMP"
 fi
 git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse --short HEAD > /opt/sentinel-healer/VERSION 2>/dev/null || echo "unknown" > /opt/sentinel-healer/VERSION
-chmod 644 /opt/sentinel-healer/VERSION
+git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse HEAD > /opt/sentinel-healer/GIT_COMMIT_FULL 2>/dev/null || cp /opt/sentinel-healer/VERSION /opt/sentinel-healer/GIT_COMMIT_FULL
+chmod 644 /opt/sentinel-healer/VERSION /opt/sentinel-healer/GIT_COMMIT_FULL
+if command -v git >/dev/null 2>&1 && [ -d "${SCRIPT_DIR}/.git" ]; then
+    mkdir -p /opt/sentinel-healer/git-mirror
+    rm -rf /opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp
+    if git -c "safe.directory=${SCRIPT_DIR}" clone --bare --quiet "${SCRIPT_DIR}" /opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp 2>/dev/null; then
+        git --git-dir=/opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp repack -a -d -q 2>/dev/null || true
+        git --git-dir=/opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp update-server-info 2>/dev/null || true
+        chmod -R go-w,a+rX /opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp
+        rm -rf /opt/sentinel-healer/git-mirror/sentinel-stack.git
+        mv /opt/sentinel-healer/git-mirror/sentinel-stack.git.tmp /opt/sentinel-healer/git-mirror/sentinel-stack.git
+    fi
+fi
 mkdir -p /etc/sentinel-healer/hive_tokens /etc/sentinel-healer/mobile_devices /etc/sentinel-healer/tls /etc/fritshield
 chmod 700 /etc/sentinel-healer/hive_tokens /etc/sentinel-healer/mobile_devices /etc/sentinel-healer/tls
 chmod 750 /etc/fritshield

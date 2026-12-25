@@ -2188,6 +2188,14 @@ class FritnetClientAI:
                 os.path.join(home, "sentinel-console"),
                 os.path.join(home, "fritshield-net"),
             ]
+            lan_host_base = ""
+            for h_cand in ("/var/lib/fritshield/last_host.json", os.path.expanduser("~/.local/state/fritnet-client/last_host.json")):
+                loaded_h = self._read_json_dict_file(h_cand)
+                if loaded_h and str(loaded_h.get("url") or "").startswith(("http://", "https://")):
+                    lan_host_base = str(loaded_h["url"]).rstrip("/")
+                    break
+            if not lan_host_base and self.state_machine is not None and getattr(self.state_machine, "_hive_host_ip", None):
+                lan_host_base = f"http://{self.state_machine._hive_host_ip}:8790"
             updated, up_to_date, skipped, errors = [], [], [], []
             for rdir in repo_dirs:
                 if not os.path.isdir(os.path.join(rdir, ".git")):
@@ -2197,11 +2205,27 @@ class FritnetClientAI:
                     skipped.append(rname)
                     continue
                 try:
-                    st_res = subprocess.run(["git", "-C", rdir, "status", "--porcelain"], capture_output=True, text=True, timeout=10)
+                    st_res = subprocess.run(
+                        ["git", "-C", rdir, "status", "--porcelain", "--untracked-files=no"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
                     if st_res.returncode != 0 or st_res.stdout.strip():
                         skipped.append(rname)
                         continue
-                    pull_res = subprocess.run(["git", "-C", rdir, "pull", "--ff-only", "origin", "main"], capture_output=True, text=True, timeout=30)
+                    pull_res = None
+                    if rname == "sentinel-stack" and lan_host_base:
+                        lan_pull = subprocess.run(
+                            ["git", "-C", rdir, "pull", "--ff-only", f"{lan_host_base}/repos/sentinel-stack.git", "main"],
+                            capture_output=True,
+                            text=True,
+                            timeout=20,
+                        )
+                        if lan_pull.returncode == 0:
+                            pull_res = lan_pull
+                    if pull_res is None:
+                        pull_res = subprocess.run(["git", "-C", rdir, "pull", "--ff-only", "origin", "main"], capture_output=True, text=True, timeout=30)
                     if pull_res.returncode != 0:
                         errors.append(f"{rname}: {(pull_res.stderr or '').strip()[:120]}")
                     elif "Already up to date" in (pull_res.stdout or ""):

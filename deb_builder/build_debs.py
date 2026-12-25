@@ -1089,6 +1089,30 @@ exit 0
     return deb_path
 
 
+def resolve_deb_version(base_version: str = PKG_VERSION, repo_dir: Path = REPO_ROOT) -> str:
+    """Computes a monotonically increasing git-stamped Debian version `<base>+<count>.g<short_sha>`."""
+    try:
+        cnt_res = subprocess.run(
+            ["git", "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), "rev-list", "--count", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        sha_res = subprocess.run(
+            ["git", "-c", f"safe.directory={repo_dir}", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        cnt = (cnt_res.stdout or "").strip()
+        sha = (sha_res.stdout or "").strip()
+        if cnt_res.returncode == 0 and sha_res.returncode == 0 and cnt.isdigit() and sha:
+            return f"{base_version}+{cnt}.g{sha}"
+    except Exception:
+        pass
+    return base_version
+
+
 def build_all(out_dir: Path, version: str = PKG_VERSION) -> List[Path]:
     return [
         build_deb("host", out_dir, version),
@@ -1101,11 +1125,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build FritShield Unity standalone + Host + Node .deb packages")
     parser.add_argument("--out-dir", default=str(REPO_ROOT / "dist"))
     parser.add_argument("--version", default=PKG_VERSION)
+    parser.add_argument("--git-stamp", action="store_true", help="Append monotonic +<commit_count>.g<sha> to Debian version")
     parser.add_argument("--role", choices=("all", "unity", "host", "node"), default="all")
     args = parser.parse_args()
 
+    eff_version = resolve_deb_version(args.version) if args.git_stamp else args.version
     out = Path(args.out_dir)
-    built = build_all(out, args.version) if args.role == "all" else [build_deb(args.role, out, args.version)]
+    built = build_all(out, eff_version) if args.role == "all" else [build_deb(args.role, out, eff_version)]
     for p in built:
         print(f"[OK] Built {p} ({p.stat().st_size} bytes)")
     return 0

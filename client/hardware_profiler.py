@@ -632,12 +632,22 @@ def main() -> int:
                 dropin_path=args.dropin_path if args.apply_systemd else None,
             )
         else:
-            eff_tier = 0 if args.no_ai else args.tier
-            if eff_tier is None and args.model and str(args.model).strip().lower() not in ("none", "off", "disabled", "deterministic"):
-                # Ensure user-chosen model activates local Ollama mode even on ultra-low-spec hardware if explicitly requested
-                probe = detect_hardware_profile()
-                eff_tier = max(1, int(probe.get("tier", 1)))
-            profile = detect_hardware_profile(tier_override=eff_tier, model_override=None if args.no_ai else args.model)
+            explicit_choice = args.no_ai or (args.tier is not None) or (args.model is not None)
+            existing_cfg = load_tier_config(args.config_path) if (args.write_config and not explicit_choice) else None
+            if isinstance(existing_cfg, dict) and existing_cfg.get("user_overridden") is True:
+                eff_tier = int(existing_cfg.get("tier", 0))
+                eff_model = None if eff_tier == 0 else (str(existing_cfg.get("model") or "").strip() or None)
+                profile = detect_hardware_profile(tier_override=eff_tier, model_override=eff_model)
+                profile["user_overridden"] = True
+            else:
+                eff_tier = 0 if args.no_ai else args.tier
+                if eff_tier is None and args.model and str(args.model).strip().lower() not in ("none", "off", "disabled", "deterministic"):
+                    # Ensure user-chosen model activates local Ollama mode even on ultra-low-spec hardware if explicitly requested
+                    probe = detect_hardware_profile()
+                    eff_tier = max(1, int(probe.get("tier", 1)))
+                profile = detect_hardware_profile(tier_override=eff_tier, model_override=None if args.no_ai else args.model)
+                if explicit_choice:
+                    profile["user_overridden"] = True
             if args.write_config:
                 write_tier_config(profile, config_path=args.config_path)
             if args.apply_systemd and (

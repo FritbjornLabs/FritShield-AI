@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -221,8 +222,9 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         subprocess.run(["git", "-C", str(work_seed), "commit", "-am", "v2"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(work_seed), "push", "origin", "main"], check=True, capture_output=True)
 
-        # 2. Dirty working tree must skip update safely
-        (local_repo / "dirty.txt").write_text("uncommitted", encoding="utf-8")
+        # 2. Dirty tracked working tree (or colliding untracked file) must skip update safely,
+        #    while non-colliding untracked files are preserved untouched during fast-forward pull.
+        (local_repo / "README.md").write_text("uncommitted tracked edit\n", encoding="utf-8")
         res2 = run_update_cycle(
             manifest_path=manifest_path,
             conf_path=conf_path,
@@ -232,7 +234,8 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
             service_restarter=lambda _u: None,
         )
         self.assertEqual(res2["repos"][0]["status"], "dirty_skipped")
-        (local_repo / "dirty.txt").unlink()
+        subprocess.run(["git", "-C", str(local_repo), "checkout", "--", "README.md"], check=True)
+        (local_repo / "custom_untracked_helper.py").write_text("# preserved\n", encoding="utf-8")
 
         # 3. Clean working tree pulls v2, logs to ledger, reconciles, and restarts unit
         restarted = []
@@ -246,6 +249,7 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
             service_restarter=lambda u: restarted.extend(u),
         )
         self.assertEqual(res3["repos"][0]["status"], "updated")
+        self.assertTrue((local_repo / "custom_untracked_helper.py").is_file())
         self.assertEqual(reconciled, ["sentinel-stack"])
         self.assertEqual(restarted, ["fritnet-host-hive.service"])
         self.assertTrue(ledger.verify()[0])
@@ -1147,6 +1151,123 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         )
         self.assertEqual(res_applied["repos"][0]["status"], "updated")
         self.assertEqual(reconciled, ["sentinel-stack"])
+
+    def test_host_lan_ed25519_signed_update_manifest_git_mirror_and_user_tier_override(self) -> None:
+        from unittest import mock
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from sentinel_modules.c2_protocol import HostC2Signer, verify_lan_update_manifest
+
+        # 1. hardware_profiler --write-config preserves user_overridden=True when invoked without explicit CLI overrides
+        tier_cfg = self.root / "user_tier.json"
+        prof_script = Path(__file__).resolve().parent.parent / "client" / "hardware_profiler.py"
+        subprocess.run(
+            [sys.executable, str(prof_script), "--tier", "1", "--model", "qwen2.5:0.5b", "--write-config", "--config-path", str(tier_cfg)],
+            check=True,
+            capture_output=True,
+        )
+        saved1 = json.loads(tier_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved1["tier"], 1)
+        self.assertEqual(saved1["model"], "qwen2.5:0.5b")
+        self.assertTrue(saved1["user_overridden"])
+
+        # Re-running --write-config without --tier/--model (as suite_updater does) keeps user_overridden Tier 1
+        subprocess.run(
+            [sys.executable, str(prof_script), "--write-config", "--config-path", str(tier_cfg)],
+            check=True,
+            capture_output=True,
+        )
+        saved2 = json.loads(tier_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved2["tier"], 1)
+        self.assertEqual(saved2["model"], "qwen2.5:0.5b")
+        self.assertTrue(saved2["user_overridden"])
+
+        # 2. Host Hive serves Ed25519-signed /workstation/version & read-only dumb-HTTP /repos/sentinel-stack.git,
+        #    and workstation suite_updater pulls directly from the LAN Host (verifying Host Ed25519 signature!)
+        bare_host = self.root / "host_mirror.git"
+        seed = self.root / "lan_seed"
+        ws_clone = self.root / "ws_sentinel_stack"
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_host)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare_host), str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "sec@fritbjornlabs.com"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "Fritbjorn"], check=True)
+        (seed / "README.md").write_text("lan-v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "lan-v1"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare_host), str(ws_clone)], check=True, capture_output=True)
+        # Break 'origin' on workstation clone to prove update comes 100% from LAN Host HTTP mirror!
+        subprocess.run(["git", "-C", str(ws_clone), "remote", "set-url", "origin", "file:///nonexistent/internet/down.git"], check=True)
+        # Add an untracked local file on workstation (like remote_admin_fallback.py) that must be preserved
+        (ws_clone / "untracked_local.py").write_text("# keep me\n", encoding="utf-8")
+
+        # Advance Host bare mirror to lan-v2 and run update-server-info for dumb-HTTP serving
+        (seed / "README.md").write_text("lan-v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "commit", "-am", "lan-v2"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "--git-dir", str(bare_host), "update-server-info"], check=True, capture_output=True)
+
+        priv = Ed25519PrivateKey.generate()
+        signer = HostC2Signer(priv)
+        pubkey_file = self.root / "host_pubkey.ed25519"
+        pubkey_file.write_text(signer.public_key_pem(), encoding="utf-8")
+        pubkey_file.chmod(0o644)
+        fake_deb = self.root / "fritshield-unity-node_0.4.2+999.gabcdef0_amd64.deb"
+        fake_deb.write_bytes(b"fake-deb-binary-content")
+
+        hive = FritnetHostHive(
+            token_dir=str(self.root / "lan_toks"),
+            snapshot_path=str(self.root / "lan_snap.json"),
+            c2_signer=signer,
+        )
+        srv = FritnetHiveServer(
+            hive,
+            bind_host="127.0.0.1",
+            port=0,
+            git_mirror_dir=str(bare_host),
+            staged_node_deb_path=str(fake_deb),
+        )
+        h_ip, h_port = srv.start()
+        try:
+            lan_url = f"http://{h_ip}:{h_port}"
+            with urllib.request.urlopen(f"{lan_url}/workstation/version", timeout=5) as r:
+                man = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(man["ok"])
+            self.assertTrue(man["git_mirror_available"])
+            ok_sig, _ = verify_lan_update_manifest(man, host_pubkey_path=str(pubkey_file))
+            self.assertTrue(ok_sig)
+
+            manifest_p = self.root / "ws_repos.json"
+            manifest_p.write_text(
+                json.dumps([{"name": "sentinel-stack", "local_path": str(ws_clone), "remote_name": "origin", "branch": "main", "service_units": []}]),
+                encoding="utf-8",
+            )
+            conf_p = self.root / "ws_updater.conf"
+            conf_p.write_text(
+                json.dumps({
+                    "auto_update": True,
+                    "require_verified_updates": True,
+                    "lan_host_url": lan_url,
+                    "host_pubkey_path": str(pubkey_file),
+                }),
+                encoding="utf-8",
+            )
+            status_p = self.root / "ws_status.json"
+            real_exists = os.path.exists
+            with mock.patch("updater.suite_updater.os.path.exists", side_effect=lambda p: False if p == "/usr/local/bin/sentinel-healer" else real_exists(p)):
+                res = run_update_cycle(
+                    manifest_path=str(manifest_p),
+                    conf_path=str(conf_p),
+                    status_path=str(status_p),
+                    reconciler=lambda _r: None,
+                    service_restarter=lambda _u: None,
+                )
+            self.assertEqual(res["repos"][0]["status"], "updated", res)
+            self.assertEqual(res["repos"][0]["source"], "lan_host")
+            self.assertIn("host_lan_ed25519:", res["repos"][0]["verified_by"])
+            self.assertEqual((ws_clone / "README.md").read_text(encoding="utf-8"), "lan-v2\n")
+            self.assertTrue((ws_clone / "untracked_local.py").is_file())
+        finally:
+            srv.stop()
 
 
 if __name__ == "__main__":

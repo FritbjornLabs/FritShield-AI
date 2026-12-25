@@ -273,6 +273,8 @@ class FritnetHiveServer:
         gateway: Any = None,
         tls_port: Optional[int] = None,
         ssl_context: Any = None,
+        git_mirror_dir: Optional[str] = None,
+        staged_node_deb_path: Optional[str] = None,
     ) -> None:
         self.hive = hive
         self.bind_host = bind_host
@@ -280,6 +282,9 @@ class FritnetHiveServer:
         self.gateway = gateway
         self.tls_port = tls_port
         self.ssl_context = ssl_context
+        self.git_mirror_dir = Path(git_mirror_dir) if git_mirror_dir else None
+        self.staged_node_deb_path = Path(staged_node_deb_path) if staged_node_deb_path else None
+        self._deb_meta_cache: Dict[str, Any] = {}
         self.tls_address: Optional[Tuple[str, int]] = None
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -289,6 +294,7 @@ class FritnetHiveServer:
     def start(self) -> Tuple[str, int]:
         hive = self.hive
         gateway = self.gateway
+        server_self = self
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -334,10 +340,13 @@ class FritnetHiveServer:
                     return None
 
             def _find_staged_node_deb(self) -> Optional[Path]:
-                candidates = [
+                candidates: List[Path] = []
+                if server_self.staged_node_deb_path is not None:
+                    candidates.append(server_self.staged_node_deb_path)
+                candidates.extend([
                     Path("/opt/sentinel-healer/packages/fritshield-unity-node_latest_amd64.deb"),
                     Path(__file__).resolve().parent.parent / "dist" / "apt" / "fritshield-unity-node_latest_amd64.deb",
-                ]
+                ])
                 dist_dir = Path(__file__).resolve().parent.parent / "dist"
                 if dist_dir.is_dir():
                     candidates.extend(sorted(dist_dir.glob("fritshield-unity-node_*_amd64.deb"), reverse=True))
@@ -345,6 +354,71 @@ class FritnetHiveServer:
                     if cand.is_file() and not cand.is_symlink():
                         return cand
                 return None
+
+            def _find_lan_git_mirror(self) -> Optional[Path]:
+                candidates: List[Path] = []
+                if server_self.git_mirror_dir is not None:
+                    candidates.append(server_self.git_mirror_dir)
+                candidates.extend([
+                    Path("/opt/sentinel-healer/git-mirror/sentinel-stack.git"),
+                    Path.home() / "git-mirrors" / "sentinel-stack.git",
+                ])
+                for cand in candidates:
+                    if cand.is_dir() and not cand.is_symlink() and (cand / "HEAD").is_file() and (cand / "objects").is_dir():
+                        return cand
+                return None
+
+            def _resolve_deb_metadata(self, deb_file: Path) -> Tuple[str, str, int]:
+                st = deb_file.stat()
+                cache_key = f"{deb_file}:{st.st_mtime_ns}:{st.st_size}"
+                cached = server_self._deb_meta_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                data = deb_file.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                ver = ""
+                try:
+                    res = subprocess.run(
+                        ["dpkg-deb", "-f", str(deb_file), "Version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    if res.returncode == 0:
+                        ver = (res.stdout or "").strip()
+                except Exception:
+                    ver = ""
+                if not ver:
+                    parts = deb_file.name.split("_")
+                    ver = parts[1] if len(parts) >= 3 and parts[1] != "latest" else "0.4.2"
+                meta = (ver, sha, len(data))
+                server_self._deb_meta_cache.clear()
+                server_self._deb_meta_cache[cache_key] = meta
+                return meta
+
+            def _resolve_host_git_commits(self) -> Tuple[str, str]:
+                full_sha = ""
+                short_sha = ""
+                mirror = self._find_lan_git_mirror()
+                if mirror is not None:
+                    try:
+                        r_full = subprocess.run(["git", "--git-dir", str(mirror), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
+                        if r_full.returncode == 0:
+                            full_sha = (r_full.stdout or "").strip()
+                            short_sha = full_sha[:7]
+                    except Exception:
+                        pass
+                if not full_sha:
+                    for p in (Path("/opt/sentinel-healer/GIT_COMMIT_FULL"), Path("/opt/sentinel-healer/VERSION")):
+                        if p.is_file() and not p.is_symlink():
+                            val = p.read_text(encoding="utf-8").strip()
+                            if len(val) == 40:
+                                full_sha = val
+                            elif val and not short_sha:
+                                short_sha = val
+                if not short_sha and full_sha:
+                    short_sha = full_sha[:7]
+                return full_sha or short_sha, short_sha or full_sha[:7]
 
             def _find_apt_keyring(self) -> Optional[Path]:
                 for cand in (
@@ -369,6 +443,7 @@ class FritnetHiveServer:
                 req_path = self.path.split("?", 1)[0]
                 if req_path == "/hive/v1/discover":
                     deb_file = self._find_staged_node_deb()
+                    origin = self._resolve_host_origin()
                     self._send_json(
                         HTTPStatus.OK,
                         {
@@ -376,10 +451,77 @@ class FritnetHiveServer:
                             "schema_version": HIVE_SCHEMA_VERSION,
                             "hostname": hive.hostname,
                             "rule_version": hive.rule_version,
-                            "workstation_bootstrap_url": f"{self._resolve_host_origin()}/workstation",
+                            "workstation_bootstrap_url": f"{origin}/workstation",
+                            "lan_update_manifest_url": f"{origin}/workstation/version",
+                            "lan_git_repo_url": f"{origin}/repos/sentinel-stack.git",
                             "node_deb_available": deb_file is not None,
                         },
                     )
+                    return
+                if req_path == "/workstation/version":
+                    origin = self._resolve_host_origin()
+                    deb_file = self._find_staged_node_deb()
+                    mirror_dir = self._find_lan_git_mirror()
+                    full_sha, short_sha = self._resolve_host_git_commits()
+                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
+                    ver, sha, sz = ("", "", 0)
+                    if deb_file is not None:
+                        ver, sha, sz = self._resolve_deb_metadata(deb_file)
+                    manifest: Dict[str, Any] = {
+                        "ok": True,
+                        "host": hive.hostname,
+                        "package": "fritshield-unity-node",
+                        "version": ver,
+                        "sha256": sha,
+                        "size_bytes": sz,
+                        "git_commit": full_sha,
+                        "git_short_commit": short_sha,
+                        "node_deb_available": deb_file is not None,
+                        "deb_url": f"{origin}/workstation/fritshield-unity-node.deb" if deb_file is not None else None,
+                        "git_mirror_available": mirror_dir is not None,
+                        "git_repo_url": f"{origin}/repos/sentinel-stack.git" if mirror_dir is not None else None,
+                        "host_pubkey_fingerprint": pub_info.get("host_pubkey_fingerprint"),
+                    }
+                    c2_signer = (
+                        hive._get_c2_signer()
+                        if hasattr(hive, "_get_c2_signer")
+                        else (getattr(hive, "c2_signer", None) or getattr(hive, "_c2_signer", None))
+                    )
+                    if c2_signer is not None and hasattr(c2_signer, "sign_lan_update_manifest"):
+                        manifest = c2_signer.sign_lan_update_manifest(manifest)
+                    self._send_json(HTTPStatus.OK, manifest)
+                    return
+                if req_path.startswith("/repos/sentinel-stack.git/"):
+                    qs = urllib.parse.urlsplit(self.path).query
+                    if "git-receive-pack" in qs:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "pull_only_mirror"})
+                        return
+                    mirror_dir = self._find_lan_git_mirror()
+                    if mirror_dir is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "git_mirror_not_staged"})
+                        return
+                    rel_sub = req_path[len("/repos/sentinel-stack.git/"):].lstrip("/")
+                    if not rel_sub or ".." in rel_sub.split("/"):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_path"})
+                        return
+                    base_real = mirror_dir.resolve()
+                    cand_path = mirror_dir / rel_sub
+                    if cand_path.is_symlink():
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "symlink_rejected"})
+                        return
+                    full_real = cand_path.resolve()
+                    if not str(full_real).startswith(str(base_real) + os.sep) or not full_real.is_file():
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
+                        return
+                    data = full_real.read_bytes()
+                    ctype = "text/plain; charset=utf-8" if rel_sub in ("HEAD", "info/refs", "packed-refs", "objects/info/packs") or rel_sub.startswith("refs/") else "application/octet-stream"
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.close_connection = True
                     return
                 if req_path in ("/workstation", "/workstation/"):
                     origin = self._resolve_host_origin()
