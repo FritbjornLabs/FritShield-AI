@@ -581,6 +581,15 @@ def approve_staged_update(
     return {"ok": True, "approved": [{"repo": r, "sha": s} for r, s in targets], "path": approved_updates_path}
 
 
+def _is_workstation_lan_client(conf: Optional[Dict[str, Any]] = None) -> bool:
+    """Returns True when this host is a Hive workstation client (not the active Host Hive)."""
+    if str((conf or {}).get("lan_host_url") or "").strip().startswith(("http://", "https://")):
+        return True
+    if os.path.isfile("/run/sentinel-healer/hive_snapshot.json"):
+        return False
+    return os.path.isfile("/var/lib/fritshield/node.token") or not os.path.exists("/usr/local/bin/sentinel-healer")
+
+
 def resolve_lan_hive_host_url(
     conf: Optional[Dict[str, Any]] = None,
     *,
@@ -613,7 +622,7 @@ def resolve_lan_hive_host_url(
         except Exception:
             pass
 
-    if allow_discovery and not os.path.exists("/usr/local/bin/sentinel-healer"):
+    if allow_discovery and _is_workstation_lan_client(conf):
         try:
             from sentinel_modules.fritnet_transport import discover_hive_host
             found = discover_hive_host(port=8790, timeout=1.5)
@@ -1655,7 +1664,7 @@ def check_and_upgrade_lan_host_deb(
     compares Debian versions via `dpkg --compare-versions`, verifies exact SHA-256
     and byte size of the downloaded `.deb`, and installs cleanly without external internet.
     """
-    if os.geteuid() != 0 or os.path.exists("/usr/local/bin/sentinel-healer"):
+    if os.geteuid() != 0 or os.path.isfile("/run/sentinel-healer/hive_snapshot.json"):
         return None
     if not isinstance(lan_host_manifest, dict) or not lan_host_manifest.get("node_deb_available"):
         return None
@@ -1981,7 +1990,7 @@ def run_update_cycle(
     lan_host_url = ""
     verified_lan_manifest: Optional[Dict[str, Any]] = None
     lan_verify_status = ""
-    is_workstation_host = not os.path.exists("/usr/local/bin/sentinel-healer")
+    is_workstation_host = _is_workstation_lan_client(cfg)
     if is_workstation_host and (manifest_path == DEFAULT_REPOS_MANIFEST or bool(cfg.get("lan_host_url"))):
         lan_host_url = resolve_lan_hive_host_url(
             cfg,
