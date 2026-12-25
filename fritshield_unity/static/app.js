@@ -380,6 +380,17 @@
     if (source === "$c2_actions") {
       return (state.allowed_c2_actions || ["clam_scan", "endpoint_check", "suite_update", "reapply_tier"]).map((c) => ({ value: c, label: c }));
     }
+    if (source === "$sniper_operations") {
+      return (state.sniper?.operations || []).map((op) => ({
+        value: op.id,
+        label: `${op.id} [${op.risk_tier}] — ${op.title}`,
+      }));
+    }
+    if (source === "$rollback_ready_nodes") {
+      return (state.fleet?.nodes || [])
+        .filter((n) => Boolean(n.rollback_available))
+        .map((n) => ({ value: n.node_id, label: `${n.node_id} (${n.version} -> LKG ${n.previous_version || "cached"})` }));
+    }
     if (source === "$role_skills") {
       return (state.skills || []).map((s) => ({ value: s.id, label: `${s.id} (${s.risk})` }));
     }
@@ -551,6 +562,9 @@
   function resolveTableRows(comp, state) {
     let rows = [];
     if (comp.source === "fleet.nodes") rows = state.fleet?.nodes || [];
+    else if (comp.source === "fleet.rollbacks") rows = state.fleet?.rollbacks || [];
+    else if (comp.source === "fleet.recent_tasks") rows = state.fleet?.recent_tasks || [];
+    else if (comp.source === "sniper.executions") rows = state.sniper?.executions || [];
     else if (comp.source === "remote_sessions") rows = state.remote_sessions || [];
     else if (comp.source === "skills") rows = state.skills || [];
     else if (comp.source === "audit_recent") rows = state.audit_recent || [];
@@ -865,6 +879,16 @@
           left: `[${ev.unit}] ${ev.message}`,
           right: String(ev.severity || "info").toUpperCase(),
         }));
+      } else if (comp.source === "sniper.executions") {
+        entries = (state.sniper?.executions || []).slice(0, comp.limit || 8).map((ex) => ({
+          left: `[${ex.target_node}] ${ex.operation}: ${ex.instruction}`,
+          right: String(ex.status || "planned").toUpperCase(),
+        }));
+      } else if (comp.source === "fleet.recent_tasks") {
+        entries = (state.fleet?.recent_tasks || []).slice(0, comp.limit || 8).map((t) => ({
+          left: `[${t.assigned_to || "*"}] ${t.task_type}`,
+          right: String(t.status || "queued").toUpperCase(),
+        }));
       } else {
         entries = (state.stage_transcript || []).slice(0, comp.limit || 8).map((t) => ({
           left: `${t.input} -> ${t.reply}`,
@@ -893,6 +917,185 @@
             <input type="text" placeholder="${esc(comp.placeholder || "Run governed CLI command...")}" autocomplete="off">
             <button class="btn btn-emerald btn-xs" type="submit">Run</button>
           </form>
+        </div>`;
+    }
+
+    if (comp.kind === "diff_view") {
+      let leftLabel = comp.left_label || "Before / Baseline";
+      let rightLabel = comp.right_label || "After / Target";
+      let beforeObj = comp.before || {};
+      let afterObj = comp.after || {};
+      if (comp.source === "sniper.latest_diff") {
+        const latest = (state.sniper?.executions || [])[0];
+        if (latest && latest.diff) {
+          leftLabel = latest.diff.left_label || leftLabel;
+          rightLabel = latest.diff.right_label || rightLabel;
+          beforeObj = latest.diff.before || {};
+          afterObj = latest.diff.after || {};
+        } else {
+          beforeObj = { status: "No Sniper plan executed yet" };
+          afterObj = { hint: "Run a Sniper command or click Preview Plan & Diff" };
+        }
+      } else if (comp.source === "fleet.version_diff") {
+        const rbs = state.fleet?.rollbacks || [];
+        beforeObj = {};
+        afterObj = {};
+        for (const r of rbs.slice(0, 8)) {
+          beforeObj[r.node_id] = r.rollback_available ? `LKG ${r.previous_version}` : "No LKG cached yet";
+          afterObj[r.node_id] = `${r.version} (${r.health_gate_status})`;
+        }
+        if (!rbs.length) {
+          beforeObj = { fleet: "No workstation nodes paired" };
+          afterObj = { fleet: "Pair a node to track versions & LKG snapshots" };
+        }
+      }
+      const allKeys = Array.from(new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)]));
+      const renderSide = (obj, otherObj, isAfter) =>
+        allKeys
+          .map((k) => {
+            const val = obj[k] ?? "--";
+            const changed = String(beforeObj[k] ?? "") !== String(afterObj[k] ?? "");
+            const cls = changed ? (isAfter ? "g-diff-row g-diff-added" : "g-diff-row g-diff-removed") : "g-diff-row";
+            return `<div class="${cls}"><span>${esc(k)}</span><code>${esc(val)}</code></div>`;
+          })
+          .join("");
+      return `
+        <div class="g-diff-card">
+          ${comp.title ? `<div class="g-form-title">${esc(comp.title)}</div>` : ""}
+          <div class="g-diff-grid">
+            <div class="g-diff-col">
+              <div class="g-diff-hdr">${esc(leftLabel)}</div>
+              ${renderSide(beforeObj, afterObj, false)}
+            </div>
+            <div class="g-diff-col">
+              <div class="g-diff-hdr">${esc(rightLabel)}</div>
+              ${renderSide(afterObj, beforeObj, true)}
+            </div>
+          </div>
+          ${(comp.actions || []).length ? `<div class="btn-row" style="margin-top:0.5rem;">${comp.actions.map((a) => renderActionButton(a)).join("")}</div>` : ""}
+        </div>`;
+    }
+
+    if (comp.kind === "exec_timeline") {
+      let rows = [];
+      if (comp.source === "sniper.executions") {
+        rows = (state.sniper?.executions || []).slice(0, comp.limit || 8).map((ex) => ({
+          id: ex.exec_id,
+          title: `${ex.title || ex.operation} -> ${ex.target_node}`,
+          status: ex.status || "planned",
+          transport: ex.transport || "hive",
+          preview: ex.command_preview || ex.instruction,
+          steps: ex.steps || [],
+        }));
+      } else if (comp.source === "fleet.recent_tasks") {
+        rows = (state.fleet?.recent_tasks || []).slice(-(comp.limit || 8)).reverse().map((t) => ({
+          id: String(t.task_id || "").slice(0, 8),
+          title: `${t.task_type} -> ${t.assigned_to || "*"}`,
+          status: t.status || "queued",
+          transport: "hive_task",
+          preview: t.result ? JSON.stringify(t.result).slice(0, 160) : (t.timestamp || ""),
+          steps: [],
+        }));
+      } else {
+        rows = (comp.items || []).map((it, idx) => ({
+          id: `st-${idx + 1}`,
+          title: `${it.title}${it.target ? ` -> ${it.target}` : ""}`,
+          status: it.status || "done",
+          transport: "governed",
+          preview: it.detail || "",
+          steps: [],
+        }));
+      }
+      const toneFor = (st) => {
+        const s = String(st || "").toLowerCase();
+        if (s === "completed" || s === "dispatched" || s === "done") return "emerald";
+        if (s === "failed" || s === "blocked" || s === "rejected") return "red";
+        if (s === "confirm_required" || s === "approval_required" || s === "queued") return "gold";
+        return "cyan";
+      };
+      return `
+        <div class="g-timeline-box">
+          ${comp.title ? `<div class="g-form-title">${esc(comp.title)}</div>` : ""}
+          ${
+            rows.length
+              ? rows
+                  .map(
+                    (r) => `
+                <div class="g-tl-item">
+                  <div class="g-tl-top">
+                    <strong>${esc(r.title)}</strong>
+                    <div style="display:flex;gap:0.35rem;align-items:center;">
+                      <code class="muted">${esc(r.transport)}</code>
+                      <span class="pill pill-${toneFor(r.status)}">${esc(r.status)}</span>
+                    </div>
+                  </div>
+                  ${r.preview ? `<div class="g-tl-preview"><code>${esc(r.preview)}</code></div>` : ""}
+                  ${
+                    r.steps && r.steps.length
+                      ? `<div class="g-tl-steps">${r.steps
+                          .map((st) => `<span class="pill pill-${toneFor(st.status)}">${esc(st.step)}: ${esc(st.status)}</span>`)
+                          .join("")}</div>`
+                      : ""
+                  }
+                </div>`
+                  )
+                  .join("")
+              : '<div class="muted">No remote executions recorded yet. Dispatch a Sniper or Node action to populate live timeline.</div>'
+          }
+        </div>`;
+    }
+
+    if (comp.kind === "target_matrix") {
+      const nodes = (state.fleet?.nodes || []).filter((n) => String(n.kind || "node") === "node");
+      return `
+        <div class="g-matrix-wrap">
+          ${comp.title ? `<div class="g-form-title">${esc(comp.title)}</div>` : ""}
+          <div class="g-matrix-grid">
+            ${
+              nodes.length
+                ? nodes
+                    .map((n) => {
+                      const nid = n.node_id;
+                      const onlineTone = n.online !== false ? "emerald" : "muted";
+                      const gateTone = n.health_gate_status === "healthy" ? "emerald" : n.health_gate_status === "rolled_back" ? "gold" : "cyan";
+                      const customActs = (comp.node_actions || []).map((na) => {
+                        const bound = JSON.parse(JSON.stringify(na));
+                        if (bound.command) bound.command = bound.command.replace(/\{node_id\}/g, nid);
+                        if (bound.prompt) bound.prompt = bound.prompt.replace(/\{node_id\}/g, nid);
+                        return renderActionButton(bound);
+                      });
+                      const defaultActs = [];
+                      if (comp.show_sniper) {
+                        defaultActs.push(renderActionButton({ type: "cli", label: "Sniper Probe", tone: "cyan", command: `sniper exec ${nid} probe` }));
+                        defaultActs.push(renderActionButton({ type: "cli", label: "Scan /tmp", tone: "primary", command: `sniper exec ${nid} scan /tmp` }));
+                      }
+                      if (comp.show_rollback) {
+                        defaultActs.push(renderActionButton({ type: "cli", label: "Update", tone: "emerald", command: `node update ${nid}` }));
+                        defaultActs.push(renderActionButton({ type: "cli", label: "Rollback LKG", tone: "gold", command: `node rollback ${nid}` }));
+                      }
+                      return `
+                        <div class="g-matrix-card">
+                          <div class="g-tl-top">
+                            <strong>${esc(nid)}</strong>
+                            <span class="pill pill-${onlineTone}">${n.online !== false ? "ONLINE" : "OFFLINE"}</span>
+                          </div>
+                          <div class="node-row"><span>Active Version</span><code>${esc(n.version || "unknown")}</code></div>
+                          ${
+                            comp.show_rollback
+                              ? `<div class="node-row"><span>Cached LKG</span><code>${esc(n.rollback_available ? (n.previous_version || "ready") : "none")}</code></div>
+                                 <div class="node-row"><span>Health Gate</span><span class="pill pill-${gateTone}">${esc(n.health_gate_status || "untested")}</span></div>`
+                              : ""
+                          }
+                          <div class="node-row"><span>Posture / Tier</span><span><code>${esc(n.posture)}</code> &bull; T${esc(n.hardware_tier ?? 0)}</span></div>
+                          <div class="btn-row" style="margin-top:0.45rem;">
+                            ${(customActs.length ? customActs : defaultActs).join("")}
+                          </div>
+                        </div>`;
+                    })
+                    .join("")
+                : '<div class="muted">No paired workstation nodes found.</div>'
+            }
+          </div>
         </div>`;
     }
 

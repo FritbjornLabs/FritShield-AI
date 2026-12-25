@@ -53,10 +53,39 @@ ONLINE_WINDOW_SEC = 180
 PHONE_SILENT_SEC = 900
 MAX_BODY = 64 * 1024
 ROLE_RANK = {"mobile_viewer": 1, "mobile_operator": 2}
-DESTRUCTIVE_ACTIONS = {"suite_update", "lockdown", "revoke_node", "bashcraft_exec"}
-NODE_TASK_ACTIONS = {"endpoint_check": "endpoint_check", "clam_scan": "clam_scan",
-                     "suite_update": "suite_update", "lockdown": "reapply_tier"}
-ALL_ACTIONS = set(NODE_TASK_ACTIONS) | {"attest", "revoke_node", "bashcraft_exec"}
+DESTRUCTIVE_ACTIONS = {
+    "suite_update",
+    "suite_rollback",
+    "lockdown",
+    "revoke_node",
+    "bashcraft_exec",
+    "posture_normal",
+    "posture_elevated",
+    "posture_containment",
+    "quarantine_node",
+    "purge_context",
+}
+NODE_TASK_ACTIONS = {
+    "endpoint_check": "endpoint_check",
+    "hash_lookup": "hash_lookup",
+    "sniper_probe": "sniper_probe",
+    "clam_scan": "clam_scan",
+    "suite_update": "suite_update",
+    "suite_rollback": "suite_rollback",
+    "lockdown": "reapply_tier",
+}
+C2_POSTURE_MAP = {
+    "posture_normal": "NORMAL",
+    "posture_elevated": "ELEVATED",
+    "posture_containment": "CONTAINMENT",
+}
+ALL_ACTIONS = set(NODE_TASK_ACTIONS) | set(C2_POSTURE_MAP) | {
+    "attest",
+    "revoke_node",
+    "bashcraft_exec",
+    "quarantine_node",
+    "purge_context",
+}
 
 _FORBIDDEN_CLI_PATTERNS = (
     ";rm -rf /",
@@ -556,8 +585,16 @@ class MobileGateway:
             return f"fritnet_hive.py revoke-node {target}"
         if action == "suite_update":
             return f"hive.enqueue_task('suite_update', targets={targets})"
+        if action == "suite_rollback":
+            return f"hive.enqueue_task('suite_rollback[ed25519]', targets={targets})"
         if action == "lockdown":
             return f"hive.issue_c2_directive('ENFORCE_CONTAINMENT', targets={targets})"
+        if action in C2_POSTURE_MAP:
+            return f"hive.issue_c2_directive('ENFORCE_POSTURE:{C2_POSTURE_MAP[action]}', targets={targets})"
+        if action == "quarantine_node":
+            return f"hive.issue_c2_directive('QUARANTINE_NODE', targets={targets})"
+        if action == "purge_context":
+            return f"hive.issue_c2_directive('PURGE_LOCAL_CONTEXT', targets={targets})"
         return f"{action} -> {target}"
 
     def _handle_ai_request_action(
@@ -617,9 +654,10 @@ class MobileGateway:
             summary = {
                 "revoke_node": f"Revoke '{target}' and evict from Hive ({cmd_preview})",
                 "suite_update": f"Pull-only suite update on {', '.join(targets)} ({cmd_preview})",
+                "suite_rollback": f"Ed25519-signed rollback to Last-Known-Good snapshot on {', '.join(targets)} ({cmd_preview})",
                 "lockdown": f"Re-apply security tier (lockdown) on {', '.join(targets)} ({cmd_preview})",
                 "bashcraft_exec": f"Execute CLI command via pkexec: {exact_preview}",
-            }.get(action, f"{action}: {cmd_preview}")
+            }.get(action, f"{action} on {', '.join(targets) or target} ({cmd_preview})")
             return {
                 "status": "approval_required",
                 "confirm_id": cid,
@@ -754,9 +792,23 @@ class MobileGateway:
             elif action == "suite_update":
                 for nid in targets:
                     self.hive.enqueue_task("suite_update", {}, priority=1, max_runtime_sec=300, assigned_to=nid)
+            elif action == "suite_rollback":
+                for nid in targets:
+                    rb_payload = self.hive.build_signed_rollback_task_payload(nid, reason=f"chat_approved:{sender}")
+                    self.hive.enqueue_task("suite_rollback", rb_payload, priority=1, max_runtime_sec=300, assigned_to=nid)
             elif action == "lockdown":
                 for nid in targets:
                     self.hive.issue_c2_directive(nid, "ENFORCE_CONTAINMENT", {})
+            elif action in C2_POSTURE_MAP:
+                lvl = C2_POSTURE_MAP[action]
+                for nid in targets:
+                    self.hive.issue_c2_directive(nid, "ENFORCE_POSTURE", {"target_state": lvl, "reason": f"Operator {sender} enforced {lvl}"})
+            elif action == "quarantine_node":
+                for nid in targets:
+                    self.hive.issue_c2_directive(nid, "QUARANTINE_NODE", {"reason": f"Operator {sender} quarantined node", "arm_rollback": True})
+            elif action == "purge_context":
+                for nid in targets:
+                    self.hive.issue_c2_directive(nid, "PURGE_LOCAL_CONTEXT", {"scope": "all"})
             elif action == "bashcraft_exec":
                 # Never execute hidden text or fall back to pending.get("reason").
                 raw_cmd = pending.get("cmd")
@@ -1213,9 +1265,10 @@ class MobileGateway:
                     summary = {
                         "revoke_node": f"Revoke '{target}': delete its credentials and evict it from the Hive ({cmd_preview}). It must re-pair to return.",
                         "suite_update": f"Pull-only FritShield update on {len(targets)} node(s): {', '.join(targets) or 'none online'} ({cmd_preview}).",
+                        "suite_rollback": f"Ed25519-signed rollback to Last-Known-Good snapshot on {len(targets)} node(s): {', '.join(targets) or 'none online'} ({cmd_preview}).",
                         "lockdown": f"Re-apply security tier (lockdown) on {len(targets)} node(s): {', '.join(targets) or 'none online'} ({cmd_preview}).",
                         "bashcraft_exec": f"BashCraft CLI command from '{did}' (requires pkexec password): {exact_preview}",
-                    }[action]
+                    }.get(action, f"Execute {action} on {len(targets)} node(s): {', '.join(targets) or target} ({cmd_preview}).")
                     self._confirms[cid] = {
                         "device": did,
                         "initiator": did,
@@ -1249,17 +1302,60 @@ class MobileGateway:
                 result: Any = self.hive.revoke_node(target)
             elif action == "attest":
                 result = self.hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
+            elif action in C2_POSTURE_MAP:
+                lvl = C2_POSTURE_MAP[action]
+                btarget = "BROADCAST" if target == "*" else target
+                result = self.hive.issue_c2_directive(btarget, "ENFORCE_POSTURE", {"target_state": lvl, "reason": f"{did} enforced {lvl}"})
+            elif action == "quarantine_node":
+                btarget = "BROADCAST" if target == "*" else target
+                result = self.hive.issue_c2_directive(btarget, "QUARANTINE_NODE", {"reason": f"{did} quarantined node", "arm_rollback": True})
+            elif action == "purge_context":
+                btarget = "BROADCAST" if target == "*" else target
+                result = self.hive.issue_c2_directive(btarget, "PURGE_LOCAL_CONTEXT", {"scope": "all"})
             elif action == "bashcraft_exec":
                 proc = subprocess.run(exec_argv, shell=False, capture_output=True, text=True, timeout=120)
                 out = (proc.stdout or "").strip()
                 if proc.stderr and proc.stderr.strip():
                     out += ("\n" if out else "") + proc.stderr.strip()
                 result = {"returncode": proc.returncode, "output": out[:500], "command_preview": cmd_preview}
+            elif action == "suite_rollback":
+                for nid in targets:
+                    rb_payload = self.hive.build_signed_rollback_task_payload(nid, reason=f"operator:{did}")
+                    self.hive.enqueue_task("suite_rollback", rb_payload, priority=1, max_runtime_sec=300, assigned_to=nid)
+                result = {"queued": len(targets), "targets": targets}
             else:
                 ttype = NODE_TASK_ACTIONS[action]
-                payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if ttype == "clam_scan" else {}
+                extra_params: Dict[str, Any] = {}
+                if isinstance(data.get("cmd"), str) and data["cmd"].strip().startswith("{"):
+                    try:
+                        parsed_extra = json.loads(data["cmd"])
+                        if isinstance(parsed_extra, dict):
+                            extra_params = parsed_extra
+                    except Exception:
+                        extra_params = {}
+                if ttype == "clam_scan":
+                    allowed_roots = ("/tmp", "/var/tmp", "/dev/shm", "/home")
+                    raw_paths = extra_params.get("paths") or ["/tmp", "/var/tmp", "/dev/shm"]
+                    clean_paths = [
+                        str(p) for p in raw_paths
+                        if any(str(p) == r or str(p).startswith(r + "/") for r in allowed_roots)
+                    ] or ["/tmp", "/var/tmp", "/dev/shm"]
+                    payload: Dict[str, Any] = {
+                        "paths": clean_paths,
+                        "auto_quarantine": bool(extra_params.get("auto_quarantine", True)),
+                    }
+                elif ttype == "endpoint_check":
+                    payload = {
+                        "host": str(extra_params.get("host") or "127.0.0.1")[:128],
+                        "port": int(extra_params.get("port") or 11434),
+                    }
+                elif ttype == "hash_lookup":
+                    payload = {"hashes": [str(x) for x in (extra_params.get("hashes") or [])[:32]]}
+                else:
+                    payload = {}
+                max_rt = 300 if ttype == "suite_update" else 120
                 for nid in targets:
-                    self.hive.enqueue_task(ttype, payload, priority=1, max_runtime_sec=120, assigned_to=nid)
+                    self.hive.enqueue_task(ttype, payload, priority=1, max_runtime_sec=max_rt, assigned_to=nid)
                 result = {"queued": len(targets), "targets": targets}
         except Exception as exc:
             self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})

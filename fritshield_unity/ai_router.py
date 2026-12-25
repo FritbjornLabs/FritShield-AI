@@ -41,6 +41,8 @@ VALID_PROVIDERS = ("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto
 RECOMMENDED_MODELS: List[Dict[str, str]] = [
     {"id": "qwen2.5:0.5b", "tier": "Workstation Ultra-Light (~400 MB)", "desc": "Fast local CPU model for 4-6 GB laptops"},
     {"id": "qwen2.5:1.5b", "tier": "Workstation Standard (~1.0 GB)", "desc": "Default lightweight CPU model for standard workstations"},
+    {"id": "fritshield-sniper-node", "tier": "Workstation Sniper (~1.0 GB)", "desc": "Schema-strict workstation security & remote triage Sniper profile"},
+    {"id": "fritshield-sniper", "tier": "Host & Fleet Sniper (GPU / 16 GB+)", "desc": "Precision security-specialized local Sniper planner & EDR triage profile"},
     {"id": "gemma4-fast", "tier": "GPU / 16 GB+ Workstation & Host", "desc": "Knowledgebank-packaged local Gemma 4 fast profile"},
     {"id": "gemma4-smart", "tier": "Host / 8 GB+ VRAM GPU", "desc": "Deep local Gemma 4 reasoning profile"},
 ]
@@ -667,6 +669,8 @@ class UnityAIRouter:
             "/gaps": ("inspect_knowledge_gaps", {}),
             "/drills": ("run_gemma_drills", {}),
             "/webscan": ("webshield_scan", {}),
+            "/rollback-status": ("rollback_status", {}),
+            "/rollback": ("rollback_suite_updates", {}),
         }
         if cmd in shortcuts:
             sid, params = shortcuts[cmd]
@@ -700,6 +704,12 @@ class UnityAIRouter:
                 text=raw,
                 provider="cli_in_ui",
             )
+        if cmd == "/sniper":
+            bp = validate_genui_blueprint(
+                DEFAULT_GENUI_PRESETS["sniper_ops"],
+                allowed_skill_ids=self._allowed_skill_ids(),
+            )
+            return {"ok": True, "provider": "cli_in_ui", "intent": "genui", "reply": "Opened Remote Sniper AI Cockpit.", "blueprint": bp}
         return {"ok": False, "provider": "cli_in_ui", "error": f"Unknown slash command '{cmd}'. Type /help for available commands."}
 
     def _dispatch_intent(self, intent: Dict[str, Any], *, text: str, provider: str) -> Dict[str, Any]:

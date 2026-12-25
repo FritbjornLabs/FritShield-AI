@@ -43,7 +43,18 @@ ALLOWED_INFERENCE_MODES = frozenset({"ollama", "deterministic_fallback", "determ
 ALLOWED_RISK_LEVELS = frozenset({"low", "medium", "high", "critical"})
 ALLOWED_ADVISORY_VERDICTS = frozenset({"benign", "monitor", "suspicious", "malicious", "action_recommended"})
 ALLOWED_POSTURE_RECOMMENDATIONS = frozenset({"NORMAL", "ELEVATED", "CONTAINMENT"})
-ALLOWED_TASK_TYPES = frozenset({"hash_lookup", "endpoint_check", "log_chunk_summary", "clam_scan", "suite_update", "reapply_tier"})
+ALLOWED_TASK_TYPES = frozenset(
+    {
+        "hash_lookup",
+        "endpoint_check",
+        "log_chunk_summary",
+        "clam_scan",
+        "suite_update",
+        "suite_rollback",
+        "reapply_tier",
+        "sniper_probe",
+    }
+)
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
 ALLOWED_GAP_TYPES = frozenset({"unclassified_unit", "unclassified_audit_event", "low_confidence_ollama", "model_contradiction"})
 ALLOWED_GAP_SUGGESTED_CLASSIFICATIONS = frozenset({"benign_noise", "monitor", "suspicious"})

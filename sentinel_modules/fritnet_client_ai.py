@@ -796,6 +796,8 @@ class FritnetClientAI:
         except Exception:
             pass
 
+        rollback_info = self._read_rollback_status()
+
         return {
             "posture_state": posture_state,
             "containment_active": self._is_containment_active(),
@@ -814,6 +816,32 @@ class FritnetClientAI:
             "last_clam_status": self._last_clam_status,
             "usb_count": len(current_usb),
             "new_usb_devices": new_usb_devices[:8],
+            "rollback_available": bool(rollback_info.get("rollback_available", False)),
+            "previous_version": rollback_info.get("previous_version"),
+            "health_gate_status": str(rollback_info.get("health_gate_status") or "untested"),
+            "last_update_action": str(rollback_info.get("last_action") or "none"),
+            "rollback_status": rollback_info,
+        }
+
+    def _read_rollback_status(self) -> Dict[str, Any]:
+        rb_path = getattr(self, "rollback_status_path", "/var/lib/fritshield/rollback_status.json")
+        loaded = self._read_json_dict_file(rb_path)
+        if loaded is not None:
+            return {
+                "rollback_available": bool(loaded.get("rollback_available", False)),
+                "current_version": loaded.get("current_version"),
+                "previous_version": loaded.get("previous_version"),
+                "health_gate_status": str(loaded.get("health_gate_status") or "untested"),
+                "last_action": str(loaded.get("last_action") or "none"),
+                "last_rollback_utc": loaded.get("last_rollback_utc"),
+                "last_update_utc": loaded.get("last_update_utc"),
+            }
+        return {
+            "rollback_available": False,
+            "current_version": None,
+            "previous_version": None,
+            "health_gate_status": "untested",
+            "last_action": "none",
         }
 
     def collect_live_events(self, temp_dirs: Tuple[str, ...] = SUSPICIOUS_TEMP_PREFIXES) -> List[Dict[str, Any]]:
@@ -2123,7 +2151,7 @@ class FritnetClientAI:
         ttype = task["task_type"]
         payload = task.get("payload", {})
         if self._is_containment_active():
-            if ttype in ("suite_update", "reapply_tier") or (
+            if ttype in ("suite_update", "suite_rollback", "reapply_tier") or (
                 ttype == "clam_scan" and bool(payload.get("auto_quarantine", True))
             ):
                 return build_hive_task_delegation(
@@ -2140,7 +2168,12 @@ class FritnetClientAI:
                 )
 
         resources = self.collect_resource_metrics()
-        is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and ttype in ("suite_update", "reapply_tier")
+        is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and ttype in (
+            "suite_update",
+            "suite_rollback",
+            "reapply_tier",
+            "sniper_probe",
+        )
         if resources.get("throttled", False) and not is_high_priority_cmd:
             return build_hive_task_delegation(
                 task_id=task["task_id"],
@@ -2234,15 +2267,66 @@ class FritnetClientAI:
                         updated.append(rname)
                 except Exception as exc:
                     errors.append(f"{rname}: {exc}")
+            # Also wake root fritshield-updater.service for zero-clone .deb / APT upgrades + health gate
+            updater_triggered = False
+            trig_path = getattr(self, "updater_trigger_path", "/var/lib/fritshield/updater_trigger.json")
+            trig_parent = os.path.dirname(os.path.abspath(trig_path))
+            if os.path.isdir(trig_parent) and os.access(trig_parent, os.W_OK):
+                try:
+                    from updater.suite_updater import write_updater_trigger
+
+                    write_updater_trigger("update", requested_by="hive_task:suite_update", trigger_path=trig_path)
+                    updater_triggered = True
+                except Exception as exc:
+                    errors.append(f"updater_trigger: {exc}")
+
             result = {
                 "updated": updated,
                 "up_to_date": up_to_date,
                 "skipped": skipped,
                 "errors": errors,
+                "updater_daemon_triggered": updater_triggered,
+                "rollback_before": self._read_rollback_status(),
                 "needs_local_confirm": bool(updated),
             }
-            if errors and not updated and not up_to_date:
+            if errors and not updated and not up_to_date and not updater_triggered:
                 status = "failed"
+        elif ttype == "suite_rollback":
+            auth_env = payload.get("rollback_authorization")
+            if not isinstance(auth_env, dict) or not auth_env.get("ed25519_signature"):
+                status = "failed"
+                result = {"error": "missing_signed_rollback_authorization"}
+            else:
+                trig_path = getattr(self, "updater_trigger_path", "/var/lib/fritshield/updater_trigger.json")
+                try:
+                    from updater.suite_updater import write_updater_trigger
+
+                    write_updater_trigger(
+                        "rollback",
+                        signed_c2_envelope=auth_env,
+                        requested_by="hive_task:suite_rollback",
+                        trigger_path=trig_path,
+                    )
+                    result = {
+                        "updater_rollback_triggered": True,
+                        "command_id": auth_env.get("command_id"),
+                        "rollback_before": self._read_rollback_status(),
+                    }
+                except Exception as exc:
+                    status = "failed"
+                    result = {"error": f"rollback_trigger_failed:{exc}"}
+        elif ttype == "sniper_probe":
+            result = {
+                "node_id": self.node_id,
+                "software_version": self.detect_software_version(),
+                "hardware_tier": self.hardware_tier,
+                "ai_mode": self.ai_mode,
+                "active_model": self.ollama_model,
+                "resources": resources,
+                "services": self.collect_service_health(),
+                "security": self.collect_security_telemetry(),
+                "rollback": self._read_rollback_status(),
+            }
         elif ttype == "reapply_tier":
             try:
                 if self.runtime_tier_path and os.path.isfile(self.runtime_tier_path) and not os.path.islink(self.runtime_tier_path):

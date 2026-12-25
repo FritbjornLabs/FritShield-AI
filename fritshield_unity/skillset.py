@@ -60,7 +60,14 @@ ALLOWED_RESTART_SERVICES_NODE = (
     "auditd.service",
     "clamav-freshclam.service",
 )
-ALLOWED_NODE_C2_ACTIONS = ("clam_scan", "endpoint_check", "suite_update", "reapply_tier")
+ALLOWED_NODE_C2_ACTIONS = (
+    "clam_scan",
+    "endpoint_check",
+    "suite_update",
+    "suite_rollback",
+    "sniper_probe",
+    "reapply_tier",
+)
 ALLOWED_POSTURES = ("NORMAL", "ELEVATED", "CONTAINMENT")
 
 NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -420,6 +427,15 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             examples=("check updater status", "/updates"),
         ),
         SkillSpec(
+            id="rollback_status",
+            title="Suite Last-Known-Good Rollback Status",
+            category="Updates",
+            description="Inspect cached Last-Known-Good .deb & git commit snapshot readiness and post-update health gate status.",
+            role="shared",
+            risk="read_only",
+            examples=("check rollback status", "updates rollback-status"),
+        ),
+        SkillSpec(
             id="doctor_check",
             title="Post-Install Doctor (Read-Only Check)",
             category="Diagnostics",
@@ -460,6 +476,16 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             risk="privileged",
             requires_root=True,
             examples=("pull latest updates",),
+        ),
+        SkillSpec(
+            id="rollback_suite_updates",
+            title="Rollback Local Suite to Last-Known-Good",
+            category="Updates",
+            description="Restore cached Last-Known-Good .deb & git commit snapshot via fritshield-updater --rollback and verify post-rollback health gate.",
+            role="shared",
+            risk="privileged",
+            requires_root=True,
+            examples=("rollback local suite", "updates rollback"),
         ),
         SkillSpec(
             id="pause_monitoring",
@@ -661,15 +687,15 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             id="dispatch_node_command",
             title="Dispatch Host-Signed Node Command",
             category="Fleet",
-            description="Send an allowlisted, Host-authenticated command (clam_scan, endpoint_check, suite_update, reapply_tier) to a paired node.",
+            description="Send an allowlisted, Host-authenticated command (clam_scan, endpoint_check, suite_update, suite_rollback, sniper_probe, reapply_tier) to a paired node.",
             role="host",
             risk="privileged",
             requires_root=True,
             params_schema={
                 "node_id": "Paired node ID or '*' for all nodes",
-                "cmd": "One of: clam_scan, endpoint_check, suite_update, reapply_tier",
+                "cmd": "One of: clam_scan, endpoint_check, suite_update, suite_rollback, sniper_probe, reapply_tier",
             },
-            examples=("push suite_update to all nodes",),
+            examples=("push suite_update to all nodes", "push suite_rollback to laptop-tier0-sandbox"),
         ),
         SkillSpec(
             id="c2_set_posture",
@@ -923,6 +949,8 @@ class SkillExecutor:
             argv = ["unity-hive-bus", "node-suggestions", nid]
         elif spec.id == "updater_status":
             argv = ["unity-hive-bus", "updater-status"]
+        elif spec.id == "rollback_status":
+            argv = ["unity-internal", "rollback-status"]
         elif spec.id == "doctor_check":
             argv = ["unity-internal", "doctor-check"]
         elif spec.id == "sentinel_status":
@@ -1008,7 +1036,9 @@ class SkillExecutor:
                     *units_to_restart,
                 ]
         elif spec.id == "pull_suite_updates":
-            argv = ["pkexec", "/usr/bin/python3", "/opt/sentinel-healer/updater/suite_updater.py", "--check-now"]
+            argv = ["pkexec", "/usr/bin/python3", _resolve_script_path("updater/suite_updater.py"), "--check-now"]
+        elif spec.id == "rollback_suite_updates":
+            argv = ["pkexec", "/usr/bin/python3", _resolve_script_path("updater/suite_updater.py"), "--rollback"]
         elif spec.id == "pause_monitoring":
             units = (
                 "sentinel-healer.service,fritnet-host-hive.service,ollama.service"
@@ -1851,6 +1881,13 @@ class SkillExecutor:
                 },
                 indent=2,
             )
+        if action == "rollback-status":
+            try:
+                from updater.suite_updater import read_rollback_status
+
+                return json.dumps(read_rollback_status(), indent=2)
+            except Exception as exc:
+                return json.dumps({"rollback_available": False, "error": str(exc)}, indent=2)
         return json.dumps({"ok": False, "error": f"Unknown internal readonly action: {action}"})
 
     def _simulate_sandbox_mutation(self, spec: SkillSpec, argv: List[str], params: Dict[str, Any]) -> str:
@@ -1885,6 +1922,16 @@ class SkillExecutor:
         if spec.id == "revoke_hive_node" and self.hive_bus is not None:
             return json.dumps(
                 {"sandbox": True, "revoked": self.hive_bus.revoke_sandbox_node(params["node_id"])},
+                indent=2,
+            )
+        if spec.id == "rollback_suite_updates":
+            return json.dumps(
+                {
+                    "sandbox": True,
+                    "skill": "rollback_suite_updates",
+                    "status": "rolled_back",
+                    "health_gate": {"healthy": True},
+                },
                 indent=2,
             )
         if spec.id == "bashcraft_exec":

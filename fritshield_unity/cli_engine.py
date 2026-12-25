@@ -264,6 +264,31 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
         "commands": ["vitals", "top", "logs 15", "ui build live system monitor"],
         "skills": ["system_health", "disk_usage", "service_status"],
     },
+    "sniper": {
+        "title": "Remote Sniper AI Command Planner & Governed Execution",
+        "summary": "Schema-strict remote AI planning (fritshield-sniper) over Ed25519 Hive C2 / delegated tasks with BashCraft SSH fallback.",
+        "details": (
+            "FritShield Sniper enforces precision over chatter: instructions are compiled into canonical\n"
+            "`fritshield_sniper_v1` JSON plans restricted to allowlisted workstation operations, with safe\n"
+            "abstention (`operation='abstain'`) on unsafe or out-of-scope requests. Transport prioritizes\n"
+            "Ed25519-signed Hive C2 and HMAC-authenticated Hive delegated tasks first (working on 100% of\n"
+            "paired nodes without SSH), falling back to BashCraft key-only LAN SSH for systemd recovery."
+        ),
+        "commands": ["sniper status", "sniper ops", "sniper plan * probe", "sniper exec * probe", "sniper history", "ui preset sniper_ops"],
+        "skills": ["dispatch_node_command", "c2_set_posture", "c2_attest_node"],
+    },
+    "rollback": {
+        "title": "Remote & Local Node Updates, Health Gate & Ed25519 Rollback",
+        "summary": "Pre-upgrade Last-Known-Good .deb/git snapshot caching, post-update health gate, auto self-rollback, and 1-click remote rollback.",
+        "details": (
+            "Before upgrading any `.deb` or git checkout, `suite_updater.py` captures a Last-Known-Good (LKG)\n"
+            "snapshot in `/var/cache/fritshield-rollback/`. After installing, it runs `run_post_update_health_gate()`\n"
+            "(module import sanity + systemd service continuity). If unhealthy, the node automatically self-rolls\n"
+            "back on the spot. Operators can also trigger Ed25519-signed remote rollbacks anytime via `node rollback <node|*>`."
+        ),
+        "commands": ["node list", "node probe *", "node update *", "node rollback *", "updates rollback-status", "ui preset fleet_updates_rollback"],
+        "skills": ["rollback_status", "rollback_suite_updates", "dispatch_node_command"],
+    },
 }
 
 
@@ -330,6 +355,26 @@ ADMIN_RUNBOOKS: Dict[str, Dict[str, Any]] = {
             {"title": "2. Verify SHA-256 Forensic Ledger", "command": "audit verify", "skill_id": "verify_ledger", "params": {}},
         ],
     },
+    "sniper-triage": {
+        "title": "Remote Sniper AI Fleet Probe & Triage",
+        "role": "host",
+        "description": "Verify Sniper profile, run read-only deep telemetry & rollback probes across paired nodes, and attest integrity.",
+        "steps": [
+            {"title": "1. Inspect Sniper AI Profile & Operations", "command": "sniper status", "skill_id": "hive_fleet_status", "params": {}},
+            {"title": "2. Dispatch Sniper Telemetry Probe to Fleet", "command": "sniper exec * probe", "skill_id": "dispatch_node_command", "params": {"node_id": "*", "cmd": "sniper_probe"}},
+            {"title": "3. Cryptographically Attest All Nodes", "command": "c2 attest *", "skill_id": "c2_attest_node", "params": {"node_id": "*"}},
+        ],
+    },
+    "fleet-update-rollback": {
+        "title": "Governed Fleet Node Update, Health Gate & Rollback Drill",
+        "role": "host",
+        "description": "Audit fleet versions & LKG snapshots, dispatch verified pull-only updates, and keep Ed25519 rollback ready.",
+        "steps": [
+            {"title": "1. Inspect Node Versions & LKG Snapshots", "command": "node list", "skill_id": "hive_fleet_status", "params": {}},
+            {"title": "2. Probe Live Node Health Gates", "command": "node probe *", "skill_id": "dispatch_node_command", "params": {"node_id": "*", "cmd": "sniper_probe"}},
+            {"title": "3. Pull Verified Update on Fleet", "command": "node update *", "skill_id": "dispatch_node_command", "params": {"node_id": "*", "cmd": "suite_update"}},
+        ],
+    },
 }
 
 
@@ -375,9 +420,11 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "fleet": {"category": "Fleet", "synopsis": "fleet <status|query <node>|revoke <node>|message <node> <text>|dispatch <node|*> <cmd>>", "desc": "Inspect fleet, query nodes, revoke node tokens, relay hub messages, or dispatch signed commands."},
     "pair": {"category": "Fleet", "synopsis": "pair <generate|discover|redeem <FRIT-...>>", "desc": "Issue Host pairing keys or enroll a Node with Ed25519 pinning."},
     "c2": {"category": "Fleet C2", "synopsis": "c2 <attest|posture <LEVEL>|rotate|purge> [node|*]", "desc": "Issue Host Ed25519-signed C2 directives to paired workstations."},
+    "sniper": {"category": "Sniper AI", "synopsis": "sniper <status|profile|ops|plan <node|*> <cmd>|exec <node|*> <cmd>|confirm <id>|history>", "desc": "Precision Remote Sniper AI planner & governed execution across paired nodes."},
+    "node": {"category": "Fleet Lifecycle", "synopsis": "node <list|status [node]|probe <node|*>|update <node|*>|rollback <node|*>|confirm <id>>", "desc": "Inspect node versions/LKG snapshots and trigger verified remote updates or Ed25519 rollbacks."},
     "remote": {"category": "Fleet C2", "synopsis": "remote <node|*> <command or plain English>", "desc": "Send a governed CLI command or plain-English instruction to any paired node (or * for all)."},
     "bashcraft": {"category": "IT Carrier", "synopsis": "bashcraft <list|run <tool_id>|tunnel <node>|remote <node> [user] [--ttl N] [--cmd ...]|suggest <node>|sessions|revoke <id>>", "desc": "List/run governed BashCraft tools, get AI next steps, or open a specialized pop-up CMD remote admin tunnel to a paired node."},
-    "updates": {"category": "Updates", "synopsis": "updates <status|pull>", "desc": "Check pull-only auto-updater status or trigger immediate pull."},
+    "updates": {"category": "Updates", "synopsis": "updates <status|pull|rollback-status|rollback>", "desc": "Check pull-only auto-updater/LKG snapshot status, pull updates, or rollback local suite."},
     "audit": {"category": "Forensics", "synopsis": "audit <verify|tail [n]|search <term>>", "desc": "Cryptographically verify, tail, or search the SHA-256 forensic ledger."},
     "pipeline": {"category": "Deployment", "synopsis": "pipeline <status|next|run-all|reset>", "desc": "Inspect or advance the self-ordering Host/Node setup pipeline."},
     "ui": {"category": "GenUI", "synopsis": "ui <status|presets|preset <name>|build <prompt>|refine <change>|undo|redo|save <name>|load <id>|saved|export>", "desc": "Synthesize, refine, undo/redo, save, or export custom GenUI workspaces right from CLI."},
@@ -503,7 +550,7 @@ class UnityCLIEngine:
             "genui_primitives": sorted(ALLOWED_COMPONENT_KINDS),
         }
 
-    def execute(self, raw_line: str) -> Dict[str, Any]:
+    def execute(self, raw_line: str, *, confirm_id: Optional[str] = None) -> Dict[str, Any]:
         line = str(raw_line or "").strip()
         if not line:
             return {
@@ -569,7 +616,7 @@ class UnityCLIEngine:
         args = tokens[1:]
 
         try:
-            res = self._dispatch_command(cmd, args, raw_line=line)
+            res = self._dispatch_command(cmd, args, raw_line=line, confirm_id=confirm_id)
         except (SkillSecurityError, ValueError) as exc:
             res = {
                 "ok": False,
@@ -777,6 +824,10 @@ class UnityCLIEngine:
         action: Optional[str] = None
         if clow in ("clam_scan", "scan", "malware scan") or "clam" in clow or "malware scan" in clow or "virus scan" in clow:
             action = "clam_scan"
+        elif clow in ("sniper_probe", "sniper probe", "probe", "rollback status", "rollback-status"):
+            action = "sniper_probe"
+        elif clow in ("suite_rollback", "rollback", "roll back", "revert", "downgrade") or "rollback" in clow or "roll back" in clow:
+            action = "suite_rollback"
         elif clow in ("endpoint_check", "check", "doctor", "health", "status") or "endpoint check" in clow or "health check" in clow:
             action = "endpoint_check"
         elif clow in ("suite_update", "update", "updates pull") or "update suite" in clow or "pull update" in clow:
@@ -794,7 +845,14 @@ class UnityCLIEngine:
 
         if action is not None:
             # Enforce explicit confirmation for mutating/destructive C2 directives even in standalone/sandbox mode
-            needs_local_confirm = action in ("suite_update", "lockdown", "posture_containment", "posture_elevated", "posture_normal")
+            needs_local_confirm = action in (
+                "suite_update",
+                "suite_rollback",
+                "lockdown",
+                "posture_containment",
+                "posture_elevated",
+                "posture_normal",
+            )
             rem_confirms = getattr(self, "_remote_confirms", {})
             self._remote_confirms = rem_confirms
             now_ts = time.time()
@@ -929,7 +987,14 @@ class UnityCLIEngine:
             res_dict["suggested_actions"] = sugs
         return res_dict
 
-    def _dispatch_command(self, cmd: str, args: List[str], *, raw_line: str) -> Dict[str, Any]:
+    def _dispatch_command(
+        self,
+        cmd: str,
+        args: List[str],
+        *,
+        raw_line: str,
+        confirm_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         role = self.rt.executor.role
 
         if cmd in ("help", "?"):
@@ -1058,6 +1123,8 @@ class UnityCLIEngine:
             mapping = {
                 "state": {k: st[k] for k in ("version", "role", "package_name", "sandbox_mode", "pull_only_boundary", "ai_engine", "audit_verify")},
                 "fleet": st["fleet"],
+                "rollbacks": st["fleet"].get("rollbacks", []),
+                "sniper": st.get("sniper", {}),
                 "skills": st["skills"],
                 "approvals": st["approvals"],
                 "pipeline": st["pipeline"],
@@ -1515,10 +1582,129 @@ class UnityCLIEngine:
                     return {"ok": False, "reply": f"Failed to revoke session: {exc}", "output": ""}
             return {"ok": False, "reply": "Usage: bashcraft <list|run <tool_id>|tunnel <node>|send <node> <local> [remote]|remote <node>|sessions|revoke <id>>", "output": ""}
 
+        if cmd == "sniper":
+            if role != "host":
+                return {"ok": False, "reply": "Remote Sniper Fleet Coordinator is a Host-only capability.", "output": ""}
+            sub = args[0].lower() if args else "status"
+            models = (self.rt.ai_router.list_available_ollama_models() or {}).get("installed_models") or []
+            if sub in ("status", "profile"):
+                prof = self.rt.sniper.profile_status(models)
+                return {
+                    "ok": True,
+                    "intent": "sniper_status",
+                    "reply": f"Sniper active profile: {prof['active_profile']} ({prof['execution_count']} recorded execution(s)).",
+                    "output": json.dumps(prof, indent=2),
+                    "suggested_commands": ["sniper ops", "sniper plan * probe", "sniper exec * probe", "ui preset sniper_ops"],
+                }
+            if sub in ("ops", "operations", "list"):
+                from .sniper_engine import SNIPER_OPERATION_SPECS
+
+                lines = ["Allowlisted Remote Sniper Operations (`fritshield_sniper_v1`):"]
+                for op_id, sp in SNIPER_OPERATION_SPECS.items():
+                    gate = "APPROVAL" if sp["requires_approval"] else "AUTO-RO "
+                    lines.append(f"  {op_id:24} [{sp['risk_tier']:10} | {gate} | {sp['transport']:18}] {sp['title']}")
+                return {"ok": True, "intent": "sniper_ops", "reply": f"{len(SNIPER_OPERATION_SPECS)} Sniper operations registered.", "output": "\n".join(lines)}
+            if sub == "history":
+                lim = int(args[1]) if len(args) >= 2 and args[1].isdigit() else 12
+                execs = self.rt.sniper.list_executions(lim)
+                return {
+                    "ok": True,
+                    "intent": "sniper_history",
+                    "reply": f"Showing {len(execs)} recent Sniper execution(s).",
+                    "output": json.dumps(execs, indent=2),
+                }
+            if sub == "confirm" and len(args) >= 2:
+                return self.rt.sniper.execute("confirm", target_node="*", confirm_id=args[1], use_llm=bool(self.rt.ai_router.use_ollama))
+            if sub == "plan":
+                if len(args) < 3:
+                    return {"ok": False, "reply": "Usage: sniper plan <node_id|*> <instruction>", "output": ""}
+                plan_obj = self.rt.sniper.execute(
+                    " ".join(args[2:]),
+                    target_node=args[1],
+                    use_llm=bool(self.rt.ai_router.use_ollama),
+                    dry_run=True,
+                )
+                return plan_obj
+            if sub == "probe":
+                tnode = args[1] if len(args) >= 2 else "*"
+                return self.rt.sniper.execute("sniper_telemetry_probe", target_node=tnode, confirm_id=confirm_id, use_llm=False)
+            if sub in ("exec", "run"):
+                if len(args) < 3:
+                    return {"ok": False, "reply": "Usage: sniper exec <node_id|*> <instruction>", "output": ""}
+                return self.rt.sniper.execute(
+                    " ".join(args[2:]),
+                    target_node=args[1],
+                    confirm_id=confirm_id,
+                    use_llm=bool(self.rt.ai_router.use_ollama),
+                )
+            # Convenience shorthand: `sniper <node_id|*> <instruction...>`
+            if len(args) >= 2:
+                return self.rt.sniper.execute(
+                    " ".join(args[1:]),
+                    target_node=args[0],
+                    confirm_id=confirm_id,
+                    use_llm=bool(self.rt.ai_router.use_ollama),
+                )
+            return {
+                "ok": False,
+                "reply": "Usage: sniper <status|profile|ops|plan <node|*> <cmd>|exec <node|*> <cmd>|confirm <id>|history>",
+                "output": "",
+            }
+
+        if cmd == "node":
+            if role != "host":
+                return {"ok": False, "reply": "Fleet `node` lifecycle management is a Host-only capability. Use `updates` on workstations.", "output": ""}
+            sub = args[0].lower() if args else "list"
+            snap = self.rt.hive_bus.get_fleet_snapshot()
+            nodes = [n for n in (snap.get("nodes") or []) if n.get("kind", "node") == "node"]
+            if sub in ("list", "ls", "rollbacks"):
+                lines = [f"Paired Workstation Nodes ({len(nodes)}):"]
+                for n in nodes:
+                    lkg = n.get("previous_version") or ("ready" if n.get("rollback_available") else "none")
+                    lines.append(
+                        f"  - {n['node_id']:28} ver={str(n.get('version') or '?'):10} LKG={str(lkg):10} "
+                        f"gate={str(n.get('health_gate_status') or 'untested'):11} posture={n.get('posture', 'NORMAL')}"
+                    )
+                if not nodes:
+                    lines.append("  (no paired workstations)")
+                return {
+                    "ok": True,
+                    "intent": "node_list",
+                    "reply": f"{len(nodes)} paired workstation node(s).",
+                    "output": "\n".join(lines),
+                    "suggested_commands": ["node probe *", "node update *", "ui preset fleet_updates_rollback"],
+                }
+            if sub == "status":
+                if len(args) >= 2:
+                    q = self.rt.hive_bus.query_node(args[1])
+                    return {
+                        "ok": bool(q.get("ok")),
+                        "intent": "node_status",
+                        "reply": f"Status for `{args[1]}`." if q.get("ok") else str(q.get("error")),
+                        "output": json.dumps(q, indent=2),
+                    }
+                return {"ok": True, "intent": "node_rollbacks", "reply": "Fleet rollback & version matrix.", "output": json.dumps(snap.get("rollbacks", []), indent=2)}
+            if sub in ("probe", "health-gate", "check"):
+                tnode = args[1] if len(args) >= 2 else "*"
+                return self.rt.sniper.execute("sniper_telemetry_probe", target_node=tnode, confirm_id=confirm_id, use_llm=False)
+            if sub in ("update", "upgrade"):
+                tnode = args[1] if len(args) >= 2 else "*"
+                return self.rt.sniper.execute("node_update", target_node=tnode, confirm_id=confirm_id, use_llm=False)
+            if sub in ("rollback", "revert"):
+                tnode = args[1] if len(args) >= 2 else "*"
+                return self.rt.sniper.execute("node_rollback", target_node=tnode, confirm_id=confirm_id, use_llm=False)
+            if sub == "confirm" and len(args) >= 2:
+                return self.rt.sniper.execute("confirm", target_node="*", confirm_id=args[1], use_llm=False)
+            return {
+                "ok": False,
+                "reply": "Usage: node <list|status [node]|probe [node|*]|update [node|*]|rollback [node|*]|confirm <id>>",
+                "output": "",
+            }
+
         if cmd == "remote":
             if len(args) < 2:
                 return {"ok": False, "reply": "Usage: remote <node_id|*> <command or plain English>", "output": ""}
-            return self.execute_remote(args[0], " ".join(args[1:]))
+            return self.execute_remote(args[0], " ".join(args[1:]), confirm_id=confirm_id)
 
         if cmd == "c2":
             if not args:
@@ -1548,6 +1734,10 @@ class UnityCLIEngine:
             sub = args[0].lower() if args else "status"
             if sub == "pull":
                 return self._run_skill_for_cli("pull_suite_updates", {}, raw_line=raw_line)
+            if sub in ("rollback-status", "lkg"):
+                return self._run_skill_for_cli("rollback_status", {}, raw_line=raw_line)
+            if sub == "rollback":
+                return self._run_skill_for_cli("rollback_suite_updates", {}, raw_line=raw_line)
             return self._run_skill_for_cli("updater_status", {}, raw_line=raw_line)
 
         if cmd == "audit":
@@ -1981,7 +2171,7 @@ class UnityCLIEngine:
 
         # 2. Subcommand & dynamic runtime value completion
         sub_map: Dict[str, List[Tuple[str, str]]] = {
-            "inspect": [(k, f"Inspect {k}") for k in ("state", "telemetry", "journal", "advice", "fleet", "skills", "approvals", "pipeline", "blueprint", "audit", "ai", "services", "env")],
+            "inspect": [(k, f"Inspect {k}") for k in ("state", "telemetry", "journal", "advice", "fleet", "rollbacks", "sniper", "skills", "approvals", "pipeline", "blueprint", "audit", "ai", "services", "env")],
             "logs": [(u, f"Tail journald for {u}") for u in (ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE)],
             "journal": [(u, f"Tail journald for {u}") for u in (ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE)],
             "doctor": [("check", "Non-destructive health check"), ("fix", "Auto-fix all (Host pkexec)")],
@@ -1991,10 +2181,12 @@ class UnityCLIEngine:
             "webshield": [("scan", "Scan configured SFTP webroots"), ("baseline", "Accept clean SHA-256 baseline")],
             "ai": [("status", "Show AI engine config"), ("engine", "Switch active AI engine"), ("gaps", "Inspect knowledge gaps"), ("drills", "Run 24 Gemma drills"), ("rebuild", "Rebuild Gemma Modelfiles"), ("escalate-gaps", "Escalate gaps to Cloud")],
             "fleet": [("status", "Show Host Hive fleet snapshot"), ("query", "Query specific paired node"), ("revoke", "Revoke paired node token & evict"), ("message", "Relay message via Host Hub"), ("dispatch", "Dispatch signed node command")],
+            "sniper": [("status", "Show Sniper AI profile & status"), ("ops", "List allowlisted Sniper operations"), ("plan", "Dry-run Sniper schema plan & diff"), ("exec", "Execute governed Remote Sniper command"), ("probe", "Read-only Sniper telemetry & rollback probe"), ("history", "Show recent Sniper execution timeline"), ("confirm", "Confirm pending Sniper operation")],
+            "node": [("list", "List paired nodes, versions & LKG snapshots"), ("status", "Inspect single node or rollback matrix"), ("probe", "Probe node health & rollback status"), ("update", "Snapshot LKG + pull verified update + health gate"), ("rollback", "Ed25519-signed rollback to cached LKG snapshot"), ("confirm", "Confirm pending node update/rollback")],
             "bashcraft": [("list", "List governed BashCraft diagnostic tools"), ("run", "Run a governed BashCraft diagnostic tool"), ("tunnel", "Open specialized pop-up CMD remote tunnel to a node"), ("send", "Send local Host file/folder to a node (Host -> Node ONLY)"), ("remote", "Open remote tunnel or run one-shot SSH recovery command"), ("suggest", "AI-suggested next steps for a paired node"), ("sessions", "List active BashCraft remote tunnel leases"), ("revoke", "Revoke & close an active remote tunnel session")],
             "pair": [("generate", "Issue Host 10m pairing key"), ("discover", "Auto-discover Host on LAN"), ("redeem", "Redeem FRIT-XXXX-XXXX-XXXX key")],
             "c2": [("attest", "Ed25519 integrity attestation"), ("posture", "Enforce NORMAL|ELEVATED|CONTAINMENT"), ("rotate", "Rotate node credentials"), ("purge", "Purge node local AI context")],
-            "updates": [("status", "Auto-updater status"), ("pull", "Trigger pull-only update check")],
+            "updates": [("status", "Auto-updater status"), ("pull", "Trigger pull-only update check"), ("rollback-status", "Inspect cached LKG snapshot & health gate"), ("rollback", "Rollback local suite to LKG snapshot")],
             "audit": [("verify", "Verify SHA-256 hash chain"), ("tail", "Show latest ledger entries"), ("search", "Search audit ledger")],
             "pipeline": [("status", "Pipeline progress"), ("next", "Run next setup stage"), ("run-all", "Run all remaining stages"), ("reset", "Reset sandbox pipeline")],
             "ui": [("status", "Show active workspace"), ("presets", "List built-in presets"), ("preset", "Switch to preset"), ("build", "Synthesize custom GenUI workspace"), ("refine", "Modify current layout"), ("undo", "Undo layout"), ("redo", "Redo layout"), ("save", "Save custom workspace"), ("load", "Load saved workspace"), ("saved", "List saved workspaces"), ("export", "Export Blueprint JSON")],
@@ -2052,12 +2244,25 @@ class UnityCLIEngine:
                 for p in ALLOWED_POSTURES:
                     if p.lower().startswith(cur_low):
                         add(p, "Fleet security posture", "posture")
-            elif (cmd == "c2" and sub in ("attest", "rotate", "purge")) or (cmd == "c2" and sub == "posture" and arg_idx == 2) or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1) or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest", "send") and arg_idx == 1):
-                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest", "send"):
+            elif (
+                (cmd == "c2" and sub in ("attest", "rotate", "purge"))
+                or (cmd == "c2" and sub == "posture" and arg_idx == 2)
+                or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1)
+                or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest", "send") and arg_idx == 1)
+                or (cmd == "sniper" and sub in ("plan", "exec", "run", "probe") and arg_idx == 1)
+                or (cmd == "node" and sub in ("status", "probe", "update", "rollback") and arg_idx == 1)
+            ):
+                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest", "send", "status"):
                     add("*", "All paired nodes (BROADCAST)", "node")
                 for nid in nodes:
                     if nid.lower().startswith(cur_low):
                         add(nid, "Paired workstation", "node")
+            elif cmd == "sniper" and sub in ("plan", "exec", "run") and arg_idx == 2:
+                from .sniper_engine import SNIPER_OPERATION_SPECS
+
+                for op_id, sp in SNIPER_OPERATION_SPECS.items():
+                    if op_id != "abstain" and op_id.startswith(cur_low):
+                        add(op_id, sp["title"], "sniper")
             elif cmd == "bashcraft" and sub == "run" and arg_idx == 1:
                 try:
                     from sentinel_modules.bashcraft import list_bashcraft_tools

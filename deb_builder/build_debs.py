@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PKG_VERSION = "0.4.2"
+PKG_VERSION = "0.4.3"
 ARCH = "amd64"
 
 FORBIDDEN_PACKAGE_PATTERNS = (

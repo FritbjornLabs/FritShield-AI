@@ -53,6 +53,7 @@ from .skillset import (
     SkillSecurityError,
     UnityAuditLedger,
 )
+from .sniper_engine import ALLOWED_SNIPER_OPERATIONS, SNIPER_OPERATION_SPECS, SniperEngine
 
 ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -178,6 +179,12 @@ class UnityRuntime:
         )
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
+        self.sniper = SniperEngine(
+            hive_bus=self.hive_bus,
+            executor=self.executor,
+            audit=self.audit,
+            ollama_url=self.ai_router.ollama_url,
+        )
         self.cli_engine = UnityCLIEngine(self)
         self.ai_router.remote_executor = self.cli_engine.execute_remote
         self.stage_transcript: List[Dict[str, Any]] = [
@@ -307,6 +314,17 @@ class UnityRuntime:
                 "allowed_scan_roots": list(ALLOWED_SCAN_ROOTS),
                 "allowed_postures": list(ALLOWED_POSTURES),
                 "allowed_c2_actions": list(ALLOWED_NODE_C2_ACTIONS),
+                "sniper": {
+                    "profile": self.sniper.profile_status(
+                        (self.ai_router.list_available_ollama_models() or {}).get("installed_models") or []
+                    ),
+                    "operations": [
+                        {"id": op_id, "title": spec["title"], "risk_tier": spec["risk_tier"], "transport": spec["transport"]}
+                        for op_id, spec in SNIPER_OPERATION_SPECS.items()
+                        if op_id != "abstain"
+                    ],
+                    "executions": self.sniper.list_executions(25),
+                },
                 "cli_prompt": self.cli_engine.prompt_label(),
                 "cli_history": list(self.cli_engine.history[-30:]),
                 "telemetry": self.telemetry.get_snapshot(),
@@ -659,6 +677,17 @@ def create_unity_server(
             if path == "/api/v1/ai/models":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.ai_router.list_available_ollama_models()})
                 return
+            if path == "/api/v1/sniper/status":
+                models = (rt.ai_router.list_available_ollama_models() or {}).get("installed_models") or []
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "profile": rt.sniper.profile_status(models),
+                        "executions": rt.sniper.list_executions(25),
+                    },
+                )
+                return
             if path == "/api/v1/chat/room":
                 qs = parse_qs(urlparse(self.path).query)
                 room = (qs.get("room") or ["fleet"])[0]
@@ -760,11 +789,55 @@ def create_unity_server(
                     self._send_json(HTTPStatus.OK if (res.get("ok") or res.get("confirm_required")) else HTTPStatus.BAD_REQUEST, res)
                     return
 
+                if path == "/api/v1/sniper/plan":
+                    instruction = str(body.get("instruction") or body.get("prompt") or "")
+                    target_node = str(body.get("target_node") or "*").strip()
+                    use_llm = bool(body.get("use_llm", bool(rt.ai_router.use_ollama)))
+                    res = rt.sniper.plan(
+                        instruction,
+                        target_node=target_node,
+                        use_llm=use_llm,
+                        ollama_model=body.get("model"),
+                    )
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    return
+
+                if path == "/api/v1/sniper/exec":
+                    instruction = str(body.get("instruction") or body.get("prompt") or "")
+                    target_node = str(body.get("target_node") or "*").strip()
+                    use_llm = bool(body.get("use_llm", bool(rt.ai_router.use_ollama)))
+                    res = rt.sniper.execute(
+                        instruction,
+                        target_node=target_node,
+                        confirm_id=body.get("confirm_id"),
+                        use_llm=use_llm,
+                        ollama_model=body.get("model"),
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    rt.record_stage_entry(user_input=f"[sniper:{target_node}] {instruction}", res=res)
+                    http_ok = bool(res.get("ok") or res.get("confirm_required") or res.get("intent") == "approval_required")
+                    self._send_json(HTTPStatus.OK if http_ok else HTTPStatus.BAD_REQUEST, res)
+                    return
+
                 # --- Program-Aware CLI Dropdown APIs ---
                 if path == "/api/v1/cli/exec":
                     cmd_line = str(body.get("command") or "")
                     target_node = str(body.get("target_node") or "local").strip()
-                    if target_node and target_node != "local":
+                    first_tok = (cmd_line.strip().lstrip("/").split() or [""])[0].lower()
+                    is_hub_routed_cmd = first_tok in (
+                        "sniper",
+                        "node",
+                        "remote",
+                        "fleet",
+                        "c2",
+                        "bashcraft",
+                        "ui",
+                        "approve",
+                        "reject",
+                        "approvals",
+                        "runbook",
+                    )
+                    if target_node and target_node != "local" and not is_hub_routed_cmd:
                         res = rt.cli_engine.execute_remote(
                             target_node,
                             cmd_line,
@@ -774,7 +847,7 @@ def create_unity_server(
                             rt.record_stage_entry(user_input=f"[{target_node}]$ {cmd_line}", res=res)
                         self._send_json(HTTPStatus.OK, res)
                         return
-                    res = rt.cli_engine.execute(cmd_line)
+                    res = rt.cli_engine.execute(cmd_line, confirm_id=body.get("confirm_id"))
                     if cmd_line.strip() and res.get("intent") != "clear_cli":
                         rt.record_stage_entry(user_input=f"$ {cmd_line}", res=res)
                     self._send_json(HTTPStatus.OK, res)

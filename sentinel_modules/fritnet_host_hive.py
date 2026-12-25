@@ -1857,6 +1857,18 @@ class FritnetHostHive:
             conn.commit()
             return int(cur.lastrowid or 0)
 
+    def build_signed_rollback_task_payload(
+        self,
+        target_node_id: str,
+        *,
+        reason: str = "operator_rollback",
+    ) -> Dict[str, Any]:
+        """Signs a `node_rollback_authorization` envelope using the Host Ed25519 C2 key."""
+        signer = self._get_c2_signer(required=True)
+        norm_target = "BROADCAST" if target_node_id in ("*", "all", "BROADCAST") else sanitize_node_id(target_node_id)
+        auth = signer.sign_node_rollback_authorization(target_node_id=norm_target, reason=reason)
+        return {"rollback_authorization": auth}
+
     def drain_local_commands(self, db_path: str) -> int:
         """Drains pending allowlisted Host-to-Workstation commands from `db_path`."""
         # Reconcile any token files removed externally (e.g., via `fritnet_hive.py revoke-node`)
@@ -1894,7 +1906,10 @@ class FritnetHostHive:
                         payload = {}
                     targets = list(self.nodes.keys()) if target in ("*", "all", "") else [sanitize_node_id(target)]
                     for nid in targets:
-                        self.enqueue_task(ttype, payload, priority=1, max_runtime_sec=60, assigned_to=nid)
+                        eff_payload = dict(payload) if isinstance(payload, dict) else {}
+                        if ttype == "suite_rollback" and "rollback_authorization" not in eff_payload:
+                            eff_payload.update(self.build_signed_rollback_task_payload(nid, reason="local_cli_push"))
+                        self.enqueue_task(ttype, eff_payload, priority=1, max_runtime_sec=300 if ttype in ("suite_update", "suite_rollback") else 60, assigned_to=nid)
                         self._record_ledger(
                             "hive_command_pushed",
                             "info",
@@ -2987,6 +3002,17 @@ class FritnetHostHive:
                     for b in self.rule_broadcasts[-10:]
                 ],
                 "delegation_queue": task_counts,
+                "recent_tasks": [
+                    {
+                        "task_id": t.get("task_id"),
+                        "task_type": t.get("task_type"),
+                        "assigned_to": t.get("assigned_to"),
+                        "status": t.get("status"),
+                        "timestamp": t.get("timestamp"),
+                        "result": t.get("result") if isinstance(t.get("result"), dict) else None,
+                    }
+                    for t in list(self.tasks.values())[-15:]
+                ],
                 "c2_directives": {
                     "counts": c2_counts,
                     "recent_acks": self.c2_acks[-10:],

@@ -337,6 +337,12 @@ if command -v ollama >/dev/null 2>&1 && [ -d /opt/sentinel-healer/ollama ]; then
     if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e2b"; then
         echo "Updating Ollama distribution profile: gemma4-fast..."
         ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast >/dev/null 2>&1 || echo "Note: Could not rebuild gemma4-fast (is ollama.service running?)."
+        echo "Updating Ollama distribution profile: fritshield-sniper..."
+        ollama create fritshield-sniper -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper (is ollama.service running?)."
+    fi
+    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "qwen2.5:1.5b"; then
+        echo "Updating Ollama distribution profile: fritshield-sniper-node..."
+        ollama create fritshield-sniper-node -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper-node >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper-node (is ollama.service running?)."
     fi
     if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e4b"; then
         echo "Updating Ollama distribution profile: gemma4-smart..."
