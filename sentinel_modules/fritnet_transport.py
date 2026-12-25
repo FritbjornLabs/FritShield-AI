@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import threading
@@ -345,6 +346,16 @@ class FritnetHiveServer:
                         return cand
                 return None
 
+            def _find_apt_keyring(self) -> Optional[Path]:
+                for cand in (
+                    Path("/etc/apt/keyrings/fritshield-archive-keyring.gpg"),
+                    Path("/etc/fritshield/fritshield-archive-keyring.gpg"),
+                    Path(__file__).resolve().parent.parent / "dist" / "apt" / "fritshield-archive-keyring.gpg",
+                ):
+                    if cand.is_file() and not cand.is_symlink():
+                        return cand
+                return None
+
             def _resolve_host_origin(self) -> str:
                 host_hdr = (self.headers.get("Host") or "").strip()
                 if re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host_hdr):
@@ -435,8 +446,18 @@ if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "{origin}/workstation/f
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$TMP_DEB"
 else
     echo "[1/2] Installing fritshield-unity-node from https://fritbjornlabs.com/apt..."
-    mkdir -p /etc/apt/sources.list.d
-    echo "deb [arch=amd64 trusted=yes] https://fritbjornlabs.com/apt stable main" > /etc/apt/sources.list.d/fritshield.list
+    KEYRING_PATH="/etc/apt/keyrings/fritshield-archive-keyring.gpg"
+    install -d -m 0755 /etc/apt/keyrings /etc/apt/sources.list.d
+    if [ ! -s "$KEYRING_PATH" ]; then
+        if ! curl -fsSL "{origin}/workstation/fritshield-archive-keyring.gpg" -o "$KEYRING_PATH" 2>/dev/null \\
+           && ! curl -fsSL "https://fritbjornlabs.com/apt/fritshield-archive-keyring.gpg" -o "$KEYRING_PATH"; then
+            rm -f "$KEYRING_PATH"
+            echo "[ERROR] Missing APT archive keyring $KEYRING_PATH." >&2
+            exit 1
+        fi
+        chmod 0644 "$KEYRING_PATH"
+    fi
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg] https://fritbjornlabs.com/apt stable main" > /etc/apt/sources.list.d/fritshield.list
     chmod 644 /etc/apt/sources.list.d/fritshield.list
     DEBIAN_FRONTEND=noninteractive apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y fritshield-unity-node
@@ -456,6 +477,20 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(raw)
+                    self.close_connection = True
+                    return
+                if req_path == "/workstation/fritshield-archive-keyring.gpg":
+                    kr_file = self._find_apt_keyring()
+                    if kr_file is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "apt_keyring_not_staged"})
+                        return
+                    data = kr_file.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/pgp-keys")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    self.wfile.write(data)
                     self.close_connection = True
                     return
                 if req_path == "/workstation/fritshield-unity-node.deb":
@@ -1000,6 +1035,52 @@ def run_client_sync_cycle(
         import sys
         print(f"[fritnet-client-ai] task poll/exec error: {exc}", file=sys.stderr, flush=True)
 
+    chat_turns_answered = 0
+    if client.token:
+        try:
+            since_seq = int(getattr(client, "_chat_last_seq", 0) or 0)
+            inbox_req = sign_hive_payload(
+                {
+                    "node_id": client.node_id,
+                    "timestamp": round(time.time(), 3),
+                    "nonce": secrets.token_hex(16),
+                    "since": since_seq,
+                },
+                client.token,
+            )
+            inbox_resp = _post_hive_json(f"{base}/hive/v1/chat/node_inbox", inbox_req, timeout=timeout)
+            if isinstance(inbox_resp, dict) and inbox_resp.get("ok"):
+                try:
+                    client._chat_last_seq = max(since_seq, int(inbox_resp.get("seq") or 0))
+                except (TypeError, ValueError):
+                    pass
+                for turn in inbox_resp.get("turns") or []:
+                    if not isinstance(turn, dict):
+                        continue
+                    room = str(turn.get("room") or "fleet")
+                    trigger = turn.get("trigger") if isinstance(turn.get("trigger"), dict) else {}
+                    in_reply_to = str(trigger.get("id") or "") or None
+                    reply_text = client.answer_fleet_chat_turn(turn, digest=digest)
+                    if not reply_text:
+                        continue
+                    post_req = sign_hive_payload(
+                        {
+                            "node_id": client.node_id,
+                            "timestamp": round(time.time(), 3),
+                            "nonce": secrets.token_hex(16),
+                            "room": room,
+                            "text": reply_text,
+                            "in_reply_to": in_reply_to,
+                        },
+                        client.token,
+                    )
+                    post_resp = _post_hive_json(f"{base}/hive/v1/chat/node_post", post_req, timeout=timeout)
+                    if isinstance(post_resp, dict) and post_resp.get("ok"):
+                        chat_turns_answered += 1
+        except Exception:
+            # Never fail the client telemetry/C2 sync cycle if optional chat endpoints are absent or unreachable.
+            pass
+
     return {
         "ok": bool(handshake_resp.get("ok")),
         "attestation_score": digest.get("attestation_score"),
@@ -1012,6 +1093,7 @@ def run_client_sync_cycle(
         "host_ai_advisory": verified_advisory,
         "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
+        "chat_turns_answered": chat_turns_answered,
         "posture": client.current_posture(),
         "c2_poll_ok": c2_poll_ok,
         "c2_directives_processed": c2_directives_processed,

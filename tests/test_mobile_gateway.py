@@ -305,18 +305,31 @@ class TestMobileGateway(unittest.TestCase):
         self.assertTrue(any(m["from"] == "laptop-mute" and "via Host AI" in m.get("text", "") for m in msgs))
 
     def test_chat_operator_approval_workflow(self):
-        dev = self._pair(device_id="phone-app-tester")
+        dev = self._pair(device_id="phone-app-tester", role="mobile_operator")
+        viewer = self._pair(device_id="phone-view-tester", role="mobile_viewer")
         self.hive.nodes["laptop-target"] = {"node_id": "laptop-target", "inference_mode": "deterministic_only"}
         # Request a destructive action via AI action handler to generate a confirmation
         res = self.gw._handle_ai_request_action("lockdown", "laptop-target", "Anomalous traffic spike")
         self.assertEqual(res["status"], "approval_required")
+        self.assertIn("command_preview", res)
         cid = res["confirm_id"]
 
-        # Operator denies first test confirm
-        deny_res = self.gw._check_chat_approval("admin", f"deny {cid}", "fleet")
-        self.assertIn("DENIED", deny_res)
+        # Unauthenticated / arbitrary sender cannot deny or pop pending confirmation
+        unauth_deny = self.gw._check_chat_approval("admin", f"deny {cid}", "fleet")
+        self.assertIsNone(unauth_deny)
+        self.assertIn(cid, self.gw._confirms)
 
-        # Generate a new confirm and approve it via chat post
+        # Read-only mobile_viewer cannot approve or deny via signed chat endpoint
+        st_v, body_v, _ = self._signed(viewer, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": f"deny {cid}"})
+        self.assertEqual((st_v, body_v["error"]), (403, "forbidden_role"))
+        self.assertIn(cid, self.gw._confirms)
+
+        # Cryptographically authenticated mobile_operator denies first test confirm
+        st_d, deny_post, _ = self._signed(dev, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": f"deny {cid}"})
+        self.assertEqual(st_d, 200)
+        self.assertTrue(deny_post["approval_executed"])
+
+        # Generate a new confirm and approve it via authenticated mobile_operator chat post
         res2 = self.gw._handle_ai_request_action("suite_update", "laptop-target", "Pull latest security patch")
         cid2 = res2["confirm_id"]
 
@@ -324,21 +337,238 @@ class TestMobileGateway(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(post_res["approval_executed"])
 
+    def test_viewer_ssh_key_rejected_and_read_only_ask_enforced(self):
+        from unittest import mock
+        from sentinel_modules.ssh_auth import install_authorized_ssh_key
+
+        test_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFP65U7FtkYiAeFkPs3CfYx0OlTdAk6Un/WjZ1gyncya viewer@phone"
+        # Library-level guard rejects mobile_viewer
+        ok_lib, msg_lib = install_authorized_ssh_key(test_key, role="mobile_viewer")
+        self.assertFalse(ok_lib)
+        self.assertIn("forbidden_role", msg_lib)
+
+        # Pairing endpoint rejects ssh_pubkey on mobile_viewer code without burning code or installing key
+        v_code = self.hive.create_pairing_code(ttl_sec=300, role="mobile_viewer")
+        v_dev = _Device("viewer-ssh", "Ed25519")
+        with mock.patch("sentinel_modules.ssh_auth.install_authorized_ssh_key") as m_ssh:
+            st, body, _ = self._req("POST", "/hive/v1/mobile/pair", {
+                "pair_code": v_code,
+                "device_id": "viewer-ssh",
+                "pubkey": v_dev.pubkey,
+                "alg": "Ed25519",
+                "ssh_pubkey": test_key,
+            })
+            self.assertEqual(st, 403, body)
+            self.assertEqual(body["error"], "forbidden_role")
+            m_ssh.assert_not_called()
+
+        # Pairing without ssh_pubkey succeeds as mobile_viewer using the same unburned code
+        st_ok, body_ok, _ = self._req("POST", "/hive/v1/mobile/pair", {
+            "pair_code": v_code,
+            "device_id": "viewer-ssh",
+            "pubkey": v_dev.pubkey,
+            "alg": "Ed25519",
+        })
+        self.assertEqual(st_ok, 200, body_ok)
+        self.assertEqual(body_ok["role"], "mobile_viewer")
+
+        # Inspect ctx passed to ask_fn for mobile_viewer vs mobile_operator
+        seen_ctxs = []
+
+        def inspect_ask(prompt, *, role_desc, ctx=None, history=None, emit=None, **_kw):
+            seen_ctxs.append(dict(ctx or {}))
+            if emit:
+                emit({"type": "delta", "text": "Read-only reply"})
+            return {"ok": True, "provider": "fake", "reply": "Read-only reply"}
+
+        self.gw.ask_fn = inspect_ask
+        op_dev = self._pair("op-ask-full", role="mobile_operator")
+
+        raw_v = json.dumps({"prompt": "scan all nodes"}).encode()
+        conn = http.client.HTTPSConnection("localhost", self.tls_port, context=self.cctx, timeout=10)
+        conn.request("POST", "/hive/v1/mobile/ask", body=raw_v, headers=v_dev.headers("POST", "/hive/v1/mobile/ask", raw_v))
+        v_lines = [json.loads(ln) for ln in conn.getresponse().read().decode().splitlines() if ln.strip()]
+        conn.close()
+        self.assertNotIn("request_action", seen_ctxs[0])
+        self.assertEqual(v_lines[-1]["suggested_actions"], [])
+
+        raw_o = json.dumps({"prompt": "scan all nodes"}).encode()
+        conn = http.client.HTTPSConnection("localhost", self.tls_port, context=self.cctx, timeout=10)
+        conn.request("POST", "/hive/v1/mobile/ask", body=raw_o, headers=op_dev.headers("POST", "/hive/v1/mobile/ask", raw_o))
+        o_lines = [json.loads(ln) for ln in conn.getresponse().read().decode().splitlines() if ln.strip()]
+        conn.close()
+        self.assertIn("request_action", seen_ctxs[1])
+        self.assertTrue(len(o_lines[-1]["suggested_actions"]) >= 1)
+
+    def test_bashcraft_exec_explicit_preview_no_reason_fallback_and_audit_log(self):
+        from unittest import mock
+
+        op = self._pair("op-cli", role="mobile_operator")
+        # Missing cmd is rejected
+        st_bad, b_bad, _ = self._signed(op, "POST", "/hive/v1/mobile/command", {"action": "bashcraft_exec", "target_node": "*"})
+        self.assertEqual(st_bad, 400, b_bad)
+
+        # Stage valid CLI command -> exact command_preview is visible before confirmation
+        st1, r1, _ = self._signed(
+            op,
+            "POST",
+            "/hive/v1/mobile/command",
+            {"action": "bashcraft_exec", "target_node": "*", "cmd": "systemctl status ssh.service"},
+        )
+        self.assertEqual(st1, 202, r1)
+        self.assertTrue(r1["confirm_required"])
+        self.assertIn("pkexec /bin/bash -c 'systemctl status ssh.service'", r1["command_preview"])
+
+        events_recorded = []
+        orig_rec = self.hive._record_ledger
+
+        def spy_ledger(ev_type, sev, code, desc, meta=None):
+            events_recorded.append((ev_type, code, desc, meta or {}))
+            return orig_rec(ev_type, sev, code, desc, meta)
+
+        self.hive._record_ledger = spy_ledger
+        with mock.patch("sentinel_modules.mobile_gateway.subprocess.run") as m_run:
+            m_run.return_value = mock.MagicMock(returncode=0, stdout="active (running)\n", stderr="")
+            st2, r2, _ = self._signed(
+                op,
+                "POST",
+                "/hive/v1/mobile/command",
+                {
+                    "action": "bashcraft_exec",
+                    "target_node": "*",
+                    "cmd": "systemctl status ssh.service",
+                    "confirm_id": r1["confirm_id"],
+                },
+            )
+            self.assertEqual(st2, 200, r2)
+            m_run.assert_called_once()
+            self.assertEqual(m_run.call_args.args[0], ["pkexec", "/bin/bash", "-c", "systemctl status ssh.service"])
+
+        self.assertTrue(
+            any(
+                ev == "mobile_action"
+                and meta.get("initiating_device") == "op-cli"
+                and meta.get("initiating_role") == "mobile_operator"
+                and meta.get("timestamp_utc")
+                and "systemctl status ssh.service" in str(meta.get("exact_command"))
+                for ev, _c, _d, meta in events_recorded
+            )
+        )
+
+        # Ensure _check_chat_approval NEVER falls back to pending['reason'] when 'cmd' is missing
+        self.gw._confirms["deadbeef1234"] = {
+            "device": "op-cli",
+            "initiator": "op-cli",
+            "initiator_role": "mobile_operator",
+            "action": "bashcraft_exec",
+            "target": "*",
+            "exp": time.time() + 60,
+            "reason": "echo SHOULD_NEVER_RUN",
+            "cmd": "",
+        }
+        with mock.patch("sentinel_modules.mobile_gateway.subprocess.run") as m_never:
+            note = self.gw._check_chat_approval(
+                "op-cli",
+                "approve deadbeef1234",
+                "fleet",
+                auth_rec=self.gw.devices.load("op-cli"),
+            )
+            self.assertIn("Refused to execute", note or "")
+            m_never.assert_not_called()
+
+    def test_node_sync_cycle_fleet_chat_responder_and_since_forwarding(self):
+        from sentinel_modules.fritnet_client_ai import FritnetClientAI
+        from sentinel_modules.fritnet_transport import run_client_sync_cycle
+
+        op = self._pair("op-chat-node", role="mobile_operator")
+        tok = self.hive.register_node("sniper-node-1")
+
+        # 1. Tier-1 node with local Ollama answers @sniper-node-1 during run_client_sync_cycle
+        ollama_calls = []
+
+        def fake_node_ollama(_url, payload, _timeout):
+            ollama_calls.append(payload)
+            if payload.get("format") == "json":
+                return {"message": {"content": json.dumps({"risk_level": "low", "summary": "healthy", "findings": []})}}
+            return {"message": {"content": "Sniper AI report: CPU 12%, all services active."}}
+
+        client = FritnetClientAI(
+            node_id="sniper-node-1",
+            token=tok,
+            tier_profile={"tier": 1, "ai_mode": "ollama", "model": "qwen2.5:0.5b", "num_ctx": 1024, "ollama_timeout_sec": 15},
+            runtime_tier_path="",
+            resource_reader=lambda: {"cpu_percent": 12.0, "ram_percent": 38.0, "mem_available_mb": 3200.0, "gpu_available": False},
+            network_reader=lambda: {
+                "interfaces": [{"ifname": "eth0", "operstate": "UP", "addr_count": 1}],
+                "dns_integrity": {"nameservers": ["127.0.0.53"], "has_resolver": True, "suspicious_dns": False},
+                "active_sockets_summary": {"listening": 1, "established": 1, "external_established": 0},
+            },
+            service_reader=lambda: {"ufw.service": "active", "auditd.service": "active"},
+            ollama_requester=fake_node_ollama,
+        )
+
+        # Initial sync registers sniper-node-1 on Host Hive
+        sync0 = run_client_sync_cycle(client, f"http://127.0.0.1:{self.port}", timeout=5)
+        self.assertTrue(sync0["ok"])
+        self.assertEqual(sync0["chat_turns_answered"], 0)
+
+        # Operator posts @sniper-node-1 question in Fleet Chat
+        st_p, post_b, _ = self._signed(op, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": "@sniper-node-1 how are your services?"})
+        self.assertEqual(st_p, 200, post_b)
+        trig_id = post_b["message"]["id"]
+        trig_seq = post_b["message"]["seq"]
+
+        # Verify `since` forwarding directly on /hive/v1/chat/node_inbox
+        p_since = sign_hive_payload(
+            {"node_id": "sniper-node-1", "timestamp": time.time(), "nonce": secrets.token_hex(16), "since": trig_seq},
+            tok,
+        )
+        st_in, inbox_since, _ = self._req("POST", "/hive/v1/chat/node_inbox", p_since, {"Content-Type": "application/json"}, tls=False)
+        self.assertEqual(st_in, 200, inbox_since)
+        self.assertEqual(inbox_since["feed"], [])  # seq == trig_seq filtered out by since=trig_seq
+
+        # Next client sync cycle answers the pending turn and posts reply with in_reply_to
+        sync1 = run_client_sync_cycle(client, f"http://127.0.0.1:{self.port}", timeout=5)
+        self.assertTrue(sync1["ok"])
+        self.assertEqual(sync1["chat_turns_answered"], 1)
+
+        _st, polled, _ = self._signed(op, "GET", "/hive/v1/chat/poll?room=fleet&since=0&wait=0")
+        node_replies = [m for m in polled["messages"] if m["from"] == "sniper-node-1" and m["from_type"] == "ai"]
+        self.assertEqual(len(node_replies), 1)
+        self.assertIn("Sniper AI report", node_replies[0]["text"])
+        self.assertEqual(node_replies[0]["in_reply_to"], trig_id)
+
+        # 2. Tier-0 / deterministic fallback when Ollama unavailable or containment active
+        client.set_audit_lock(True, "test_containment")
+        self._signed(op, "POST", "/hive/v1/chat/post", {"room": "fleet", "text": "@sniper-node-1 status under lock?"})
+        sync2 = run_client_sync_cycle(client, f"http://127.0.0.1:{self.port}", timeout=5)
+        self.assertEqual(sync2["chat_turns_answered"], 1)
+        _st, polled2, _ = self._signed(op, "GET", "/hive/v1/chat/poll?room=fleet&since=0&wait=0")
+        det_replies = [m for m in polled2["messages"] if m["from"] == "sniper-node-1" and "local telemetry" in m["text"]]
+        self.assertEqual(len(det_replies), 1)
+
     def test_mobile_pairing_with_ssh_prefill_and_auth_keys(self):
+        from unittest import mock
+
         code = self.hive.create_pairing_code(ttl_sec=300, role="mobile_operator")
         test_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFP65U7FtkYiAeFkPs3CfYx0OlTdAk6Un/WjZ1gyncya test@phone"
         dev = _Device("phone-ssh", "Ed25519")
-        st, res, _ = self._req("POST", "/hive/v1/mobile/pair", {
-            "pair_code": code,
-            "device_id": "phone-ssh",
-            "pubkey": dev.pubkey,
-            "alg": "Ed25519",
-            "label": "SSH Phone",
-            "ssh_pubkey": test_key,
-        })
-        self.assertEqual(st, 200)
-        self.assertEqual(res["device_id"], "phone-ssh")
-        self.assertIn(res["ssh_authorized"], ("installed", "already_authorized"))
+        with tempfile.TemporaryDirectory() as fake_home, mock.patch(
+            "sentinel_modules.ssh_auth.resolve_ssh_user",
+            return_value=("testop", fake_home, os.getuid(), os.getgid()),
+        ):
+            st, res, _ = self._req("POST", "/hive/v1/mobile/pair", {
+                "pair_code": code,
+                "device_id": "phone-ssh",
+                "pubkey": dev.pubkey,
+                "alg": "Ed25519",
+                "label": "SSH Phone",
+                "ssh_pubkey": test_key,
+            })
+            self.assertEqual(st, 200)
+            self.assertEqual(res["device_id"], "phone-ssh")
+            self.assertIn(res["ssh_authorized"], ("installed", "already_authorized"))
+            self.assertTrue(os.path.isfile(os.path.join(fake_home, ".ssh", "authorized_keys")))
 
     def test_qr_code_rendering_terminal_and_svg(self):
         from sentinel_modules.qr_code import render_terminal_qr, render_svg_qr

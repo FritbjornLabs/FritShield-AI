@@ -336,7 +336,14 @@ class HiveChatRelay:
                     continue
                 ctx = list(msgs)[-12:]
                 if ctx:
-                    out.append({"room": room, "floor": True, "trigger": ctx[-1], "context": ctx})
+                    trig_id = fl.get("trigger")
+                    trig_msg = next((m for m in reversed(ctx) if trig_id and m.get("id") == trig_id), None)
+                    if trig_msg is None:
+                        trig_msg = next(
+                            (m for m in reversed(ctx) if m.get("from_type") != "system" and m.get("from") != node_id),
+                            ctx[-1],
+                        )
+                    out.append({"room": room, "floor": True, "trigger": trig_msg, "context": ctx})
             feed = [m for m in self._rooms.get("fleet", []) if m["seq"] > int(since)][-100:]
             return {"ok": True, "turns": out, "feed": feed, "seq": self._seq}
 

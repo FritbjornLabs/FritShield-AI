@@ -179,6 +179,7 @@ class UnityRuntime:
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self.cli_engine = UnityCLIEngine(self)
+        self.ai_router.remote_executor = self.cli_engine.execute_remote
         self.stage_transcript: List[Dict[str, Any]] = [
             {
                 "id": "boot-0",
@@ -725,7 +726,7 @@ def create_unity_server(
                             confirm_id=body.get("confirm_id"),
                         )
                         rt.record_stage_entry(user_input=f"[{target_node}] {prompt_str}", res=res)
-                        self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                        self._send_json(HTTPStatus.OK if (res.get("ok") or res.get("confirm_required")) else HTTPStatus.BAD_REQUEST, res)
                         return
                     res = rt.ai_router.handle_request(
                         prompt_str,
@@ -790,16 +791,22 @@ def create_unity_server(
                     mode = str(body.get("mode") or "generate").strip().lower()
                     if mode not in ("generate", "refine"):
                         mode = "generate"
+                    target_node = str(body.get("target_node") or "local").strip() or "local"
                     res = rt.ai_router.compose_genui(
                         prompt_str,
                         mode=mode,
                         provider_override=body.get("provider"),
                         current_blueprint=rt.active_blueprint,
+                        target_node=target_node,
+                        confirm_id=body.get("confirm_id"),
+                        remote_executor=rt.cli_engine.execute_remote,
                     )
-                    if res.get("ok") and res.get("blueprint"):
+                    if res.get("ok") and res.get("intent") == "genui" and res.get("blueprint"):
                         rt.apply_blueprint(res["blueprint"], source=f"genui_{mode}")
-                    rt.record_stage_entry(user_input=f"[genui:{mode}] {prompt_str}", res=res)
-                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    stage_tag = f"[genui:{mode}@{target_node}]" if target_node != "local" else f"[genui:{mode}]"
+                    rt.record_stage_entry(user_input=f"{stage_tag} {prompt_str}", res=res)
+                    http_ok = bool(res.get("ok") or res.get("confirm_required") or res.get("intent") == "approval_required")
+                    self._send_json(HTTPStatus.OK if http_ok else HTTPStatus.BAD_REQUEST, res)
                     return
 
                 if path == "/api/v1/genui/undo":

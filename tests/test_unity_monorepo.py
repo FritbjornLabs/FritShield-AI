@@ -747,6 +747,8 @@ class TestUnityMonorepo(unittest.TestCase):
         inst_txt = built["install_script"].read_text(encoding="utf-8")
         self.assertIn("AS IS", inst_txt)
         self.assertIn("fritshield-unity-node", inst_txt)
+        self.assertIn("signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg", inst_txt)
+        self.assertNotIn("trusted=yes", inst_txt)
         self.assertNotIn("git clone", inst_txt)
         chk = subprocess.run(["bash", "-n", str(built["install_script"])], capture_output=True, text=True, timeout=10)
         self.assertEqual(chk.returncode, 0, chk.stderr)
@@ -780,6 +782,8 @@ class TestUnityMonorepo(unittest.TestCase):
             self.assertEqual(r2.status, 200)
             self.assertIn("fritshield-workstation-setup", sh_body)
             self.assertIn("--host-pubkey-b64", sh_body)
+            self.assertIn("signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg", sh_body)
+            self.assertNotIn("trusted=yes", sh_body)
             conn.close()
         finally:
             hive_srv.stop()

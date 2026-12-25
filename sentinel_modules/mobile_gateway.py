@@ -19,6 +19,7 @@ Security model
 from __future__ import annotations
 
 import base64
+import calendar
 import hashlib
 import hmac
 import json
@@ -26,6 +27,8 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -54,6 +57,70 @@ DESTRUCTIVE_ACTIONS = {"suite_update", "lockdown", "revoke_node", "bashcraft_exe
 NODE_TASK_ACTIONS = {"endpoint_check": "endpoint_check", "clam_scan": "clam_scan",
                      "suite_update": "suite_update", "lockdown": "reapply_tier"}
 ALL_ACTIONS = set(NODE_TASK_ACTIONS) | {"attest", "revoke_node", "bashcraft_exec"}
+
+_FORBIDDEN_CLI_PATTERNS = (
+    ";rm -rf /",
+    "mkfs",
+    "> /dev/sd",
+    "dd if=",
+    "git push",
+    "release.sh",
+    "sync-all-repos.py",
+    "mirror_sftp.py",
+    "sync-status.sh",
+)
+
+
+def _utc_iso(ts: Optional[float] = None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts if ts is not None else time.time()))
+
+
+def _parse_node_timestamp(raw_ts: Any) -> float:
+    if isinstance(raw_ts, (int, float)):
+        return float(raw_ts)
+    txt = str(raw_ts or "").strip()
+    if not txt:
+        return 0.0
+    try:
+        return float(txt)
+    except ValueError:
+        pass
+    try:
+        if txt.endswith("Z"):
+            return float(calendar.timegm(time.strptime(txt, "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        pass
+    return 0.0
+
+
+def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]:
+    """
+    Validates an operator CLI command for `bashcraft_exec` without shrinking general CLI capability.
+    Rejects empty/hidden text, control bytes, catastrophic disk wipes, and internal push/mirror tools.
+    Returns `(ok, clean_cmd_or_error, exec_argv, exact_command_preview)`.
+    """
+    if not isinstance(raw_cmd, str):
+        return False, "missing explicit cmd string", [], ""
+    if any(ch in raw_cmd for ch in ("\x00", "\r", "\x1b")):
+        return False, "command contains disallowed control or escape characters", [], ""
+    clean = raw_cmd.strip()
+    if not clean:
+        return False, "missing explicit cmd string", [], ""
+    low = clean.lower()
+    for pat in _FORBIDDEN_CLI_PATTERNS:
+        if pat in low:
+            return False, f"command contains disallowed or internal-only pattern {pat!r}", [], ""
+    bc_spec = None
+    try:
+        from .bashcraft import BASHCRAFT_TOOLS
+        bc_spec = BASHCRAFT_TOOLS.get(clean)
+    except Exception:
+        bc_spec = None
+    if bc_spec:
+        argv = ["pkexec", *bc_spec["argv"]]
+    else:
+        argv = ["pkexec", "/bin/bash", "-c", clean]
+    return True, clean, argv, shlex.join(argv)
 
 _CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
@@ -402,15 +469,25 @@ class MobileGateway:
     def _on_chat_message(self, msg: Dict[str, Any]) -> None:
         pass
 
+    def _is_chat_trigger_operator(self, trigger: Dict[str, Any]) -> Tuple[bool, str, str]:
+        sender = str((trigger or {}).get("from") or "").strip()
+        auth = str((trigger or {}).get("auth") or "").strip()
+        if sender and auth.startswith("device-sig:"):
+            rec = self.devices.load(sender)
+            if rec and ROLE_RANK.get(str(rec.get("role") or ""), 0) >= ROLE_RANK["mobile_operator"]:
+                return True, sender, "mobile_operator"
+        return False, sender or "chat-viewer", "mobile_viewer"
+
     def _host_ai_chat_reply(self, trigger: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
         hist = []
         for m in history[:-1]:
             hist.append({"role": "assistant" if m.get("from") == "host" else "user",
                          "content": f"{m.get('from')}: {m.get('text')}"})
+        is_op, sender, role = self._is_chat_trigger_operator(trigger)
         res = self.ask_fn(
             str(trigger.get("text") or ""),
             role_desc=self._host_role_desc(chat=True),
-            ctx=self._tool_ctx(),
+            ctx=self._tool_ctx(allow_actions=is_op, initiator=sender, initiator_role=role),
             history=hist,
         )
         return str(res.get("reply") or "")
@@ -421,10 +498,11 @@ class MobileGateway:
             hist.append({"role": "assistant" if m.get("from") == node_id else "user",
                          "content": f"{m.get('from')}: {m.get('text')}"})
         role_desc = self._node_role_desc(node_id)
+        is_op, sender, role = self._is_chat_trigger_operator(trigger)
         res = self.ask_fn(
             str(trigger.get("text") or ""),
             role_desc=role_desc,
-            ctx=self._tool_ctx(focus_node=node_id),
+            ctx=self._tool_ctx(focus_node=node_id, allow_actions=is_op, initiator=sender, initiator_role=role),
             history=hist,
         )
         ans = str(res.get("reply") or "(no data)")
@@ -443,19 +521,57 @@ class MobileGateway:
                      "Mention another node AI with @<node_id> only if its local data is genuinely needed.")
         return base
 
-    def _tool_ctx(self, focus_node: Optional[str] = None) -> Dict[str, Any]:
+    def _tool_ctx(
+        self,
+        focus_node: Optional[str] = None,
+        *,
+        allow_actions: bool = False,
+        initiator: str = "ai-agent",
+        initiator_role: str = "mobile_operator",
+    ) -> Dict[str, Any]:
         ctx: Dict[str, Any] = {
             "snapshot": self.hive.build_hud_snapshot,
             "recent_events": self.events.recent,
             "tasks": self._recent_tasks,
             "lan_devices": lambda: getattr(self.lan, "devices", {}),
-            "request_action": self._handle_ai_request_action,
         }
+        if allow_actions:
+            ctx["request_action"] = lambda action, target_node, reason, cmd="": self._handle_ai_request_action(
+                action,
+                target_node,
+                reason,
+                cmd=cmd,
+                initiator=initiator,
+                initiator_role=initiator_role,
+            )
         if focus_node:
             ctx["focus_node"] = focus_node
         return ctx
 
-    def _handle_ai_request_action(self, action: str, target_node: str, reason: str) -> Dict[str, Any]:
+    @staticmethod
+    def _action_command_preview(action: str, target: str, targets: List[str], exact_cli_preview: str = "") -> str:
+        if action == "bashcraft_exec":
+            return exact_cli_preview
+        if action == "revoke_node":
+            return f"fritnet_hive.py revoke-node {target}"
+        if action == "suite_update":
+            return f"hive.enqueue_task('suite_update', targets={targets})"
+        if action == "lockdown":
+            return f"hive.issue_c2_directive('ENFORCE_CONTAINMENT', targets={targets})"
+        return f"{action} -> {target}"
+
+    def _handle_ai_request_action(
+        self,
+        action: str,
+        target_node: str,
+        reason: str,
+        *,
+        cmd: str = "",
+        initiator: str = "ai-agent",
+        initiator_role: str = "mobile_operator",
+    ) -> Dict[str, Any]:
+        if ROLE_RANK.get(initiator_role, 0) < ROLE_RANK["mobile_operator"] and initiator_role not in ("ai", "host_hud"):
+            return {"status": "error", "error": "forbidden_role: mobile_viewer is read-only"}
         action = str(action or "").strip().lower()
         target = str(target_node or "*").strip()
         if target != "*":
@@ -471,30 +587,52 @@ class MobileGateway:
         if target != "*" and target not in online_nodes and action in NODE_TASK_ACTIONS:
             return {"status": "error", "error": f"node '{target}' is not online"}
 
+        clean_cmd = ""
+        exec_argv: List[str] = []
+        exact_preview = ""
+        if action == "bashcraft_exec":
+            ok_cmd, cmd_or_err, exec_argv, exact_preview = _validate_operator_cli_cmd(cmd)
+            if not ok_cmd:
+                return {"status": "error", "error": cmd_or_err}
+            clean_cmd = cmd_or_err
+
         if action in DESTRUCTIVE_ACTIONS:
             cid = secrets.token_hex(6)
             now = time.time()
+            cmd_preview = self._action_command_preview(action, target, targets, exact_preview)
             with self._lock:
                 self._confirms[cid] = {
-                    "device": "ai-agent",
+                    "device": initiator,
+                    "initiator": initiator,
+                    "initiator_role": initiator_role,
                     "action": action,
                     "target": target,
                     "exp": now + CONFIRM_TTL_SEC,
                     "reason": reason,
+                    "cmd": clean_cmd,
+                    "argv": exec_argv,
+                    "command_preview": cmd_preview,
+                    "requested_at": round(now, 3),
                 }
             summary = {
-                "revoke_node": f"Revoke '{target}' and evict from Hive",
-                "suite_update": f"Pull-only suite update on {', '.join(targets)}",
-                "lockdown": f"Re-apply security tier (lockdown) on {', '.join(targets)}",
-            }.get(action, action)
+                "revoke_node": f"Revoke '{target}' and evict from Hive ({cmd_preview})",
+                "suite_update": f"Pull-only suite update on {', '.join(targets)} ({cmd_preview})",
+                "lockdown": f"Re-apply security tier (lockdown) on {', '.join(targets)} ({cmd_preview})",
+                "bashcraft_exec": f"Execute CLI command via pkexec: {exact_preview}",
+            }.get(action, f"{action}: {cmd_preview}")
             return {
                 "status": "approval_required",
                 "confirm_id": cid,
                 "action": action,
                 "target_node": target,
+                "command": clean_cmd or None,
+                "command_preview": cmd_preview,
                 "summary": summary,
                 "reason": reason,
-                "message": f"Operator approval required to {action} on {target}. Operator reply 'approve {cid}' or 'deny {cid}'.",
+                "message": (
+                    f"Operator approval required to run `{cmd_preview}` on {target}. "
+                    f"Authenticated mobile_operator reply 'approve {cid}' or 'deny {cid}'."
+                ),
             }
 
         try:
@@ -516,29 +654,92 @@ class MobileGateway:
 
             self.hive._record_ledger("ai_action", "info", f"AI_{action.upper()}",
                                      f"Host AI ran {action} on {target}: {reason}",
-                                     {"action": action, "target_node": target, "via": "ai_agent"})
+                                     {"action": action, "target_node": target, "via": "ai_agent",
+                                      "initiating_device": initiator, "initiating_role": initiator_role,
+                                      "timestamp_utc": _utc_iso()})
             self.events.emit("ai_action", "info", f"Host AI: {action} → {target}", node=target if target != "*" else None)
             self.hive.export_hud_snapshot()
             return {"status": "queued" if action in NODE_TASK_ACTIONS else "executed", "action": action, "target_node": target, "result": res}
         except Exception as exc:
             return {"status": "error", "error": str(exc)}
 
-    def _check_chat_approval(self, sender: str, text: str, room: str = "fleet") -> Optional[str]:
-        raw = text.strip()
-        low = raw.lower()
+    @staticmethod
+    def _parse_approval_command(text: str) -> Optional[Tuple[str, str]]:
+        low = str(text or "").strip().lower()
         m_app = re.match(r"^approve\s+([a-f0-9]{6,32})$", low)
+        if m_app:
+            return "approve", m_app.group(1)
         m_deny = re.match(r"^deny\s+([a-f0-9]{6,32})$", low)
-        if not m_app and not m_deny:
+        if m_deny:
+            return "deny", m_deny.group(1)
+        return None
+
+    def _check_chat_approval(
+        self,
+        sender: str,
+        text: str,
+        room: str = "fleet",
+        *,
+        auth_rec: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        parsed = self._parse_approval_command(text)
+        if not parsed:
             return None
-        cid = m_app.group(1) if m_app else m_deny.group(1)
+        verb, cid = parsed
+
+        # Strictly require a cryptographically authenticated mobile_operator device.
+        live_rec = self.devices.load(sender) if sender else None
+        is_verified_operator = (
+            isinstance(auth_rec, dict)
+            and auth_rec.get("device_id") == sender
+            and ROLE_RANK.get(str(auth_rec.get("role") or ""), 0) >= ROLE_RANK["mobile_operator"]
+            and isinstance(live_rec, dict)
+            and live_rec.get("device_id") == sender
+            and ROLE_RANK.get(str(live_rec.get("role") or ""), 0) >= ROLE_RANK["mobile_operator"]
+        )
+        if not is_verified_operator:
+            caller_role = (live_rec or auth_rec or {}).get("role") or "unauthenticated"
+            self.hive._record_ledger(
+                "operator_action_rejected",
+                "warning",
+                "UNAUTHORIZED_CHAT_APPROVAL",
+                f"Rejected chat {verb} {cid} from '{sender}' (role={caller_role}): cryptographically authenticated mobile_operator required",
+                {"sender": sender, "role": caller_role, "verb": verb, "cid": cid, "room": room, "timestamp_utc": _utc_iso()},
+            )
+            self.events.emit("approval_rejected", "warning",
+                             f"Rejected {verb} {cid} from unauthorized sender '{sender}'", node=sender or None)
+            return None
+
         with self._lock:
             pending = self._confirms.pop(cid, None)
         if not pending or pending.get("exp", 0) < time.time():
             return f"No pending approval request found for code '{cid}' (or it has expired)."
 
         action, target = pending["action"], pending["target"]
-        if m_deny:
-            msg = f"Action '{action}' on '{target}' was DENIED by operator '{sender}' (id: {cid})."
+        initiator = str(pending.get("initiator") or pending.get("device") or sender)
+        initiator_role = str(pending.get("initiator_role") or "mobile_operator")
+        exact_preview = str(pending.get("command_preview") or action)
+        now_iso = _utc_iso()
+
+        if verb == "deny":
+            msg = f"Action '{action}' (`{exact_preview}`) on '{target}' was DENIED by operator '{sender}' (id: {cid})."
+            self.hive._record_ledger(
+                "operator_action_denied",
+                "warning",
+                f"OPERATOR_DENIED_{action.upper()}",
+                msg,
+                {
+                    "operator": sender,
+                    "operator_role": "mobile_operator",
+                    "initiating_device": initiator,
+                    "initiating_role": initiator_role,
+                    "action": action,
+                    "target_node": target,
+                    "exact_command": exact_preview,
+                    "cid": cid,
+                    "timestamp_utc": now_iso,
+                },
+            )
             self.events.emit("action_denied", "warning", msg, node=target if target != "*" else None)
             return msg
 
@@ -546,6 +747,8 @@ class MobileGateway:
             with self.hive._state_lock:
                 online_nodes = [n for n, i in self.hive.nodes.items() if i.get("inference_mode") != "mobile_companion"]
             targets = online_nodes if target == "*" else [target]
+            exec_note = ""
+            rc_val: Optional[int] = None
             if action == "revoke_node":
                 self.hive.revoke_node(target)
             elif action == "suite_update":
@@ -555,19 +758,44 @@ class MobileGateway:
                 for nid in targets:
                     self.hive.issue_c2_directive(nid, "ENFORCE_CONTAINMENT", {})
             elif action == "bashcraft_exec":
-                cmd = str(pending.get("cmd") or pending.get("reason") or "").strip()
-                proc = subprocess.run(["pkexec", "/bin/bash", "-c", cmd], capture_output=True, text=True, timeout=120)
+                # Never execute hidden text or fall back to pending.get("reason").
+                raw_cmd = pending.get("cmd")
+                ok_cmd, clean_cmd, exec_argv, exact_preview = _validate_operator_cli_cmd(raw_cmd)
+                if not ok_cmd:
+                    return f"Refused to execute bashcraft_exec (id: {cid}): {clean_cmd}"
+                proc = subprocess.run(exec_argv, shell=False, capture_output=True, text=True, timeout=120)
+                rc_val = proc.returncode
                 out = (proc.stdout or "").strip()
                 if proc.stderr and proc.stderr.strip():
-                    out += "\n" + proc.stderr.strip()
-                return f"BashCraft command '{cmd}' executed by '{sender}' with rc={proc.returncode}: {out[:300]}"
-            self.hive._record_ledger("operator_action_approved", "warning", f"OPERATOR_APPROVED_{action.upper()}",
-                                     f"Operator '{sender}' approved {action} on {target} (id: {cid})",
-                                     {"operator": sender, "action": action, "target_node": target, "cid": cid})
-            self.events.emit("action_approved", "info", f"Operator '{sender}' approved {action} on {target}",
+                    out += ("\n" if out else "") + proc.stderr.strip()
+                exec_note = f" (`{exact_preview}`, rc={proc.returncode}: {out[:300]})"
+            else:
+                return f"Unsupported pending action '{action}' (id: {cid})."
+
+            self.hive._record_ledger(
+                "operator_action_approved",
+                "warning",
+                f"OPERATOR_APPROVED_{action.upper()}",
+                f"Operator '{sender}' approved {action} (`{exact_preview}`) on {target} (id: {cid})",
+                {
+                    "operator": sender,
+                    "operator_role": "mobile_operator",
+                    "initiating_device": initiator,
+                    "initiating_role": initiator_role,
+                    "action": action,
+                    "target_node": target,
+                    "command": pending.get("cmd") or None,
+                    "exact_command": exact_preview,
+                    "returncode": rc_val,
+                    "cid": cid,
+                    "timestamp_utc": now_iso,
+                },
+            )
+            self.events.emit("action_approved", "info",
+                             f"Operator '{sender}' approved {action} (`{exact_preview}`) on {target}",
                              node=target if target != "*" else None)
             self.hive.export_hud_snapshot()
-            return f"Action '{action}' on '{target}' APPROVED and executed by '{sender}' (id: {cid})."
+            return f"Action '{action}' on '{target}' APPROVED and executed by '{sender}' (id: {cid}){exec_note}."
         except Exception as exc:
             return f"Execution of approved action '{action}' on '{target}' failed: {exc}"
 
@@ -811,13 +1039,13 @@ class MobileGateway:
             return True
         if path == "/hive/v1/mobile/command" and method == "POST":
             if need("mobile_operator"):
-                self._command(h, did, data)
+                self._command(h, did, data, role=role)
             return True
         if path == "/hive/v1/mobile/ask" and method == "POST":
             if not self._rate_ok(f"ask:{did}", 10):
                 self._json(h, HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "rate_limited"})
                 return True
-            self._ask_stream(h, did, data)
+            self._ask_stream(h, did, data, role=role)
             return True
         if path == "/hive/v1/chat/rooms" and method == "GET":
             self._json(h, HTTPStatus.OK, {"ok": True, "rooms": self.chat.rooms(), "participants": self.chat.participants()})
@@ -834,7 +1062,10 @@ class MobileGateway:
                 return True
             text = str(data.get("text") or "")
             room = str(data.get("room") or "fleet")
-            approval_note = self._check_chat_approval(did, text, room)
+            if self._parse_approval_command(text) is not None and not need("mobile_operator"):
+                return True
+            approval_note = self._check_chat_approval(did, text, room, auth_rec=rec)
+            approval_ok = bool(approval_note and ("APPROVED and executed" in approval_note or "was DENIED by operator" in approval_note))
             try:
                 msg = self.chat.post(room=room, sender=did, sender_type="human",
                                      text=text, auth=f"device-sig:{rec.get('alg')}",
@@ -845,7 +1076,7 @@ class MobileGateway:
             except ValueError as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
-            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg, "approval_executed": bool(approval_note)})
+            self._json(h, HTTPStatus.OK, {"ok": True, "message": msg, "approval_executed": approval_ok})
             return True
         if path == "/hive/v1/mobile/ssh_key" and method == "POST":
             if not need("mobile_operator"):
@@ -856,7 +1087,7 @@ class MobileGateway:
                 return True
             try:
                 from .ssh_auth import install_authorized_ssh_key
-                s_ok, s_msg = install_authorized_ssh_key(ssh_key_raw, comment=f"MobileMan-{did}")
+                s_ok, s_msg = install_authorized_ssh_key(ssh_key_raw, comment=f"MobileMan-{did}", role=role)
                 if s_ok:
                     self.hive._record_ledger("mobile_ssh_authorized", "info", "MOBILE_SSH_AUTHORIZED",
                                              f"Updated SSH key for mobile '{did}' ({s_msg})",
@@ -873,11 +1104,27 @@ class MobileGateway:
     # ---------------------------------------------------------- handlers
     def _pair(self, h: Any, data: Dict[str, Any], ip: str) -> None:
         alg = str(data.get("alg") or "Ed25519")
+        ssh_pubkey = str(data.get("ssh_pubkey") or "").strip()
+        allowed_roles = ("mobile_operator",) if ssh_pubkey else ("mobile_operator", "mobile_viewer")
         ok, msg, entry = self.hive.consume_pairing_code(
             str(data.get("pair_code") or ""), str(data.get("device_id") or ""),
-            allowed_roles=("mobile_operator", "mobile_viewer"),
+            allowed_roles=allowed_roles,
         )
         if not ok or entry is None:
+            if ssh_pubkey and "role 'mobile_viewer'" in str(msg):
+                self.events.emit("pair_rejected", "warning",
+                                 f"Rejected ssh_pubkey on mobile_viewer pairing from {ip}")
+                self.hive._record_ledger(
+                    "mobile_ssh_rejected", "warning", "MOBILE_SSH_VIEWER_REJECTED",
+                    f"Rejected ssh_pubkey during mobile_viewer pairing from {ip}",
+                    {"ip": ip, "device_id": str(data.get("device_id") or "")[:64], "role": "mobile_viewer"},
+                )
+                self._json(h, HTTPStatus.FORBIDDEN, {
+                    "ok": False,
+                    "error": "forbidden_role",
+                    "detail": "mobile_viewer cannot install ssh_pubkey",
+                })
+                return
             self.events.emit("pair_rejected", "warning", f"Mobile pairing rejected from {ip}: {msg}")
             self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": msg})
             return
@@ -890,26 +1137,32 @@ class MobileGateway:
         self.hive._record_ledger("mobile_device_paired", "info", "MOBILE_PAIRED",
                                  f"Paired mobile device '{rec['device_id']}' as {rec['role']} ({alg})",
                                  {"node_id": rec["device_id"], "role": rec["role"], "ip": ip, "key_fingerprint": rec["key_fingerprint"]})
-        ssh_pubkey = str(data.get("ssh_pubkey") or "").strip()
         ssh_status = None
         if ssh_pubkey:
-            try:
-                from .ssh_auth import install_authorized_ssh_key
-                s_ok, s_msg = install_authorized_ssh_key(ssh_pubkey, comment=f"MobileMan-{rec['device_id']}")
-                ssh_status = s_msg if s_ok else f"failed: {s_msg}"
-                if s_ok:
-                    self.hive._record_ledger("mobile_ssh_authorized", "info", "MOBILE_SSH_AUTHORIZED",
-                                             f"Installed SSH key for mobile '{rec['device_id']}' ({s_msg})",
-                                             {"device_id": rec["device_id"], "status": s_msg})
-            except Exception as exc:
-                ssh_status = f"error: {exc}"
+            if rec.get("role") != "mobile_operator":
+                ssh_status = "rejected: forbidden_role"
+            else:
+                try:
+                    from .ssh_auth import install_authorized_ssh_key
+                    s_ok, s_msg = install_authorized_ssh_key(
+                        ssh_pubkey,
+                        comment=f"MobileMan-{rec['device_id']}",
+                        role=rec["role"],
+                    )
+                    ssh_status = s_msg if s_ok else f"failed: {s_msg}"
+                    if s_ok:
+                        self.hive._record_ledger("mobile_ssh_authorized", "info", "MOBILE_SSH_AUTHORIZED",
+                                                 f"Installed SSH key for mobile '{rec['device_id']}' ({s_msg})",
+                                                 {"device_id": rec["device_id"], "role": rec["role"], "status": s_msg})
+                except Exception as exc:
+                    ssh_status = f"error: {exc}"
         self.events.emit("device_paired", "info", f"Phone {rec['device_id']} paired as {rec['role']}", node=rec["device_id"])
         self.hive.export_hud_snapshot()
         self._json(h, HTTPStatus.OK, {"ok": True, "device_id": rec["device_id"], "role": rec["role"],
                                       "host": getattr(self.hive, "hostname", "host"),
                                       "ssh_authorized": ssh_status})
 
-    def _command(self, h: Any, did: str, data: Dict[str, Any]) -> None:
+    def _command(self, h: Any, did: str, data: Dict[str, Any], *, role: str = "mobile_operator") -> None:
         action = str(data.get("action") or "").strip().lower()
         target = str(data.get("target_node") or "*").strip()
         if action not in ALL_ACTIONS:
@@ -935,6 +1188,18 @@ class MobileGateway:
                 return
         targets = online_nodes if target == "*" else [target]
 
+        clean_cmd = ""
+        exec_argv: List[str] = []
+        exact_preview = ""
+        if action == "bashcraft_exec":
+            ok_cmd, cmd_or_err, exec_argv, exact_preview = _validate_operator_cli_cmd(data.get("cmd"))
+            if not ok_cmd:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": cmd_or_err})
+                return
+            clean_cmd = cmd_or_err
+
+        cmd_preview = self._action_command_preview(action, target, targets, exact_preview)
+
         if action in DESTRUCTIVE_ACTIONS:
             cid = str(data.get("confirm_id") or "")
             now = time.time()
@@ -942,19 +1207,42 @@ class MobileGateway:
                 for k in [k for k, v in self._confirms.items() if v["exp"] < now]:
                     self._confirms.pop(k, None)
                 pending = self._confirms.get(cid) if cid else None
-                if not pending or pending["device"] != did or pending["action"] != action or pending["target"] != target:
+                cmd_matches = (action != "bashcraft_exec") or (pending is not None and pending.get("cmd") == clean_cmd)
+                if not pending or pending["device"] != did or pending["action"] != action or pending["target"] != target or not cmd_matches:
                     cid = secrets.token_hex(12)
                     summary = {
-                        "revoke_node": f"Revoke '{target}': delete its credentials and evict it from the Hive. It must re-pair to return.",
-                        "suite_update": f"Pull-only FritShield update on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
-                        "lockdown": f"Re-apply security tier (lockdown) on {len(targets)} node(s): {', '.join(targets) or 'none online'}.",
-                        "bashcraft_exec": f"BashCraft CLI command '{data.get('cmd')}' from '{did}' (requires pkexec password).",
+                        "revoke_node": f"Revoke '{target}': delete its credentials and evict it from the Hive ({cmd_preview}). It must re-pair to return.",
+                        "suite_update": f"Pull-only FritShield update on {len(targets)} node(s): {', '.join(targets) or 'none online'} ({cmd_preview}).",
+                        "lockdown": f"Re-apply security tier (lockdown) on {len(targets)} node(s): {', '.join(targets) or 'none online'} ({cmd_preview}).",
+                        "bashcraft_exec": f"BashCraft CLI command from '{did}' (requires pkexec password): {exact_preview}",
                     }[action]
-                    self._confirms[cid] = {"device": did, "action": action, "target": target, "exp": now + CONFIRM_TTL_SEC, "cmd": data.get("cmd")}
-                    self._json(h, HTTPStatus.ACCEPTED, {"ok": False, "confirm_required": True, "confirm_id": cid,
-                                                        "expires_in": CONFIRM_TTL_SEC, "summary": summary})
+                    self._confirms[cid] = {
+                        "device": did,
+                        "initiator": did,
+                        "initiator_role": role,
+                        "action": action,
+                        "target": target,
+                        "exp": now + CONFIRM_TTL_SEC,
+                        "cmd": clean_cmd,
+                        "argv": exec_argv,
+                        "command_preview": cmd_preview,
+                        "requested_at": round(now, 3),
+                    }
+                    self._json(h, HTTPStatus.ACCEPTED, {
+                        "ok": False,
+                        "confirm_required": True,
+                        "confirm_id": cid,
+                        "expires_in": CONFIRM_TTL_SEC,
+                        "command": clean_cmd or None,
+                        "command_preview": cmd_preview,
+                        "summary": summary,
+                    })
                     return
                 self._confirms.pop(cid, None)
+                if action == "bashcraft_exec":
+                    clean_cmd = str(pending.get("cmd") or "").strip()
+                    exec_argv = list(pending.get("argv") or exec_argv)
+                    cmd_preview = str(pending.get("command_preview") or exact_preview)
 
         try:
             if action == "revoke_node":
@@ -962,9 +1250,11 @@ class MobileGateway:
             elif action == "attest":
                 result = self.hive.issue_c2_directive(target, "ATTEST_INTEGRITY", {})
             elif action == "bashcraft_exec":
-                cmd = str(data.get("cmd") or "").strip()
-                proc = subprocess.run(["pkexec", "/bin/bash", "-c", cmd], capture_output=True, text=True, timeout=120)
-                result = {"returncode": proc.returncode, "output": (proc.stdout or "").strip()[:500]}
+                proc = subprocess.run(exec_argv, shell=False, capture_output=True, text=True, timeout=120)
+                out = (proc.stdout or "").strip()
+                if proc.stderr and proc.stderr.strip():
+                    out += ("\n" if out else "") + proc.stderr.strip()
+                result = {"returncode": proc.returncode, "output": out[:500], "command_preview": cmd_preview}
             else:
                 ttype = NODE_TASK_ACTIONS[action]
                 payload = {"paths": ["/tmp", "/var/tmp", "/dev/shm"]} if ttype == "clam_scan" else {}
@@ -974,13 +1264,29 @@ class MobileGateway:
         except Exception as exc:
             self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
             return
-        self.hive._record_ledger("mobile_action", "warning" if action in DESTRUCTIVE_ACTIONS else "info",
-                                 f"MOBILE_{action.upper()}", f"Mobile '{did}' ran {action} on {target}",
-                                 {"device_id": did, "action": action, "target_node": target, "via": "mobile"})
+        now_iso = _utc_iso()
+        self.hive._record_ledger(
+            "mobile_action",
+            "warning" if action in DESTRUCTIVE_ACTIONS else "info",
+            f"MOBILE_{action.upper()}",
+            f"Mobile '{did}' ({role}) ran {action} (`{cmd_preview}`) on {target}",
+            {
+                "device_id": did,
+                "initiating_device": did,
+                "initiating_role": role,
+                "action": action,
+                "target_node": target,
+                "command": clean_cmd or None,
+                "exact_command": cmd_preview,
+                "timestamp_utc": now_iso,
+                "via": "mobile",
+            },
+        )
         self.events.emit("mobile_action", "warning" if action in DESTRUCTIVE_ACTIONS else "info",
                          f"{did}: {action} → {target}", node=None if target == "*" else target)
         self.hive.export_hud_snapshot()
-        self._json(h, HTTPStatus.OK, {"ok": True, "action": action, "target_node": target, "result": result,
+        self._json(h, HTTPStatus.OK, {"ok": True, "action": action, "target_node": target,
+                                      "command_preview": cmd_preview, "result": result,
                                       "queued": (result or {}).get("queued") if isinstance(result, dict) else None})
 
     def _node_detail(self, h: Any, nid: str) -> None:
@@ -1005,11 +1311,12 @@ class MobileGateway:
         evs = [e for e in self.events.recent(200) if e.get("node") == nid][-20:]
         self._json(h, HTTPStatus.OK, {"ok": True, "node": node, "recent_events": evs, "tasks": tasks})
 
-    def _ask_stream(self, h: Any, did: str, data: Dict[str, Any]) -> None:
+    def _ask_stream(self, h: Any, did: str, data: Dict[str, Any], *, role: str = "mobile_viewer") -> None:
         prompt = str(data.get("prompt") or "").strip()[:1500]
         if not prompt:
             self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "empty_prompt"})
             return
+        is_operator = ROLE_RANK.get(role, 0) >= ROLE_RANK["mobile_operator"]
         history = data.get("history") if isinstance(data.get("history"), list) else []
         h.send_response(HTTPStatus.OK)
         h.send_header("Content-Type", "application/x-ndjson")
@@ -1030,12 +1337,22 @@ class MobileGateway:
                     pass
 
         try:
-            res = self.ask_fn(prompt, role_desc=self._host_role_desc(), ctx=self._tool_ctx(), history=history, emit=emit)
-            emit({"type": "done", "provider": res.get("provider"), "suggested_actions": self._suggest(prompt)})
+            res = self.ask_fn(
+                prompt,
+                role_desc=self._host_role_desc(),
+                ctx=self._tool_ctx(allow_actions=is_operator, initiator=did, initiator_role=role),
+                history=history,
+                emit=emit,
+            )
+            emit({
+                "type": "done",
+                "provider": res.get("provider"),
+                "suggested_actions": self._suggest(prompt) if is_operator else [],
+            })
         except Exception as exc:
             emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
-        self.hive._record_ledger("mobile_ask", "info", "MOBILE_ASK", f"Mobile '{did}' asked Host AI",
-                                 {"device_id": did, "chars": len(prompt)})
+        self.hive._record_ledger("mobile_ask", "info", "MOBILE_ASK", f"Mobile '{did}' ({role}) asked Host AI",
+                                 {"device_id": did, "role": role, "chars": len(prompt)})
 
     def _suggest(self, prompt: str) -> List[Dict[str, str]]:
         low = prompt.lower()
@@ -1104,22 +1421,30 @@ class MobileGateway:
         except ValueError:
             self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return True
-        ts = float(body.get("ts") or 0)
+        raw_ts = body.get("ts") if body.get("ts") is not None else body.get("timestamp")
+        ts = _parse_node_timestamp(raw_ts)
         nonce = str(body.get("nonce") or "")
-        if abs(time.time() - ts) > SIG_SKEW_MS / 1000 or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
+        if abs(time.time() - ts) > SIG_SKEW_MS / 1000 or not re.fullmatch(r"[0-9a-fA-F]{16,64}", nonce):
             self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "stale_or_bad_nonce"})
             return True
         if not self.hive._verify_node_token_or_pending(nid, body):
             self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
             return True
+        now_sec = time.time()
         with self._lock:
-            key = f"node:{nid}:{nonce}"
+            for k in [k for k, exp in self._nonces.items() if exp < now_sec]:
+                self._nonces.pop(k, None)
+            key = f"node:{nid}:{nonce.lower()}"
             if key in self._nonces:
                 self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "replay"})
                 return True
-            self._nonces[key] = time.time() + NONCE_TTL_SEC
+            self._nonces[key] = now_sec + NONCE_TTL_SEC
         if path == "/hive/v1/chat/node_inbox":
-            self._json(h, HTTPStatus.OK, self.chat.node_inbox(nid))
+            try:
+                since_seq = max(0, int(body.get("since") or 0))
+            except (TypeError, ValueError):
+                since_seq = 0
+            self._json(h, HTTPStatus.OK, self.chat.node_inbox(nid, since=since_seq))
             return True
         if path == "/hive/v1/chat/node_post":
             try:
@@ -1184,7 +1509,7 @@ class MobileGateway:
             except (ValueError, OSError) as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
-            self._command(h, f"{user}@hud", body)
+            self._command(h, f"{user}@hud", body, role="host_hud")
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
         return True

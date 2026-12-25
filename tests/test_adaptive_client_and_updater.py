@@ -968,6 +968,186 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         ]
         self.assertTrue(any(e.get("code") == "OLLAMA_HEALTH_FAILED" for e in events))
 
+    def test_tier1_base_config_wins_over_stale_runtime_tier_and_3_low_ram_readings(self) -> None:
+        from unittest import mock
+        from sentinel_modules.fritnet_client_ai import compute_tier_base_signature
+        from sentinel_modules.hive_protocol import build_hive_task_delegation
+
+        base_cfg_path = self.root / "client_tier.json"
+        runtime_path = self.root / "runtime_tier_sig.json"
+
+        base_tier1 = {
+            "tier": 1,
+            "ai_mode": "ollama",
+            "model": "qwen2.5:0.5b",
+            "num_ctx": 1024,
+            "ollama_timeout_sec": 20,
+            "arch": "x86_64",
+            "cpu_cores": 4,
+            "ram_gb": 5.8,
+            "vram_gb": 0.0,
+            "updated_at": "2026-12-20T00:00:00Z",
+        }
+        # Signature must exclude updated_at and hardware metadata
+        base_tier1_refreshed = {
+            **base_tier1,
+            "cpu_cores": 8,
+            "ram_gb": 16.0,
+            "vram_gb": 4.0,
+            "updated_at": "2026-12-24T12:00:00Z",
+        }
+        sig1 = compute_tier_base_signature(base_tier1)
+        self.assertEqual(sig1, compute_tier_base_signature(base_tier1_refreshed))
+
+        base_cfg_path.write_text(json.dumps(base_tier1), encoding="utf-8")
+        # Stale / unsigned runtime_tier.json from pre-patch downgrade
+        runtime_path.write_text(
+            json.dumps({"tier": 0, "ai_mode": "deterministic_only", "model": None, "num_ctx": 0, "ollama_timeout_sec": 20}),
+            encoding="utf-8",
+        )
+
+        # 1. Tier 1 base config wins over stale/unsigned runtime_tier.json
+        c1 = FritnetClientAI(
+            node_id="laptop-tier1",
+            token="a" * 64,
+            tier_config_path=str(base_cfg_path),
+            runtime_tier_path=str(runtime_path),
+            ollama_requester=lambda *_a: {"message": {"content": json.dumps({"risk_level": "low", "summary": "ok", "findings": []})}},
+        )
+        self.assertEqual(c1.hardware_tier, 1)
+        self.assertEqual(c1.ai_mode, "ollama")
+        self.assertEqual(c1.ollama_model, "qwen2.5:0.5b")
+
+        # 2. Require 3 consecutive low-RAM readings before low-RAM downgrade (reset on normal RAM)
+        c1._maybe_auto_downgrade(timed_out=False, available_ram_mb=320.0)
+        self.assertEqual(c1.hardware_tier, 1)
+        self.assertEqual(c1.consecutive_low_ram, 1)
+        c1._maybe_auto_downgrade(timed_out=False, available_ram_mb=300.0)
+        self.assertEqual(c1.hardware_tier, 1)
+        self.assertEqual(c1.consecutive_low_ram, 2)
+        # Normal RAM reading resets consecutive_low_ram counter
+        c1._maybe_auto_downgrade(timed_out=False, available_ram_mb=1024.0)
+        self.assertEqual(c1.consecutive_low_ram, 0)
+        self.assertEqual(c1.hardware_tier, 1)
+
+        # Three consecutive low-RAM readings trigger downgrade & write matching base_signature
+        for expected_tier in (1, 1, 0):
+            c1._maybe_auto_downgrade(timed_out=False, available_ram_mb=256.0)
+            self.assertEqual(c1.hardware_tier, expected_tier)
+        persisted_rt = json.loads(runtime_path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted_rt["base_signature"], sig1)
+        self.assertEqual(persisted_rt["tier"], 0)
+
+        # 3. Matching signed runtime downgrade IS honored across restart
+        c2 = FritnetClientAI(
+            node_id="laptop-tier1",
+            token="a" * 64,
+            tier_config_path=str(base_cfg_path),
+            runtime_tier_path=str(runtime_path),
+        )
+        self.assertEqual(c2.hardware_tier, 0)
+        self.assertEqual(c2.ai_mode, "deterministic_only")
+
+        # 4. reapply_tier reloads configured client_tier.json instead of detect_hardware_profile()
+        task = build_hive_task_delegation(
+            task_id="task-reapply-1",
+            task_type="reapply_tier",
+            payload={},
+            assigned_to="laptop-tier1",
+            priority=1,
+            token="a" * 64,
+        )
+        with mock.patch("client.hardware_profiler.detect_hardware_profile", side_effect=AssertionError("should not be called")):
+            res_env = c2.execute_delegated_task(task)
+        self.assertEqual(res_env["status"], "completed")
+        self.assertEqual(c2.hardware_tier, 1)
+        self.assertEqual(c2.ollama_model, "qwen2.5:0.5b")
+        self.assertFalse(runtime_path.exists())
+
+    def test_updater_stages_unverified_root_updates_until_approved(self) -> None:
+        from updater.suite_updater import approve_staged_update, verify_repo_commit_integrity
+
+        bare = self.root / "signed_gate_remote.git"
+        seed = self.root / "signed_gate_seed"
+        local = self.root / "signed_gate_local"
+
+        subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.email", "sec@fritbjornlabs.com"], check=True)
+        subprocess.run(["git", "-C", str(seed), "config", "user.name", "Fritbjorn"], check=True)
+        (seed / "install-client.sh").write_text("#!/usr/bin/env bash\necho v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-m", "v1"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(bare), str(local)], check=True, capture_output=True)
+
+        (seed / "install-client.sh").write_text("#!/usr/bin/env bash\necho v2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(seed), "commit", "-am", "unsigned v2"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+
+        manifest = self.root / "gate_repos.json"
+        manifest.write_text(
+            json.dumps([{"name": "sentinel-stack", "local_path": str(local), "remote_name": "origin", "branch": "main", "service_units": []}]),
+            encoding="utf-8",
+        )
+        staged_p = self.root / "staged_updates.json"
+        approved_p = self.root / "approved_updates.json"
+        conf = self.root / "gate_updater.conf"
+        conf.write_text(
+            json.dumps({
+                "auto_update": True,
+                "require_verified_updates": True,
+                "staged_updates_path": str(staged_p),
+                "approved_updates_path": str(approved_p),
+                "allowed_signers_path": str(self.root / "no_signers"),
+                "gpg_homedir": str(self.root / "no_gpg"),
+            }),
+            encoding="utf-8",
+        )
+        status_p = self.root / "gate_status.json"
+        reconciled = []
+
+        # 1. Unsigned remote commit is staged for operator approval and NEVER reconciled
+        res_staged = run_update_cycle(
+            manifest_path=str(manifest),
+            conf_path=str(conf),
+            status_path=str(status_p),
+            reconciler=lambda r: reconciled.append(r["name"]),
+            service_restarter=lambda _u: None,
+        )
+        self.assertEqual(res_staged["repos"][0]["status"], "staged_approval_required")
+        self.assertEqual(reconciled, [])
+        self.assertTrue(staged_p.is_file())
+
+        # 2. Once explicitly approved by root operator, verification passes and update reconciles
+        apr_res = approve_staged_update(
+            "sentinel-stack",
+            approved_updates_path=str(approved_p),
+            staged_updates_path=str(staged_p),
+        )
+        self.assertTrue(apr_res["ok"])
+        cand_sha = res_staged["repos"][0]["candidate_commit"]
+        ok_ver, ver_method, _ = verify_repo_commit_integrity(
+            str(local),
+            "origin/main",
+            repo_name="sentinel-stack",
+            approved_updates_path=str(approved_p),
+            allowed_signers_path=str(self.root / "no_signers"),
+            gpg_homedir=str(self.root / "no_gpg"),
+        )
+        self.assertTrue(ok_ver)
+        self.assertIn(cand_sha[:12], ver_method)
+
+        res_applied = run_update_cycle(
+            manifest_path=str(manifest),
+            conf_path=str(conf),
+            status_path=str(status_p),
+            reconciler=lambda r: reconciled.append(r["name"]),
+            service_restarter=lambda _u: None,
+        )
+        self.assertEqual(res_applied["repos"][0]["status"], "updated")
+        self.assertEqual(reconciled, ["sentinel-stack"])
+
 
 if __name__ == "__main__":
     unittest.main()

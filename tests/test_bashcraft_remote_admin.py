@@ -357,6 +357,126 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
                 "ubuntu",
             )
 
+    def test_genui_target_node_operational_routing_and_service_wide_restart_guard(self) -> None:
+        import http.client
+        import threading
+        from fritshield_unity.hud_server import create_unity_server
+        from fritshield_unity.skillset import ALLOWED_RESTART_SERVICES_HOST, ALLOWED_RESTART_SERVICES_NODE
+
+        with tempfile.TemporaryDirectory() as td:
+            rt_host = UnityRuntime(role="host", state_dir=Path(td) / "host_state", sandbox_mode=True)
+            rt_node = UnityRuntime(role="node", state_dir=Path(td) / "node_state", sandbox_mode=True)
+
+            # 1. Pure UI synthesis prompt still generates a GenUI v2 blueprint
+            ui_res = rt_host.ai_router.compose_genui(
+                "build a service manager with restart form",
+                target_node="local",
+            )
+            self.assertTrue(ui_res["ok"])
+            self.assertEqual(ui_res["intent"], "genui")
+            self.assertIn("blueprint", ui_res)
+
+            # 2. Local service-wide restarts never produce 'all.service' and expand to role allowlists
+            for phrase in ("restart all services", "restart all fritshield services", "unmask all services"):
+                h_res = rt_host.ai_router.compose_genui(phrase, target_node="local")
+                self.assertTrue(h_res["ok"], phrase)
+                self.assertEqual(h_res["intent"], "approval_required", phrase)
+                self.assertEqual(h_res["approval"]["skill_id"], "restart_sentinel_service")
+                self.assertNotIn("all.service", h_res["approval"]["command_preview"])
+                self.assertEqual(tuple(h_res["approval"]["params"]["services"]), ALLOWED_RESTART_SERVICES_HOST)
+
+                n_res = rt_node.ai_router.compose_genui(phrase, target_node="local")
+                self.assertTrue(n_res["ok"], phrase)
+                self.assertEqual(n_res["intent"], "approval_required", phrase)
+                self.assertNotIn("all.service", n_res["approval"]["command_preview"])
+                self.assertEqual(tuple(n_res["approval"]["params"]["services"]), ALLOWED_RESTART_SERVICES_NODE)
+
+            # CLI `service restart all` also never yields all.service
+            cli_all = rt_node.cli_engine.execute("service restart all")
+            self.assertEqual(cli_all["intent"], "approval_required")
+            self.assertNotIn("all.service", cli_all["approval"]["command_preview"])
+            self.assertEqual(tuple(cli_all["approval"]["params"]["services"]), ALLOWED_RESTART_SERVICES_NODE)
+
+            # "status of all services" routes to read-only service_status
+            st_all = rt_host.ai_router.handle_request("status of all services")
+            self.assertTrue(st_all["ok"])
+            self.assertEqual(st_all["intent"], "skill_executed")
+            self.assertEqual(st_all["execution"]["skill_id"], "service_status")
+
+            # 3. Operational prompt with target_node does NOT synthesize UI; routes through governed remote path
+            rem_restart = rt_host.ai_router.compose_genui(
+                "restart all services",
+                target_node="laptop-tier0-sandbox",
+            )
+            self.assertNotEqual(rem_restart["intent"], "genui")
+            self.assertEqual(rem_restart["intent"], "approval_required")
+            self.assertEqual(rem_restart["target_node"], "laptop-tier0-sandbox")
+            self.assertNotIn("all.service", rem_restart["approval"]["command_preview"])
+            for unit in ALLOWED_RESTART_SERVICES_NODE:
+                self.assertIn(unit, rem_restart["approval"]["command_preview"])
+
+            # Non-allowlisted remote service restart is blocked
+            rem_bad_svc = rt_host.cli_engine.execute_remote("laptop-tier0-sandbox", "restart apache2.service")
+            self.assertFalse(rem_bad_svc["ok"])
+            self.assertEqual(rem_bad_svc["intent"], "blocked")
+
+            # Remote service/status query routes through node local AI Fleet Chat handoff (not UI synthesis)
+            rem_status = rt_host.ai_router.compose_genui(
+                "check services",
+                target_node="workstation-tier2-sandbox",
+            )
+            self.assertTrue(rem_status["ok"])
+            self.assertEqual(rem_status["intent"], "remote_chat")
+            self.assertEqual(rem_status["target_node"], "workstation-tier2-sandbox")
+
+            # Inline target prompt ("send <node> a command to ...") also routes through governed remote path
+            inline_res = rt_host.ai_router.compose_genui(
+                "send laptop-tier0-sandbox a command to restart ollama",
+                target_node="local",
+            )
+            self.assertEqual(inline_res["intent"], "approval_required")
+            self.assertEqual(inline_res["target_node"], "laptop-tier0-sandbox")
+            self.assertIn("ollama.service", inline_res["approval"]["command_preview"])
+
+            # 4. HTTP /api/v1/genui/compose accepts & forwards target_node and static UI has #genui-target-node
+            static_dir = Path(__file__).resolve().parent.parent / "fritshield_unity" / "static"
+            html_txt = (static_dir / "index.html").read_text(encoding="utf-8")
+            js_txt = (static_dir / "app.js").read_text(encoding="utf-8")
+            self.assertIn('id="genui-target-node"', html_txt)
+            self.assertIn('"genui-target-node"', js_txt)
+
+            srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt_host)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                body = json.dumps({
+                    "prompt": "restart all services",
+                    "mode": "generate",
+                    "target_node": "laptop-tier0-sandbox",
+                }).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/api/v1/genui/compose",
+                    body=body,
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Content-Type": "application/json",
+                        "X-Unity-Token": rt_host.token,
+                    },
+                )
+                resp = conn.getresponse()
+                rdata = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200, rdata)
+                self.assertEqual(rdata["intent"], "approval_required")
+                self.assertEqual(rdata["target_node"], "laptop-tier0-sandbox")
+                self.assertNotIn("all.service", rdata["approval"]["command_preview"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
