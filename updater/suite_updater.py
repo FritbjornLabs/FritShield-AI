@@ -13,12 +13,15 @@ via `systemctl try-restart`, and exports status for `FritShield-HUD`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -47,6 +50,9 @@ DEFAULT_ALLOWED_SIGNERS_PATH = "/etc/fritshield/updater_allowed_signers"
 DEFAULT_GPG_HOMEDIR = "/etc/fritshield/updater-gnupg"
 DEFAULT_APPROVED_UPDATES_PATH = "/etc/fritshield/approved_updates.json"
 DEFAULT_STAGED_UPDATES_PATH = "/run/sentinel-healer/staged_updates.json"
+DEFAULT_HOST_PUBKEY_PATH = "/etc/fritshield/host_pubkey.ed25519"
+DEFAULT_LAST_HOST_CACHE_PATH = "/var/lib/fritshield/last_host.json"
+DEFAULT_POSTURE_STATE_PATH = "/var/lib/fritshield/posture_state.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
 DEFAULT_NOTIFY_COOLDOWN_SEC = 21600  # 6 hours per repo+error state
 GIT_FETCH_TIMEOUT_SEC = 30
@@ -122,6 +128,8 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
         "gpg_homedir": DEFAULT_GPG_HOMEDIR,
         "approved_updates_path": DEFAULT_APPROVED_UPDATES_PATH,
         "staged_updates_path": DEFAULT_STAGED_UPDATES_PATH,
+        "lan_host_url": "",
+        "host_pubkey_path": DEFAULT_HOST_PUBKEY_PATH,
     }
     if os.path.isfile(conf_path) and not os.path.islink(conf_path):
         try:
@@ -138,7 +146,7 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
                     cfg["unity_disabled"] = bool(data["unity_disabled"])
                 if "require_verified_updates" in data and data["require_verified_updates"] is not None:
                     cfg["require_verified_updates"] = bool(data["require_verified_updates"])
-                for k_path in ("allowed_signers_path", "gpg_homedir", "approved_updates_path", "staged_updates_path"):
+                for k_path in ("allowed_signers_path", "gpg_homedir", "approved_updates_path", "staged_updates_path", "lan_host_url", "host_pubkey_path"):
                     if isinstance(data.get(k_path), str) and data[k_path].strip():
                         cfg[k_path] = data[k_path].strip()
                 if isinstance(data.get("disabled_components"), list):
@@ -573,6 +581,107 @@ def approve_staged_update(
     return {"ok": True, "approved": [{"repo": r, "sha": s} for r, s in targets], "path": approved_updates_path}
 
 
+def resolve_lan_hive_host_url(
+    conf: Optional[Dict[str, Any]] = None,
+    *,
+    last_host_cache_path: str = DEFAULT_LAST_HOST_CACHE_PATH,
+    posture_state_path: str = DEFAULT_POSTURE_STATE_PATH,
+    allow_discovery: bool = True,
+) -> str:
+    """Resolves the paired LAN Host Hive URL (`http://<host-lan-ip>:8790`) on workstations."""
+    explicit = str((conf or {}).get("lan_host_url") or "").strip()
+    if explicit.startswith(("http://", "https://")):
+        return explicit.rstrip("/")
+
+    if last_host_cache_path and os.path.isfile(last_host_cache_path) and not os.path.islink(last_host_cache_path):
+        try:
+            with open(last_host_cache_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            url = str((data or {}).get("url") or "").strip()
+            if url.startswith(("http://", "https://")):
+                return url.rstrip("/")
+        except Exception:
+            pass
+
+    if posture_state_path and os.path.isfile(posture_state_path) and not os.path.islink(posture_state_path):
+        try:
+            with open(posture_state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            hip = str((data or {}).get("hive_host_ip") or "").strip()
+            if hip:
+                return f"http://{hip}:8790"
+        except Exception:
+            pass
+
+    if allow_discovery and not os.path.exists("/usr/local/bin/sentinel-healer"):
+        try:
+            from sentinel_modules.fritnet_transport import discover_hive_host
+            found = discover_hive_host(port=8790, timeout=1.5)
+            if isinstance(found, dict) and str(found.get("url") or "").startswith("http"):
+                return str(found["url"]).rstrip("/")
+        except Exception:
+            pass
+    return ""
+
+
+def fetch_verified_lan_host_manifest(
+    lan_host_url: str,
+    *,
+    host_pubkey_path: str = DEFAULT_HOST_PUBKEY_PATH,
+    timeout: float = 5.0,
+) -> tuple[bool, str, Optional[Dict[str, Any]]]:
+    """
+    Fetches `<lan_host_url>/workstation/version` and cryptographically verifies its
+    Ed25519 signature against the workstation's pinned Host C2 public key.
+    """
+    base = str(lan_host_url or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        return False, "no_lan_host_url", None
+    try:
+        with urllib.request.urlopen(f"{base}/workstation/version", timeout=timeout) as resp:
+            raw = resp.read(65536)
+        manifest = json.loads(raw.decode("utf-8"))
+        if not isinstance(manifest, dict) or not manifest.get("ok"):
+            return False, "invalid_lan_manifest", None
+    except Exception as exc:
+        return False, f"lan_host_unreachable:{type(exc).__name__}", None
+
+    from sentinel_modules.c2_protocol import verify_lan_update_manifest
+
+    ok_sig, reason = verify_lan_update_manifest(manifest, host_pubkey_path=host_pubkey_path)
+    if not ok_sig:
+        return False, reason, None
+    return True, reason, manifest
+
+
+def check_working_tree_clean_for_ff(repo_path: str, target_ref: str) -> tuple[bool, str]:
+    """
+    Checks whether `repo_path` can safely fast-forward to `target_ref`:
+      1. Any modified/staged/deleted *tracked* file (`--untracked-files=no`) blocks auto-pull.
+      2. Untracked files (`??`) are preserved untouched UNLESS an untracked path collides with
+         a path added/modified in `HEAD..<target_ref>`.
+    """
+    tracked_res = _run_git(repo_path, ["status", "--porcelain", "--untracked-files=no"], timeout=10)
+    if tracked_res.returncode != 0 or tracked_res.stdout.strip():
+        return False, "tracked_changes_present"
+
+    untracked_res = _run_git(repo_path, ["ls-files", "--others", "--exclude-standard"], timeout=10)
+    if untracked_res.returncode != 0:
+        return False, "git_ls_files_error"
+    untracked_set = {ln.strip() for ln in (untracked_res.stdout or "").splitlines() if ln.strip()}
+    if not untracked_set:
+        return True, "clean"
+
+    incoming_res = _run_git(repo_path, ["diff", "--name-only", f"HEAD..{target_ref}"], timeout=10)
+    if incoming_res.returncode != 0:
+        return False, "git_diff_error"
+    incoming_set = {ln.strip() for ln in (incoming_res.stdout or "").splitlines() if ln.strip()}
+    collisions = sorted(untracked_set & incoming_set)
+    if collisions:
+        return False, f"untracked_collision:{collisions[0]}"
+    return True, "clean_with_preserved_untracked"
+
+
 def update_single_repo(
     repo: Dict[str, Any],
     *,
@@ -585,6 +694,7 @@ def update_single_repo(
     gpg_homedir: str = DEFAULT_GPG_HOMEDIR,
     approved_updates_path: str = DEFAULT_APPROVED_UPDATES_PATH,
     staged_updates_path: str = DEFAULT_STAGED_UPDATES_PATH,
+    lan_host_manifest: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Fetches upstream commits for one repo, verifies clean working tree,
@@ -602,18 +712,41 @@ def update_single_repo(
     head_res = _run_git(path, ["rev-parse", "--short", "HEAD"], timeout=10)
     old_sha = head_res.stdout.strip() if head_res.returncode == 0 else ""
 
-    try:
-        fetch_res = _run_git(path, ["fetch", "--quiet", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
-    except subprocess.TimeoutExpired:
-        _record_ledger_event(
-            ledger,
-            event_type="suite_auto_update_error",
-            severity="medium",
-            code="FETCH_TIMEOUT",
-            description=f"Timed out fetching {name} ({remote}/{branch})",
-            metadata={"repo": name, "commit": old_sha},
-        )
-        return {"name": name, "path": path, "status": "fetch_error", "commit": old_sha, "error": "fetch_timeout"}
+    target_ref = f"{remote}/{branch}"
+    used_lan_host_git = False
+    lan_git_url = (
+        str((lan_host_manifest or {}).get("git_repo_url") or "").strip()
+        if (name == "sentinel-stack" and isinstance(lan_host_manifest, dict) and lan_host_manifest.get("git_mirror_available"))
+        else ""
+    )
+    fetch_res: Optional[subprocess.CompletedProcess] = None
+    if lan_git_url:
+        try:
+            lan_fetch = _run_git(
+                path,
+                ["fetch", "--quiet", lan_git_url, f"+refs/heads/{branch}:refs/remotes/lan-host/{branch}"],
+                timeout=15,
+            )
+            if lan_fetch.returncode == 0:
+                fetch_res = lan_fetch
+                target_ref = f"lan-host/{branch}"
+                used_lan_host_git = True
+        except subprocess.TimeoutExpired:
+            fetch_res = None
+
+    if fetch_res is None:
+        try:
+            fetch_res = _run_git(path, ["fetch", "--quiet", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update_error",
+                severity="medium",
+                code="FETCH_TIMEOUT",
+                description=f"Timed out fetching {name} ({remote}/{branch})",
+                metadata={"repo": name, "commit": old_sha},
+            )
+            return {"name": name, "path": path, "status": "fetch_error", "commit": old_sha, "error": "fetch_timeout"}
 
     if fetch_res.returncode != 0:
         err_msg = (fetch_res.stderr or "").strip()[:200]
@@ -633,7 +766,7 @@ def update_single_repo(
             "error": err_msg,
         }
 
-    cnt_res = _run_git(path, ["rev-list", "--count", f"HEAD..{remote}/{branch}"], timeout=10)
+    cnt_res = _run_git(path, ["rev-list", "--count", f"HEAD..{target_ref}"], timeout=10)
     behind = 0
     if cnt_res.returncode == 0:
         try:
@@ -668,6 +801,7 @@ def update_single_repo(
                     repo_ctx["_gpg_homedir"] = gpg_homedir
                     repo_ctx["_approved_updates_path"] = approved_updates_path
                     repo_ctx["_staged_updates_path"] = staged_updates_path
+                    repo_ctx["_lan_host_manifest"] = lan_host_manifest
                     try:
                         reconciler(repo_ctx)
                     except Exception as exc:
@@ -750,15 +884,15 @@ def update_single_repo(
     if not auto_update:
         return {"name": name, "path": path, "status": "update_available", "commit": old_sha, "behind": behind}
 
-    dirty_res = _run_git(path, ["status", "--porcelain"], timeout=10)
-    if dirty_res.returncode != 0 or dirty_res.stdout.strip():
+    clean_for_ff, clean_reason = check_working_tree_clean_for_ff(path, target_ref)
+    if not clean_for_ff:
         _record_ledger_event(
             ledger,
             event_type="suite_auto_update_skipped",
             severity="low",
             code="DIRTY_SKIPPED",
-            description=f"Skipped auto-update for {name} ({behind} commit(s) behind): local working tree has uncommitted changes",
-            metadata={"repo": name, "commit": old_sha, "behind": behind},
+            description=f"Skipped auto-update for {name} ({behind} commit(s) behind): {clean_reason}",
+            metadata={"repo": name, "commit": old_sha, "behind": behind, "reason": clean_reason},
         )
         return {"name": name, "path": path, "status": "dirty_skipped", "commit": old_sha, "behind": behind}
 
@@ -770,22 +904,33 @@ def update_single_repo(
     )
     verification_method = "not_required"
     if must_verify:
-        ok_sig, verify_reason, full_cand_sha = verify_repo_commit_integrity(
-            path,
-            f"{remote}/{branch}",
-            repo_name=name,
-            allowed_signers_path=allowed_signers_path,
-            gpg_homedir=gpg_homedir,
-            approved_updates_path=approved_updates_path,
-        )
+        cand_rev = _run_git(path, ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], timeout=10)
+        full_cand_sha = (cand_rev.stdout or "").strip().lower() if cand_rev.returncode == 0 else ""
+        attested_sha = str((lan_host_manifest or {}).get("git_commit") or "").strip().lower()
+        if (
+            name == "sentinel-stack"
+            and len(full_cand_sha) == 40
+            and len(attested_sha) >= 7
+            and full_cand_sha.startswith(attested_sha)
+        ):
+            ok_sig, verify_reason = True, f"host_lan_ed25519:{full_cand_sha[:12]}"
+        else:
+            ok_sig, verify_reason, full_cand_sha = verify_repo_commit_integrity(
+                path,
+                target_ref,
+                repo_name=name,
+                allowed_signers_path=allowed_signers_path,
+                gpg_homedir=gpg_homedir,
+                approved_updates_path=approved_updates_path,
+            )
         if not ok_sig:
-            cand_diff = _run_git(path, ["diff", "--name-only", f"HEAD..{remote}/{branch}"], timeout=10)
+            cand_diff = _run_git(path, ["diff", "--name-only", f"HEAD..{target_ref}"], timeout=10)
             cand_files = [f.strip() for f in (cand_diff.stdout or "").splitlines() if f.strip()] if cand_diff.returncode == 0 else []
             record_staged_update(
                 repo_name=name,
                 repo_path=path,
                 current_commit=old_sha,
-                candidate_commit=full_cand_sha or f"{remote}/{branch}",
+                candidate_commit=full_cand_sha or target_ref,
                 reason=verify_reason,
                 changed_files=cand_files,
                 staged_updates_path=staged_updates_path,
@@ -815,7 +960,10 @@ def update_single_repo(
             }
         verification_method = verify_reason
 
-    pull_res = _run_git(path, ["pull", "--ff-only", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
+    if used_lan_host_git:
+        pull_res = _run_git(path, ["merge", "--ff-only", target_ref], timeout=GIT_FETCH_TIMEOUT_SEC)
+    else:
+        pull_res = _run_git(path, ["pull", "--ff-only", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
     if pull_res.returncode != 0:
         err_msg = (pull_res.stderr or "").strip()[:200]
         _record_ledger_event(
@@ -857,6 +1005,7 @@ def update_single_repo(
         repo_ctx["_gpg_homedir"] = gpg_homedir
         repo_ctx["_approved_updates_path"] = approved_updates_path
         repo_ctx["_staged_updates_path"] = staged_updates_path
+        repo_ctx["_lan_host_manifest"] = lan_host_manifest
         try:
             reconciler(repo_ctx)
         except Exception as exc:
@@ -891,6 +1040,8 @@ def update_single_repo(
         "name": name,
         "path": path,
         "status": "updated",
+        "source": "lan_host" if used_lan_host_git else remote,
+        "verified_by": verification_method,
         "old_commit": old_sha,
         "commit": new_sha,
         "changed_files": changed_files[:50],
@@ -977,14 +1128,26 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
     changed_files = [str(f) for f in (repo.get("_changed_files") or [])]
 
     if os.path.isdir(os.path.join(repo_path, ".git")):
-        ok_sig, sig_reason, head_full = verify_repo_commit_integrity(
-            repo_path,
-            "HEAD",
-            repo_name=repo_name or os.path.basename(repo_path),
-            allowed_signers_path=str(repo.get("_allowed_signers_path") or DEFAULT_ALLOWED_SIGNERS_PATH),
-            gpg_homedir=str(repo.get("_gpg_homedir") or DEFAULT_GPG_HOMEDIR),
-            approved_updates_path=str(repo.get("_approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
-        )
+        head_rev = _run_git(repo_path, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=10)
+        head_full = (head_rev.stdout or "").strip().lower() if head_rev.returncode == 0 else ""
+        lan_man = repo.get("_lan_host_manifest") if isinstance(repo.get("_lan_host_manifest"), dict) else None
+        attested_sha = str((lan_man or {}).get("git_commit") or "").strip().lower()
+        if (
+            repo_name == "sentinel-stack"
+            and len(head_full) == 40
+            and len(attested_sha) >= 7
+            and head_full.startswith(attested_sha)
+        ):
+            ok_sig, sig_reason = True, f"host_lan_ed25519:{head_full[:12]}"
+        else:
+            ok_sig, sig_reason, head_full = verify_repo_commit_integrity(
+                repo_path,
+                "HEAD",
+                repo_name=repo_name or os.path.basename(repo_path),
+                allowed_signers_path=str(repo.get("_allowed_signers_path") or DEFAULT_ALLOWED_SIGNERS_PATH),
+                gpg_homedir=str(repo.get("_gpg_homedir") or DEFAULT_GPG_HOMEDIR),
+                approved_updates_path=str(repo.get("_approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
+            )
         if not ok_sig:
             record_staged_update(
                 repo_name=repo_name or os.path.basename(repo_path),
@@ -1480,6 +1643,118 @@ def ensure_unity_coinstall_upgrade(
     return out_repos, None
 
 
+def check_and_upgrade_lan_host_deb(
+    lan_host_manifest: Dict[str, Any],
+    *,
+    auto_update: bool = True,
+    ledger: Optional[ForensicLedger] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Host-first LAN `.deb` auto-updater for workstations where `fritshield-unity-node`
+    is installed. Uses the Ed25519-verified Host `/workstation/version` manifest,
+    compares Debian versions via `dpkg --compare-versions`, verifies exact SHA-256
+    and byte size of the downloaded `.deb`, and installs cleanly without external internet.
+    """
+    if os.geteuid() != 0 or os.path.exists("/usr/local/bin/sentinel-healer"):
+        return None
+    if not isinstance(lan_host_manifest, dict) or not lan_host_manifest.get("node_deb_available"):
+        return None
+
+    pkg = "fritshield-unity-node"
+    try:
+        q = subprocess.run(
+            ["dpkg-query", "-W", "-f=${db:Status-Abbrev}|${Version}", pkg],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if q.returncode != 0 or "|" not in q.stdout:
+            return None
+        st, installed_ver = q.stdout.strip().split("|", 1)
+        if not st.strip().startswith("ii") or not installed_ver.strip():
+            return None
+        installed_ver = installed_ver.strip()
+    except Exception:
+        return None
+
+    remote_ver = str(lan_host_manifest.get("version") or "").strip()
+    deb_url = str(lan_host_manifest.get("deb_url") or "").strip()
+    expected_sha = str(lan_host_manifest.get("sha256") or "").strip().lower()
+    expected_size = int(lan_host_manifest.get("size_bytes") or 0)
+    if not remote_ver or not deb_url or len(expected_sha) != 64 or expected_size <= 0:
+        return None
+
+    cmp_res = subprocess.run(
+        ["dpkg", "--compare-versions", remote_ver, "gt", installed_ver],
+        capture_output=True,
+        timeout=5,
+    )
+    if cmp_res.returncode != 0:
+        return {"status": "up_to_date", "source": "lan_host", "installed": {pkg: installed_ver}, "host_version": remote_ver}
+
+    if not auto_update:
+        return {
+            "status": "update_available",
+            "source": "lan_host",
+            "installed": {pkg: installed_ver},
+            "available": {pkg: remote_ver},
+        }
+
+    fd, tmp_deb = tempfile.mkstemp(prefix="fritshield-lan-node-", suffix=".deb")
+    try:
+        os.fchmod(fd, 0o600)
+        with urllib.request.urlopen(deb_url, timeout=30) as resp:
+            payload = resp.read(max(expected_size + 1024, 32 * 1024 * 1024))
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+
+        actual_sha = hashlib.sha256(payload).hexdigest().lower()
+        if len(payload) != expected_size or actual_sha != expected_sha:
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update_error",
+                severity="critical",
+                code="LAN_DEB_HASH_MISMATCH",
+                description=f"Refused LAN Host .deb for {pkg}: size/SHA-256 mismatch (expected {expected_sha[:12]}, got {actual_sha[:12]})",
+                metadata={"deb_url": deb_url, "expected_sha256": expected_sha, "actual_sha256": actual_sha},
+            )
+            return {"status": "integrity_mismatch", "source": "lan_host", "error": "sha256_or_size_mismatch"}
+
+        env = dict(os.environ)
+        env["DEBIAN_FRONTEND"] = "noninteractive"
+        inst = subprocess.run(["dpkg", "-i", tmp_deb], env=env, capture_output=True, text=True, timeout=180)
+        if inst.returncode != 0:
+            subprocess.run(["apt-get", "install", "-f", "-y", "-qq"], env=env, capture_output=True, text=True, timeout=180)
+            q2 = subprocess.run(["dpkg-query", "-W", "-f=${Version}", pkg], capture_output=True, text=True, timeout=5)
+            if q2.returncode != 0 or q2.stdout.strip() != remote_ver:
+                err = (inst.stderr or inst.stdout or "").strip()[:200]
+                return {"status": "lan_deb_install_error", "source": "lan_host", "error": err}
+
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update",
+            severity="info",
+            code="LAN_HOST_DEB_UPDATED",
+            description=f"Upgraded {pkg} ({installed_ver} -> {remote_ver}) directly from Ed25519-verified LAN Host",
+            metadata={"package": pkg, "old_version": installed_ver, "new_version": remote_ver, "sha256": actual_sha, "deb_url": deb_url},
+        )
+        return {
+            "status": "updated",
+            "source": "lan_host",
+            "installed": {pkg: remote_ver},
+            "upgraded": {pkg: {"old_version": installed_ver, "new_version": remote_ver}},
+        }
+    except Exception as exc:
+        return {"status": "lan_deb_error", "source": "lan_host", "error": str(exc)[:200]}
+    finally:
+        try:
+            if os.path.exists(tmp_deb):
+                os.unlink(tmp_deb)
+        except OSError:
+            pass
+
+
 def check_and_upgrade_apt_packages(
     *,
     auto_update: bool = True,
@@ -1703,6 +1978,23 @@ def run_update_cycle(
         )
         if unity_err is not None:
             pre_results.append(unity_err)
+    lan_host_url = ""
+    verified_lan_manifest: Optional[Dict[str, Any]] = None
+    lan_verify_status = ""
+    is_workstation_host = not os.path.exists("/usr/local/bin/sentinel-healer")
+    if is_workstation_host and (manifest_path == DEFAULT_REPOS_MANIFEST or bool(cfg.get("lan_host_url"))):
+        lan_host_url = resolve_lan_hive_host_url(
+            cfg,
+            allow_discovery=(manifest_path == DEFAULT_REPOS_MANIFEST),
+        )
+        if lan_host_url:
+            ok_lan, lan_verify_status, verified_lan_manifest = fetch_verified_lan_host_manifest(
+                lan_host_url,
+                host_pubkey_path=str(cfg.get("host_pubkey_path") or DEFAULT_HOST_PUBKEY_PATH),
+            )
+            if not ok_lan:
+                verified_lan_manifest = None
+
     results = pre_results + [
         update_single_repo(
             r,
@@ -1715,6 +2007,7 @@ def run_update_cycle(
             gpg_homedir=str(cfg.get("gpg_homedir") or DEFAULT_GPG_HOMEDIR),
             approved_updates_path=str(cfg.get("approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
             staged_updates_path=str(cfg.get("staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH),
+            lan_host_manifest=verified_lan_manifest,
         )
         for r in repos
     ]
@@ -1727,11 +2020,18 @@ def run_update_cycle(
 
     apt_status: Optional[Dict[str, Any]] = None
     if os.geteuid() == 0 and reconciler is _default_reconciler and manifest_path == DEFAULT_REPOS_MANIFEST:
-        apt_status = check_and_upgrade_apt_packages(
-            auto_update=cfg["auto_update"],
-            unity_opted_out=unity_opted_out,
-            ledger=ledger,
-        )
+        if verified_lan_manifest is not None:
+            apt_status = check_and_upgrade_lan_host_deb(
+                verified_lan_manifest,
+                auto_update=cfg["auto_update"],
+                ledger=ledger,
+            )
+        if apt_status is None:
+            apt_status = check_and_upgrade_apt_packages(
+                auto_update=cfg["auto_update"],
+                unity_opted_out=unity_opted_out,
+                ledger=ledger,
+            )
 
     summary_payload: Dict[str, Any] = {
         "last_check_epoch": round(time.time(), 3),
@@ -1745,6 +2045,14 @@ def run_update_cycle(
     }
     if apt_status is not None:
         summary_payload["apt_packages"] = apt_status
+    if lan_host_url:
+        summary_payload["lan_host"] = {
+            "url": lan_host_url,
+            "verified": verified_lan_manifest is not None,
+            "status": lan_verify_status,
+            "host_version": (verified_lan_manifest or {}).get("version"),
+            "host_git_commit": (verified_lan_manifest or {}).get("git_short_commit"),
+        }
     if ollama_health is not None:
         summary_payload["ollama_health"] = ollama_health
     summary = redact_secrets_in_obj(summary_payload)

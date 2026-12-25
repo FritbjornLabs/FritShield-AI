@@ -71,6 +71,7 @@ CANONICAL_DOMAIN_C2_POLL = b"FRITSHIELD_C2_POLL_V1\x00"
 CANONICAL_DOMAIN_C2_ACK = b"FRITSHIELD_C2_ACK_V1\x00"
 CANONICAL_DOMAIN_QUORUM_REQ = b"FRITSHIELD_QUORUM_REQ_V1\x00"
 CANONICAL_DOMAIN_AI_ADVISORY = b"FRITSHIELD_AI_ADVISORY_V1\x00"
+CANONICAL_DOMAIN_LAN_UPDATE = b"FRITSHIELD_LAN_UPDATE_V1\x00"
 HKDF_NODE_HMAC_INFO = b"FRITSHIELD_NODE_HMAC_ROTATE_V1"
 
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
@@ -1200,6 +1201,25 @@ class HostC2Signer:
         """Validates and Ed25519-signs an unsigned `c2_directive` dictionary."""
         return self._sign_model_dict(C2DirectiveEnvelope, CANONICAL_DOMAIN_C2, payload)
 
+    def sign_lan_update_manifest(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
+        """Signs a Host-served LAN workstation update manifest with the Host Ed25519 C2 key."""
+        signed_fields = {
+            "package": str(manifest.get("package") or ""),
+            "version": str(manifest.get("version") or ""),
+            "sha256": str(manifest.get("sha256") or ""),
+            "size_bytes": int(manifest.get("size_bytes") or 0),
+            "git_commit": str(manifest.get("git_commit") or ""),
+            "git_short_commit": str(manifest.get("git_short_commit") or ""),
+        }
+        canon = CANONICAL_DOMAIN_LAN_UPDATE + json.dumps(
+            signed_fields, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        sig_b64 = base64.b64encode(self._privkey.sign(canon)).decode("ascii")
+        out = dict(manifest)
+        out.update(signed_fields)
+        out["ed25519_signature"] = sig_b64
+        return out
+
     def sign_directive(
         self,
         *,
@@ -1291,6 +1311,37 @@ class HostC2Signer:
         candidate["ed25519_signature"] = sig_b64
         parse_json_payload_bounded(candidate)
         return candidate
+
+
+def verify_lan_update_manifest(
+    manifest: Dict[str, Any],
+    host_pubkey_path: str = DEFAULT_HOST_PUBKEY_PATH,
+) -> Tuple[bool, str]:
+    """Verifies a Host-served LAN update manifest against the workstation's pinned Host Ed25519 public key."""
+    if not isinstance(manifest, dict):
+        return False, "invalid_manifest_object"
+    sig_b64 = str(manifest.get("ed25519_signature") or "").strip()
+    if not sig_b64:
+        return False, "missing_ed25519_signature"
+    if not host_pubkey_path or os.path.islink(host_pubkey_path) or not os.path.isfile(host_pubkey_path):
+        return False, f"missing_pinned_host_pubkey:{host_pubkey_path}"
+    try:
+        pub = load_pinned_host_pubkey(host_pubkey_path)
+        signed_fields = {
+            "package": str(manifest.get("package") or ""),
+            "version": str(manifest.get("version") or ""),
+            "sha256": str(manifest.get("sha256") or ""),
+            "size_bytes": int(manifest.get("size_bytes") or 0),
+            "git_commit": str(manifest.get("git_commit") or ""),
+            "git_short_commit": str(manifest.get("git_short_commit") or ""),
+        }
+        canon = CANONICAL_DOMAIN_LAN_UPDATE + json.dumps(
+            signed_fields, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        pub.verify(base64.b64decode(sig_b64), canon)
+        return True, f"host_ed25519_verified:{signed_fields['version'] or signed_fields['git_short_commit']}"
+    except (InvalidSignature, ValueError, TypeError, OSError) as exc:
+        return False, f"bad_ed25519_signature:{type(exc).__name__}"
 
 
 def sign_c2_hmac_payload(domain_tag: bytes, payload: Dict[str, Any], token: str) -> Dict[str, Any]:
