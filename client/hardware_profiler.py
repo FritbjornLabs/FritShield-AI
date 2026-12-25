@@ -303,6 +303,12 @@ def write_tier_config(profile: Dict[str, Any], config_path: str = DEFAULT_TIER_C
             os.fchmod(fd, 0o640)
         except OSError:
             pass
+        if getattr(os, "geteuid", lambda: 1)() == 0:
+            try:
+                import grp
+                os.fchown(fd, 0, grp.getgrnam("fritshield").gr_gid)
+            except (ImportError, KeyError, OSError):
+                pass
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(profile, f, indent=2, sort_keys=True)
             f.write("\n")
