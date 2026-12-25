@@ -155,6 +155,10 @@
           <button id="btn-genui-mode-new" class="btn btn-sm active" type="button">Generate New UI</button>
           <button id="btn-genui-mode-refine" class="btn btn-sm" type="button">Refine Current</button>
         </div>
+        <select id="genui-target-node" class="compact-select" aria-label="Target node for GenUI or operational dispatch" title="Target Local Host or a paired node">
+          <option value="local">Local (Host)</option>
+          <option value="*">* (All Nodes)</option>
+        </select>
         <input id="genui-prompt-input" type="text" placeholder="Describe any custom UI to generate (e.g. 'build a containment war room for laptop-tier0-sandbox', 'build an all-in-one tabbed admin cockpit', 'build a service manager with restart form')..." autocomplete="off">
         <button class="btn btn-primary" type="submit">Synthesize UI</button>
       </form>

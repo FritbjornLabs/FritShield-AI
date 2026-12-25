@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import threading
 import time
@@ -36,6 +37,10 @@ FORBIDDEN_PUBLISH_TOKENS = (
     "publish-release",
     "sftp-mirror",
     "repo-push",
+    "release.sh",
+    "sync-all-repos.py",
+    "mirror_sftp.py",
+    "sync-status.sh",
 )
 
 ALLOWED_SCAN_ROOTS = ("/tmp", "/var/tmp", "/home")
@@ -168,7 +173,7 @@ class PendingApproval:
 
     def to_public_dict(self) -> Dict[str, Any]:
         d = asdict(self)
-        d["command_preview"] = " ".join(self.argv)
+        d["command_preview"] = shlex.join(self.argv)
         return d
 
 
@@ -937,29 +942,71 @@ class SkillExecutor:
             clean["path"] = scan_path
             argv = ["clamscan", "--infected", "--no-summary", scan_path]
         elif spec.id == "restart_sentinel_service":
-            svc = str(params.get("service") or "").strip()
             allowed = ALLOWED_RESTART_SERVICES_HOST if self.role == "host" else ALLOWED_RESTART_SERVICES_NODE
-            if svc not in allowed:
-                raise SkillSecurityError(f"Service {svc!r} not in allowlist for role={self.role}: {allowed}")
-            clean["service"] = svc
-            argv = [
-                "pkexec",
-                "/bin/sh",
-                "-c",
-                (
-                    'svc="$1"; '
-                    'if [ -L "/etc/systemd/system/${svc}" ] && [ "$(readlink "/etc/systemd/system/${svc}" 2>/dev/null || true)" = "/dev/null" ]; then '
-                    'rm -f "/etc/systemd/system/${svc}"; '
-                    'fi; '
-                    '/usr/bin/systemctl unmask "$svc" >/dev/null 2>&1 || true; '
-                    '/usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true; '
-                    '/usr/bin/systemctl reset-failed "$svc" >/dev/null 2>&1 || true; '
-                    '/usr/bin/systemctl enable "$svc" >/dev/null 2>&1 || true; '
-                    'exec /usr/bin/systemctl restart "$svc"'
-                ),
-                "_",
-                svc,
-            ]
+            raw_services = params.get("services")
+            raw_svc = str(params.get("service") or "").strip()
+            if raw_svc.lower() == "all.service":
+                raise SkillSecurityError("'all.service' is invalid; use service='all' to target allowlisted units")
+            if isinstance(raw_services, (list, tuple)) and len(raw_services) > 0:
+                units_to_restart: List[str] = []
+                for item_u in raw_services:
+                    u_clean = str(item_u or "").strip()
+                    if u_clean not in allowed:
+                        raise SkillSecurityError(f"Service {u_clean!r} not in allowlist for role={self.role}: {allowed}")
+                    if u_clean not in units_to_restart:
+                        units_to_restart.append(u_clean)
+            elif raw_svc.lower() in ("all", "*"):
+                units_to_restart = list(allowed)
+            else:
+                if raw_svc not in allowed:
+                    raise SkillSecurityError(f"Service {raw_svc!r} not in allowlist for role={self.role}: {allowed}")
+                units_to_restart = [raw_svc]
+
+            if len(units_to_restart) == 1:
+                svc = units_to_restart[0]
+                clean["service"] = svc
+                argv = [
+                    "pkexec",
+                    "/bin/sh",
+                    "-c",
+                    (
+                        'svc="$1"; '
+                        'if [ -L "/etc/systemd/system/${svc}" ] && [ "$(readlink "/etc/systemd/system/${svc}" 2>/dev/null || true)" = "/dev/null" ]; then '
+                        'rm -f "/etc/systemd/system/${svc}"; '
+                        'fi; '
+                        '/usr/bin/systemctl unmask "$svc" >/dev/null 2>&1 || true; '
+                        '/usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true; '
+                        '/usr/bin/systemctl reset-failed "$svc" >/dev/null 2>&1 || true; '
+                        '/usr/bin/systemctl enable "$svc" >/dev/null 2>&1 || true; '
+                        'exec /usr/bin/systemctl restart "$svc"'
+                    ),
+                    "_",
+                    svc,
+                ]
+            else:
+                clean["service"] = "all"
+                clean["services"] = units_to_restart
+                argv = [
+                    "pkexec",
+                    "/bin/sh",
+                    "-c",
+                    (
+                        'for u in "$@"; do '
+                        'if [ -L "/etc/systemd/system/${u}" ] && [ "$(readlink "/etc/systemd/system/${u}" 2>/dev/null || true)" = "/dev/null" ]; then '
+                        'rm -f "/etc/systemd/system/${u}"; '
+                        'fi; '
+                        '/usr/bin/systemctl unmask "$u" >/dev/null 2>&1 || true; '
+                        'done; '
+                        '/usr/bin/systemctl daemon-reload >/dev/null 2>&1 || true; '
+                        'for u in "$@"; do '
+                        '/usr/bin/systemctl reset-failed "$u" >/dev/null 2>&1 || true; '
+                        '/usr/bin/systemctl enable "$u" >/dev/null 2>&1 || true; '
+                        'done; '
+                        'exec /usr/bin/systemctl restart "$@"'
+                    ),
+                    "_",
+                    *units_to_restart,
+                ]
         elif spec.id == "pull_suite_updates":
             argv = ["pkexec", "/usr/bin/python3", "/opt/sentinel-healer/updater/suite_updater.py", "--check-now"]
         elif spec.id == "pause_monitoring":
@@ -1161,7 +1208,10 @@ class SkillExecutor:
         elif spec.id == "post_install_doctor_fix":
             argv = ["pkexec", "/usr/bin/bash", _resolve_script_path("scripts/post-install-check.sh"), "--fix"]
         elif spec.id == "bashcraft_exec":
-            clean_cmd = str(params.get("cmd") or "").strip()
+            raw_cmd_val = params.get("cmd")
+            if not isinstance(raw_cmd_val, str) or any(ch in raw_cmd_val for ch in ("\x00", "\r", "\x1b")):
+                raise SkillSecurityError("Explicit visible command string without control characters is required")
+            clean_cmd = raw_cmd_val.strip()
             if not clean_cmd:
                 raise SkillSecurityError("Command string cannot be empty")
             for pattern in (";rm -rf /", "mkfs", "> /dev/sd", "dd if="):
@@ -1454,10 +1504,31 @@ class SkillExecutor:
         if not approve:
             self.audit.append(
                 "skill_rejected",
-                {"approval_id": approval_id, "skill_id": item.skill_id, "actor": actor},
+                {
+                    "approval_id": approval_id,
+                    "skill_id": item.skill_id,
+                    "actor": actor,
+                    "role": self.role,
+                    "initiating_device": item.requested_by,
+                    "exact_command": shlex.join(item.argv),
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                },
             )
             return {"ok": True, "status": "rejected", "approval_id": approval_id, "skill_id": item.skill_id}
 
+        self.audit.append(
+            "skill_approved",
+            {
+                "approval_id": approval_id,
+                "skill_id": item.skill_id,
+                "actor": actor,
+                "role": self.role,
+                "initiating_device": item.requested_by,
+                "argv": item.argv,
+                "exact_command": shlex.join(item.argv),
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+        )
         spec = self.get_skill(item.skill_id)
         return self._execute_argv(
             spec,
@@ -1523,6 +1594,7 @@ class SkillExecutor:
                 mode = "timeout"
 
         duration_ms = round((time.time() - started) * 1000, 1)
+        exact_cmd = shlex.join(argv)
         result = {
             "ok": rc == 0 or (spec.id in ("service_status", "ssh_status", "firewall_status", "auditd_status") and rc in (0, 3)),
             "status": "executed",
@@ -1531,7 +1603,7 @@ class SkillExecutor:
             "title": spec.title,
             "risk": spec.risk,
             "approval_id": approval_id,
-            "command_preview": " ".join(argv),
+            "command_preview": exact_cmd,
             "returncode": rc,
             "duration_ms": duration_ms,
             "output": output,
@@ -1551,12 +1623,16 @@ class SkillExecutor:
             "skill_executed",
             {
                 "skill_id": spec.id,
+                "role": self.role,
                 "risk": spec.risk,
                 "mode": mode,
                 "approval_id": approval_id,
                 "requested_by": requested_by,
+                "argv": argv,
+                "exact_command": exact_cmd,
                 "returncode": rc,
                 "duration_ms": duration_ms,
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
         )
         return result

@@ -9,11 +9,15 @@ ExecStart=/usr/bin/python3 /opt/sentinel-healer/updater/suite_updater.py --daemo
 Restart=always
 RestartSec=30
 Nice=10
+Environment=FRITSHIELD_REQUIRE_VERIFIED_UPDATES=1
 RuntimeDirectory=sentinel-healer
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+SystemCallArchitectures=native
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=fritshield-updater

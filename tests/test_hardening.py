@@ -1109,6 +1109,63 @@ class TestPromptShieldAndBootIntegritySelfTest(unittest.TestCase):
         queued = edr.drain_realtime_findings()
         self.assertTrue(any(f["code"] == "EDR_FANOTIFY_EXEC_BLOCKED" for f in queued))
 
+    def test_clamav_daily_freshness_ignores_old_main_cvd_and_skips_conflicting_freshclam(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = DummyLogger()
+            executor = self_healer.SafeExecutor(logger, dry_run=False, auto_yes=True)
+            cfg = {
+                "global": {
+                    "state_file": str(Path(tmp) / "state.json"),
+                    "vault_dir": str(Path(tmp) / "vault"),
+                    "quarantine_dir": str(Path(tmp) / "quarantine"),
+                    "forensics_dir": str(Path(tmp) / "forensics"),
+                    "forensic_ledger_path": str(Path(tmp) / "ledger.jsonl"),
+                    "baseline_storage_path": str(Path(tmp) / "baseline.json"),
+                },
+                "local_sentinel": {
+                    "enabled": True,
+                    "critical_services": [],
+                    "malware_protection": {"stale_db_threshold_days": 7},
+                },
+                "ai_advisor": {"enabled": False},
+            }
+            eng = self_healer.LocalSentinelEngine(executor, logger, cfg)
+            now = time.time()
+            real_exists = os.path.exists
+            real_mtime = os.path.getmtime
+
+            def fake_exists(p: str) -> bool:
+                if p in ("/var/lib/clamav", "/var/lib/clamav/daily.cld", "/var/lib/clamav/main.cvd"):
+                    return True
+                if p == "/var/lib/clamav/daily.cvd":
+                    return False
+                return real_exists(p)
+
+            def fake_mtime(p: str) -> float:
+                if p == "/var/lib/clamav/daily.cld":
+                    return now - 3600.0  # 1 hour old (fresh!)
+                if p == "/var/lib/clamav/main.cvd":
+                    return now - (30 * 86400.0)  # 30 days old baseline DB
+                return real_mtime(p)
+
+            with mock.patch("os.path.exists", side_effect=fake_exists), mock.patch("os.path.getmtime", side_effect=fake_mtime):
+                anoms = eng.check_services_and_malware(include_malware_scan=False)
+            self.assertFalse(any(a.code == "CLAMAV_DB_STALE" for a in anoms))
+
+            # When clamav-freshclam.service is active, update_freshclam must NOT invoke `freshclam --stdout`
+            stale_anom = self_healer.Anomaly(
+                "local", "clamav_database", self_healer.Severity.MEDIUM, "CLAMAV_DB_STALE", "stale", "update_freshclam", {}
+            )
+            with (
+                mock.patch.object(executor, "run_read_only", return_value=(0, "active\n", "")),
+                mock.patch.object(executor, "run_remediation") as m_rem,
+            ):
+                res = eng.remediate_anomaly(stale_anom)
+                self.assertTrue(res.success)
+                m_rem.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

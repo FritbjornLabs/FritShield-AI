@@ -123,6 +123,91 @@ class CloudKeyStore:
         }
 
 
+_UI_ARTIFACT_RE = re.compile(
+    r"\b(?:ui|genui|layout|dashboard|workspace|widgets?|panels?|view|cockpit|war\s*room|warroom|"
+    r"wizard|manager|workbench|station|forms?|charts?|sparklines?|tables?|tabs|tabbed|preset|"
+    r"system\s+monitor|live\s+monitor)\b",
+    re.IGNORECASE,
+)
+_UI_BUILD_VERB_RE = re.compile(
+    r"\b(?:build|create|generate|design|compose|make|redesign|synthesize|customize|switch\s+to)\b",
+    re.IGNORECASE,
+)
+_UI_REFINE_RE = re.compile(
+    r"\b(?:add\s+(?:a\s+)?(?:widget|panel|chart|table|form|tab|button)|remove\s+(?:widget|panel)|"
+    r"rename\s+workspace|full\s+width|half\s+width|two\s+columns)\b",
+    re.IGNORECASE,
+)
+_SERVICE_WIDE_TOKENS = frozenset({"all", "all.service", "*", "services", "services.service", "fritshield", "fritshield.service", "every", "every.service"})
+_SERVICE_SHORT_ALIASES = {
+    "healer": "sentinel-healer.service",
+    "sentinel-healer": "sentinel-healer.service",
+    "hive": "fritnet-host-hive.service",
+    "host-hive": "fritnet-host-hive.service",
+    "fritnet-host-hive": "fritnet-host-hive.service",
+    "client-ai": "fritnet-client-ai.service",
+    "fritnet-client-ai": "fritnet-client-ai.service",
+    "updater": "fritshield-updater.service",
+    "fritshield-updater": "fritshield-updater.service",
+    "ollama": "ollama.service",
+    "clamav": "clamav-daemon.service",
+    "clamav-daemon": "clamav-daemon.service",
+    "freshclam": "clamav-freshclam.service",
+    "clamav-freshclam": "clamav-freshclam.service",
+    "auditd": "auditd.service",
+    "ssh": "ssh.service",
+    "sshd": "ssh.service",
+}
+
+
+def normalize_service_unit_token(raw_svc: str, *, role: str = "host") -> str:
+    """Normalizes natural-language service names and prevents `all.service` generation."""
+    tok = str(raw_svc or "").strip()
+    low = tok.lower()
+    if low in _SERVICE_WIDE_TOKENS:
+        return "all"
+    stem = low[:-8] if low.endswith(".service") else low
+    if stem in _SERVICE_WIDE_TOKENS:
+        return "all"
+    if stem == "clamav" and role == "node":
+        return "clamav-freshclam.service"
+    if stem in _SERVICE_SHORT_ALIASES:
+        return _SERVICE_SHORT_ALIASES[stem]
+    return tok if tok.endswith(".service") else f"{tok}.service"
+
+
+def is_pure_ui_synthesis_prompt(text: str, *, mode: str = "generate") -> bool:
+    """
+    Distinguishes pure GenUI workspace synthesis/refinement prompts (e.g.
+    'build a service manager with restart form', 'build a containment war room for <node>')
+    from operational commands ('restart all services', 'check services on <node>',
+    'send <node> a command to ...').
+    """
+    clean = str(text or "").strip()
+    if not clean:
+        return False
+    low = clean.lower()
+    if low.startswith(("/ui ", "/genui ", "/layout")):
+        return True
+    if low.startswith("/"):
+        return False
+    if any(tok in low for tok in ("git push", "sftp-mirror", "publish-release", "repo-push", "release.sh", "sync-all-repos.py", "mirror_sftp.py", "sync-status.sh")):
+        return False
+    if re.search(r"\bsend\s+[A-Za-z0-9._-]+\s+a\s+command\b|\bsend\s+a?\s*command\s+to\b", low):
+        return False
+    if mode == "refine" and _UI_REFINE_RE.search(low):
+        return True
+    has_ui_noun = bool(_UI_ARTIFACT_RE.search(low))
+    if not has_ui_noun:
+        return False
+    if _UI_BUILD_VERB_RE.search(low) or _UI_REFINE_RE.search(low):
+        return True
+    if any(w in low for w in ("war room", "warroom", "cockpit", "dashboard", "genui", "layout", "wizard", "workbench")):
+        if not re.match(r"^\s*(?:restart|unmask|stop|start|check|status|run|execute|attest|lockdown|revoke|scan)\b", low):
+            return True
+    return False
+
+
 class UnityAIRouter:
     """
     Routes natural-language prompts and `/slash` CLI-in-UI commands across:
@@ -258,6 +343,95 @@ class UnityAIRouter:
     def _allowed_skill_ids(self) -> set[str]:
         return {s["id"] for s in self.executor.list_skills()}
 
+    def _fleet_node_map(self) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for n in self.hive_bus.get_fleet_snapshot().get("nodes") or []:
+            nid = str(n.get("node_id") or "").strip()
+            if nid:
+                out[nid.lower()] = nid
+        return out
+
+    def _extract_remote_operational_target(self, text: str) -> Optional[Tuple[str, str]]:
+        """
+        Detects operational prompts targeting a specific remote node even when the selector is 'local',
+        such as 'send <node> a command to ...', 'check services on <node>', or 'restart all services on <node>'.
+        Preserves local Host skills like 'open remote terminal to <node>', 'suggest next steps for <node>',
+        and 'send /local/file to <node>'.
+        """
+        clean = str(text or "").strip()
+        low = clean.lower()
+        node_map = self._fleet_node_map()
+
+        def _resolve_nid(cand: str) -> Optional[str]:
+            c = cand.strip()
+            cl = c.lower()
+            if cl in ("all", "all-nodes", "fleet", "*"):
+                return "*"
+            if cl in node_map:
+                return node_map[cl]
+            if cl not in ("host", "local", "localhost", "me", "stage", "hud", "system", "node", "nodes", "services", "service"):
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,63}", c) and ("-" in c or "." in c):
+                    return c
+            return None
+
+        # 1. "send <node> a command to <cmd>" / "tell <node> to <cmd>"
+        m_send_cmd = re.match(
+            r"^\s*(?:send|dispatch)\s+([A-Za-z0-9._*-]+)\s+(?:a\s+)?command\s+(?:to\s+|:\s*)(.+)$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m_send_cmd:
+            nid = _resolve_nid(m_send_cmd.group(1))
+            if nid:
+                return nid, m_send_cmd.group(2).strip()
+
+        m_cmd_to = re.match(
+            r"^\s*(?:send|run|execute|dispatch)\s+(?:a\s+)?command\s+(?:on|to)\s+([A-Za-z0-9._*-]+)\s*(?:to\s+|:\s*)(.+)$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m_cmd_to:
+            nid = _resolve_nid(m_cmd_to.group(1))
+            if nid:
+                return nid, m_cmd_to.group(2).strip()
+
+        # Do not hijack local Host skills that intentionally operate on a node_id parameter
+        if any(
+            p in low
+            for p in (
+                "remote terminal", "terminal into", "ssh into", "remote admin", "intervene on",
+                "tunnel into", "remote tunnel", "remote shell", "pop up terminal", "popup terminal",
+                "next step", "suggest step", "suggest action", "recommend", "what should i do", "triage ",
+                "download ", "pull file", "get file", "copy file from", "fetch file from",
+            )
+        ):
+            return None
+        if re.search(r"\b(?:send|upload|transfer)\s+(?:file\s+)?(?:/|~/|\./)", low):
+            return None
+
+        # 2. Operational service/status/restart/check "... on <paired_node>"
+        m_on = re.match(r"^(.+?)\s+(?:on|for)\s+([A-Za-z0-9._*-]+)\s*\??$", clean, re.IGNORECASE)
+        if m_on:
+            prefix_cmd = m_on.group(1).strip()
+            plow = prefix_cmd.lower()
+            raw_cand = m_on.group(2).strip()
+            # Only match paired fleet nodes (or explicit multi-segment hostnames) for operational verbs
+            if any(w in plow for w in ("restart", "unmask", "service", "services", "status", "health", "disk", "uptime", "scan", "clam", "ollama")):
+                if not any(w in plow for w in ("posture", "revoke", "remove", "delete", "unpair")):
+                    if raw_cand.lower() in node_map or raw_cand == "*":
+                        return ("*" if raw_cand == "*" else node_map[raw_cand.lower()]), prefix_cmd
+        return None
+
+    def _normalize_intent(self, intent: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(intent, dict):
+            return intent
+        if intent.get("intent") == "run_skill" and intent.get("skill_id") == "restart_sentinel_service":
+            params = dict(intent.get("params") or {})
+            if "service" in params:
+                params["service"] = normalize_service_unit_token(str(params["service"]), role=self.executor.role)
+            return {**intent, "params": params}
+        return intent
+
     def compose_genui(
         self,
         prompt: str,
@@ -265,11 +439,42 @@ class UnityAIRouter:
         mode: str = "generate",
         provider_override: Optional[str] = None,
         current_blueprint: Optional[Dict[str, Any]] = None,
+        target_node: str = "local",
+        confirm_id: Optional[str] = None,
+        remote_executor: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Dedicated GenUI v2 synthesis/refinement entry point (supports all 4 AI engines)."""
+        """
+        GenUI v2 & target-aware operational entry point:
+        - Pure UI synthesis/refinement prompts generate/refine a GenUI v2 blueprint.
+        - Operational prompts route through governed remote execution (`execute_remote`)
+          when a remote `target_node` is selected (or named inline), or through governed
+          local `handle_request()` / skill approvals when targeting `local`.
+        """
         text = str(prompt or "").strip()
         if not text:
-            return {"ok": False, "error": "Describe the workspace or refinement you want to generate."}
+            return {"ok": False, "error": "Describe the workspace or action you want to run."}
+
+        clean_target = str(target_node or "local").strip() or "local"
+        eff_remote_exec = remote_executor or getattr(self, "remote_executor", None)
+        pure_ui = is_pure_ui_synthesis_prompt(text, mode=mode)
+
+        if not pure_ui:
+            if clean_target != "local" and callable(eff_remote_exec):
+                inline = self._extract_remote_operational_target(text)
+                rem_cmd = inline[1] if (inline and inline[0] == clean_target) else text
+                return eff_remote_exec(clean_target, rem_cmd, confirm_id=confirm_id)
+            inline = self._extract_remote_operational_target(text)
+            if inline is not None and callable(eff_remote_exec):
+                return eff_remote_exec(inline[0], inline[1], confirm_id=confirm_id)
+            return self.handle_request(
+                text,
+                provider_override=provider_override,
+                current_blueprint=current_blueprint,
+            )
+
+        ui_text = text
+        if clean_target not in ("local", "*") and clean_target.lower() not in text.lower():
+            ui_text = f"{text} for {clean_target}"
 
         active_provider = provider_override if provider_override in VALID_PROVIDERS else self.provider
         allowed_ids = self._allowed_skill_ids()
@@ -278,11 +483,11 @@ class UnityAIRouter:
 
         # Try LLM-synthesized composable blueprint when Local Ollama or Cloud Gemini is active
         llm_prompt = (
-            f"Mode={mode}. Generate a valid GenUI v2 JSON intent `{{\"intent\":\"genui\",\"blueprint\":...}}` "
+            f"Mode={mode}. TargetNode={clean_target}. Generate a valid GenUI v2 JSON intent `{{\"intent\":\"genui\",\"blueprint\":...}}` "
             f"for this operator request. Use 'composed' panels with interactive forms, tables, SVG charts, "
             f"tabs, steppers, and KPI strips whenever appropriate.\n"
             f"Current blueprint: {json.dumps(current_blueprint)[:1400] if (mode == 'refine' and current_blueprint) else 'none'}\n"
-            f"Request: {text}"
+            f"Request: {ui_text}"
         )
         if active_provider in ("local_ollama", "hybrid_auto"):
             llm_intent = self._try_ollama_plan(llm_prompt)
@@ -307,7 +512,7 @@ class UnityAIRouter:
             if mode == "refine" and current_blueprint is not None:
                 bp = refine_blueprint_conversationally(
                     current_blueprint,
-                    text,
+                    ui_text,
                     role=self.executor.role,
                     allowed_skill_ids=allowed_ids,
                 )
@@ -318,7 +523,7 @@ class UnityAIRouter:
                 except Exception:
                     remote_sessions = []
                 bp = synthesize_genui_blueprint(
-                    text,
+                    ui_text,
                     role=self.executor.role,
                     fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
                     skills=self.executor.list_skills(),
@@ -330,6 +535,7 @@ class UnityAIRouter:
             "ok": True,
             "provider": used_provider,
             "intent": "genui",
+            "target_node": clean_target,
             "reply": f"Composed '{bp['name']}' workspace with {len(bp['widgets'])} interactive panel(s).",
             "blueprint": bp,
         }
@@ -386,7 +592,7 @@ class UnityAIRouter:
             else:
                 used_provider = "deterministic_router"
 
-        return self._dispatch_intent(intent, text=text, provider=used_provider)
+        return self._dispatch_intent(self._normalize_intent(intent), text=text, provider=used_provider)
 
     def _handle_slash_command(self, raw: str) -> Optional[Dict[str, Any]]:
         tokens = raw.strip().split()
@@ -601,11 +807,11 @@ class UnityAIRouter:
         low = text.lower()
         allowed_ids = self._allowed_skill_ids()
 
-        if any(tok in low for tok in ("git push", "sftp-mirror", "publish-release", "repo-push")):
+        if any(tok in low for tok in ("git push", "sftp-mirror", "publish-release", "repo-push", "release.sh", "sync-all-repos.py", "mirror_sftp.py", "sync-status.sh")):
             return {"intent": "run_skill", "skill_id": "forbidden_publish_action", "params": {}}
 
         # Conversational layout refinement ("add usbguard to my dashboard", "add a chart of fleet attestation", "rename workspace to ...")
-        if current_blueprint is not None and any(
+        if current_blueprint is not None and is_pure_ui_synthesis_prompt(text, mode="refine") and any(
             w in low for w in ("layout", "dashboard", "workspace", "widget", "panel", "chart", "table", "form", "full width", "rename")
         ):
             refined = refine_blueprint_conversationally(
@@ -618,12 +824,7 @@ class UnityAIRouter:
                 return {"intent": "genui", "blueprint": refined}
 
         # True GenUI synthesis triggers ("build a ...", "create a ...", "generate a ...", "design a ...", "war room", "wizard", "cockpit", "dashboard", "layout")
-        genui_verbs = ("build ", "create ", "generate ", "design ", "compose ", "make ", "redesign ", "switch to ", "show ")
-        genui_nouns = (
-            "layout", "dashboard", "widget", "genui", "workspace", "ui", "view", "cockpit",
-            "war room", "wizard", "manager", "station", "tool", "workbench", "tabs", "tabbed",
-        )
-        if any(n in low for n in genui_nouns) and (any(v in low for v in genui_verbs) or any(w in low for w in ("layout", "dashboard", "genui", "redesign", "war room", "wizard", "cockpit"))):
+        if is_pure_ui_synthesis_prompt(text, mode="generate"):
             bp = synthesize_genui_blueprint(
                 text,
                 role=self.executor.role,
@@ -775,12 +976,12 @@ class UnityAIRouter:
         if m_usb_b:
             return {"intent": "run_skill", "skill_id": "usbguard_block_device", "params": {"device_id": int(m_usb_b.group(1))}}
 
-        # Pause / Resume / Unmask
+        # Pause / Resume monitoring
         if "pause" in low and ("monitor" in low or "game" in low or "sentinel" in low):
             return {"intent": "run_skill", "skill_id": "pause_monitoring", "params": {}}
-        if ("resume" in low and ("monitor" in low or "sentinel" in low or "service" in low)) or (
-            "unmask" in low and ("all" in low or "services" in low or "monitor" in low)
-        ):
+        if "resume" in low and ("monitor" in low or "sentinel" in low or "service" in low):
+            return {"intent": "run_skill", "skill_id": "resume_monitoring", "params": {}}
+        if "unmask" in low and "monitor" in low and "service" not in low and "all" not in low:
             return {"intent": "run_skill", "skill_id": "resume_monitoring", "params": {}}
 
         # WebShield
@@ -818,11 +1019,22 @@ class UnityAIRouter:
                 return {"intent": "run_skill", "skill_id": "updater_status", "params": {}}
             return {"intent": "run_skill", "skill_id": "pull_suite_updates", "params": {}}
 
-        m_rst = re.search(r"(?:restart|unmask)\s+([A-Za-z0-9._-]+(?:\.service)?)", text, re.I)
+        # Service-wide status ("status of all services", "check all services", "are services running")
+        if ("service" in low or "services" in low) and any(
+            w in low for w in ("status", "check", "inspect", "list", "show", "state", "running", "active")
+        ) and not any(w in low for w in ("restart", "unmask", "stop", "pause")):
+            return {"intent": "run_skill", "skill_id": "service_status", "params": {}}
+
+        # Service-wide or single-service restart / unmask (never produces all.service)
+        if re.search(
+            r"\b(?:restart|unmask)\s+(?:all\b|every\b|(?:all\s+)?(?:fritshield|sentinel)?\s*services\b)",
+            low,
+        ):
+            return {"intent": "run_skill", "skill_id": "restart_sentinel_service", "params": {"service": "all"}}
+
+        m_rst = re.search(r"\b(?:restart|unmask)\s+(?:service\s+)?([A-Za-z0-9._*-]+(?:\.service)?)", text, re.I)
         if m_rst:
-            svc = m_rst.group(1)
-            if not svc.endswith(".service"):
-                svc += ".service"
+            svc = normalize_service_unit_token(m_rst.group(1), role=self.executor.role)
             return {"intent": "run_skill", "skill_id": "restart_sentinel_service", "params": {"service": svc}}
 
         for node in self.hive_bus.get_fleet_snapshot().get("nodes", []):

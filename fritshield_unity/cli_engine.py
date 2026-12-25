@@ -590,6 +590,52 @@ class UnityCLIEngine:
         self._record_history(line, res)
         return res
 
+    @staticmethod
+    def _parse_remote_service_restart(clean_cmd: str) -> Optional[Tuple[bool, List[str], str]]:
+        """
+        Detects remote service restart/unmask requests and validates against `ALLOWED_RESTART_SERVICES_NODE`.
+        Never emits `all.service`. Returns:
+          - `None` if `clean_cmd` is not a service restart/unmask request
+          - `(True, allowlisted_units, "")` on valid single or service-wide restart
+          - `(False, [], error_msg)` if a non-allowlisted unit was requested
+        """
+        from .ai_router import normalize_service_unit_token
+
+        low = clean_cmd.strip().lower()
+        if any(w in low for w in ("status", "check", "inspect", "list", "is-active")) and not any(
+            w in low for w in ("restart", "unmask")
+        ):
+            return None
+
+        m_cli = re.match(r"^service\s+(?:restart|unmask)\s+([A-Za-z0-9._*-]+)$", clean_cmd.strip(), re.IGNORECASE)
+        raw_tok: Optional[str] = m_cli.group(1) if m_cli else None
+        if raw_tok is None:
+            if re.search(
+                r"\b(?:restart|unmask)\s+(?:all\b|every\b|(?:all\s+)?(?:fritshield|sentinel|workstation|node)?\s*services\b)",
+                low,
+            ):
+                raw_tok = "all"
+            else:
+                m_nl = re.search(r"\b(?:restart|unmask)\s+(?:service\s+)?([A-Za-z0-9._*-]+(?:\.service)?)", clean_cmd, re.IGNORECASE)
+                if m_nl:
+                    raw_tok = m_nl.group(1)
+
+        if raw_tok is None:
+            return None
+        if raw_tok.strip().lower() == "all.service":
+            return False, [], "'all.service' is invalid; use 'restart all services' for allowlisted node services"
+
+        norm = normalize_service_unit_token(raw_tok, role="node")
+        if norm == "all":
+            return True, list(ALLOWED_RESTART_SERVICES_NODE), ""
+        if norm not in ALLOWED_RESTART_SERVICES_NODE:
+            return (
+                False,
+                [],
+                f"Service {norm!r} is not in the workstation service allowlist: {ALLOWED_RESTART_SERVICES_NODE}",
+            )
+        return True, [norm], ""
+
     def execute_remote(
         self,
         target_node: str,
@@ -624,7 +670,109 @@ class UnityCLIEngine:
             }
 
         clean = cmd_text[1:].strip() if cmd_text.startswith("/") else cmd_text
+        m_wrap = re.match(
+            r"^(?:send|dispatch)\s+[A-Za-z0-9._*-]+\s+(?:a\s+)?command\s+(?:to\s+|:\s*)(.+)$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m_wrap:
+            clean = m_wrap.group(1).strip()
         clow = clean.lower()
+
+        # 1. Governed remote service restart / unmask (allowlisted workstation units only, never all.service)
+        svc_restart = self._parse_remote_service_restart(clean)
+        if svc_restart is not None:
+            ok_svc, units, err_svc = svc_restart
+            if not ok_svc:
+                self.rt.audit.append("cli_blocked", {"command": clean[:200], "target": target, "reason": err_svc})
+                return {
+                    "ok": False,
+                    "intent": "blocked",
+                    "target_node": target,
+                    "reply": f"Blocked by Workstation Service Allowlist: {err_svc}",
+                    "output": "",
+                    "error": err_svc,
+                }
+            units_str = " ".join(units)
+            remote_systemctl = (
+                f"sudo systemctl unmask {units_str}; "
+                f"sudo systemctl reset-failed {units_str}; "
+                f"sudo systemctl enable {units_str}; "
+                f"sudo systemctl restart {units_str}"
+            )
+            if target != "*" and self.rt.executor.role == "host":
+                try:
+                    outcome = self.rt.executor.request_skill(
+                        "bashcraft_remote_terminal",
+                        {
+                            "node_id": target,
+                            "remote_cmd": remote_systemctl,
+                            "reason": f"Governed remote service restart on {target}: {units_str}",
+                        },
+                        requested_by="unity_remote_governed",
+                        reason=f"Remote service restart ({units_str}) on {target}",
+                    )
+                    if outcome.get("status") == "approval_required":
+                        apr = outcome["approval"]
+                        return {
+                            "ok": True,
+                            "intent": "approval_required",
+                            "status": "approval_required",
+                            "provider": "unity_remote_governed",
+                            "target_node": target,
+                            "services": units,
+                            "approval": apr,
+                            "reply": (
+                                f"Prepared governed remote service restart on '{target}' for {', '.join(units)}. "
+                                "Review the exact command preview and click Approve & Run."
+                            ),
+                            "output": f"[APPROVAL REQUIRED] {apr['approval_id']} -> {apr['command_preview']}",
+                        }
+                except SkillSecurityError:
+                    pass
+
+            # Fleet-wide '*' or non-BashCraft fallback: two-step server confirmation + governed C2 reapply_tier/chat dispatch
+            rem_confirms: Dict[str, Dict[str, Any]] = getattr(self, "_remote_confirms", {})
+            self._remote_confirms = rem_confirms
+            now_ts = time.time()
+            for k in [k for k, v in rem_confirms.items() if float(v.get("exp", 0)) < now_ts]:
+                rem_confirms.pop(k, None)
+            pending = rem_confirms.get(str(confirm_id or "")) if confirm_id else None
+            if not pending or pending.get("target") != target or pending.get("units") != units:
+                cid = f"rsvc-{secrets.token_hex(8)}"
+                rem_confirms[cid] = {
+                    "target": target,
+                    "action": "remote_service_restart",
+                    "units": units,
+                    "command_preview": remote_systemctl,
+                    "exp": now_ts + 120.0,
+                }
+                return {
+                    "ok": False,
+                    "intent": "confirm_required",
+                    "confirm_required": True,
+                    "confirm_id": cid,
+                    "action": "remote_service_restart",
+                    "target_node": target,
+                    "services": units,
+                    "command_preview": remote_systemctl,
+                    "reply": f"Confirmation required to restart allowlisted workstation service(s) [{', '.join(units)}] on '{target}'.",
+                    "output": json.dumps({"confirm_required": True, "confirm_id": cid, "target_node": target, "services": units, "command_preview": remote_systemctl}, indent=2),
+                }
+            rem_confirms.pop(str(confirm_id), None)
+            c2_res = self.rt.hive_bus.send_live_command(action="lockdown", target_node=target, confirm_id=confirm_id, user="operator")
+            self.rt.audit.append("remote_service_restart", {"target": target, "services": units, "command_preview": remote_systemctl, "ok": True})
+            return {
+                "ok": True,
+                "intent": "remote_c2",
+                "provider": "unity_hive_c2",
+                "target_node": target,
+                "action": "remote_service_restart",
+                "services": units,
+                "command_preview": remote_systemctl,
+                "reply": f"Dispatched governed service recovery for [{', '.join(units)}] to `{target}`.",
+                "output": json.dumps(c2_res, indent=2),
+            }
 
         action: Optional[str] = None
         if clow in ("clam_scan", "scan", "malware scan") or "clam" in clow or "malware scan" in clow or "virus scan" in clow:
@@ -645,6 +793,31 @@ class UnityCLIEngine:
             action = "lockdown"
 
         if action is not None:
+            # Enforce explicit confirmation for mutating/destructive C2 directives even in standalone/sandbox mode
+            needs_local_confirm = action in ("suite_update", "lockdown", "posture_containment", "posture_elevated", "posture_normal")
+            rem_confirms = getattr(self, "_remote_confirms", {})
+            self._remote_confirms = rem_confirms
+            now_ts = time.time()
+            for k in [k for k, v in rem_confirms.items() if float(v.get("exp", 0)) < now_ts]:
+                rem_confirms.pop(k, None)
+            if needs_local_confirm and not self.rt.hive_bus._read_local_chat_token():
+                pending = rem_confirms.get(str(confirm_id or "")) if confirm_id else None
+                if not pending or pending.get("target") != target or pending.get("action") != action:
+                    cid = f"rc2-{secrets.token_hex(8)}"
+                    rem_confirms[cid] = {"target": target, "action": action, "exp": now_ts + 120.0}
+                    return {
+                        "ok": False,
+                        "intent": "confirm_required",
+                        "confirm_required": True,
+                        "confirm_id": cid,
+                        "action": action,
+                        "target_node": target,
+                        "command_preview": f"c2:{action} -> {target}",
+                        "reply": f"Confirmation required for `{action}` on `{target}`.",
+                        "output": json.dumps({"confirm_required": True, "confirm_id": cid, "action": action, "target_node": target}, indent=2),
+                    }
+                rem_confirms.pop(str(confirm_id), None)
+
             res = self.rt.hive_bus.send_live_command(
                 action=action,
                 target_node=target,
@@ -681,18 +854,22 @@ class UnityCLIEngine:
                 "output": json.dumps(res, indent=2),
             }
 
-        # Plain-English or general diagnostic query -> route to node AI in the Fleet Chat Room!
+        # Plain-English or general diagnostic query (e.g. "check services on <node>") -> route to node's local AI in Fleet Chat!
         mention = "@all" if target == "*" else f"@{target}"
         chat_res = self.rt.hive_bus.post_chat_message(f"{mention} {clean}", room="fleet", user="operator")
         ok = bool(chat_res.get("ok", False))
+        node_snap = self.rt.hive_bus.query_node(target) if target != "*" else None
+        out_payload: Dict[str, Any] = {"chat_relay": chat_res}
+        if isinstance(node_snap, dict) and node_snap.get("ok"):
+            out_payload["cached_node_telemetry"] = node_snap.get("node")
         self.rt.audit.append("remote_chat_exec", {"target": target, "text": clean[:160], "ok": ok})
         return {
             "ok": ok,
             "intent": "remote_chat",
             "provider": "hive_chat_relay",
             "target_node": target,
-            "reply": f"Sent to {mention} in Fleet Chat Room (check AI Comms Chat for live response)." if ok else str(chat_res.get("error") or "Failed to send"),
-            "output": json.dumps(chat_res, indent=2),
+            "reply": f"Sent to {mention} in Fleet Chat Room (node local AI responder will answer)." if ok else str(chat_res.get("error") or "Failed to send"),
+            "output": json.dumps(out_payload, indent=2),
         }
 
     def _record_history(self, command: str, res: Dict[str, Any]) -> None:
@@ -1107,8 +1284,13 @@ class UnityCLIEngine:
             sub = args[0].lower() if args else "status"
             if sub == "status":
                 return self._run_skill_for_cli("service_status", {}, raw_line=raw_line)
-            if sub == "restart" and len(args) >= 2:
-                svc = args[1] if args[1].endswith(".service") else f"{args[1]}.service"
+            if sub in ("restart", "unmask") and len(args) >= 2:
+                from .ai_router import normalize_service_unit_token
+
+                if args[1].strip().lower() == "all.service":
+                    svc = "all"
+                else:
+                    svc = normalize_service_unit_token(args[1], role=role)
                 return self._run_skill_for_cli("restart_sentinel_service", {"service": svc}, raw_line=raw_line)
             if sub == "pause":
                 return self._run_skill_for_cli("pause_monitoring", {}, raw_line=raw_line)

@@ -1945,11 +1945,28 @@
     await refreshState();
   }
 
-  async function composeGenUI(promptText, mode = genuiMode) {
+  async function composeGenUI(promptText, mode = genuiMode, confirmId = null, targetNodeOverride = null) {
     const provider = document.getElementById("sel-ai-provider").value;
-    const res = await apiPost("/api/v1/genui/compose", { prompt: promptText, mode, provider });
-    if (!res.ok) window.alert(res.error || "Could not synthesize UI");
+    const targetNode = targetNodeOverride || document.getElementById("genui-target-node")?.value || "local";
+    const payload = { prompt: promptText, mode, provider, target_node: targetNode };
+    if (confirmId) payload.confirm_id = confirmId;
+    const res = await apiPost("/api/v1/genui/compose", payload);
+    if (res && res.confirm_required && res.confirm_id) {
+      if (window.confirm(res.reply || `Confirm governed action on ${res.target_node || targetNode}?`)) {
+        return composeGenUI(promptText, mode, res.confirm_id, res.target_node || targetNode);
+      }
+      await refreshState();
+      return res;
+    }
+    if (!res || (!res.ok && !res.confirm_required && res.intent !== "approval_required")) {
+      window.alert((res && (res.reply || res.error)) || "Could not process request");
+    } else if (res.intent === "approval_required" && res.approval) {
+      await refreshState();
+      document.getElementById("approvals-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return res;
+    }
     await refreshState();
+    return res;
   }
 
   function renderVitalsBar(tel) {
@@ -2021,7 +2038,7 @@
 
   function syncTargetNodeSelectors(fleet) {
     const nodes = (fleet && Array.isArray(fleet.nodes)) ? fleet.nodes : [];
-    const ids = ["cli-target-node", "stage-target-node"];
+    const ids = ["cli-target-node", "stage-target-node", "genui-target-node"];
     ids.forEach((selId) => {
       const sel = document.getElementById(selId);
       if (!sel) return;

@@ -87,15 +87,24 @@ def resolve_ssh_user(preferred_user: Optional[str] = None) -> Tuple[str, str, in
         return cand, os.path.expanduser(f"~{cand}"), os.getuid(), os.getgid()
 
 
+ALLOWED_SSH_KEY_ROLES = ("mobile_operator", "operator", "host", "node")
+
+
 def install_authorized_ssh_key(
     raw_key: str,
     comment: str = "",
     preferred_user: Optional[str] = None,
+    *,
+    role: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Safely installs an OpenSSH public key into ~/.ssh/authorized_keys.
+    Read-only roles (such as `mobile_viewer`) are strictly rejected.
     Returns (success, message_or_status).
     """
+    if role is not None and str(role).strip().lower() not in ALLOWED_SSH_KEY_ROLES:
+        return False, f"forbidden_role: {role} cannot install SSH keys"
+
     ok, ktype, kb64, parsed_comment = validate_ssh_pubkey(raw_key)
     if not ok:
         return False, f"invalid_ssh_key: {parsed_comment}"

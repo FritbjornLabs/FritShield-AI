@@ -43,6 +43,10 @@ DEFAULT_UNITY_OPTOUT_FLAG = "/etc/fritshield-unity/disabled"
 DEFAULT_APT_SOURCE_LIST = "/etc/apt/sources.list.d/fritshield.list"
 DEFAULT_UPDATER_STATUS_PATH = "/run/sentinel-healer/updater_status.json"
 DEFAULT_NOTIFY_STATE_PATH = "/run/sentinel-healer/updater_notify_state.json"
+DEFAULT_ALLOWED_SIGNERS_PATH = "/etc/fritshield/updater_allowed_signers"
+DEFAULT_GPG_HOMEDIR = "/etc/fritshield/updater-gnupg"
+DEFAULT_APPROVED_UPDATES_PATH = "/etc/fritshield/approved_updates.json"
+DEFAULT_STAGED_UPDATES_PATH = "/run/sentinel-healer/staged_updates.json"
 DEFAULT_POLL_INTERVAL_SEC = 900
 DEFAULT_NOTIFY_COOLDOWN_SEC = 21600  # 6 hours per repo+error state
 GIT_FETCH_TIMEOUT_SEC = 30
@@ -113,6 +117,11 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
         "unity_disabled": False,
         "disabled_components": [],
         "components": {},
+        "require_verified_updates": None,
+        "allowed_signers_path": DEFAULT_ALLOWED_SIGNERS_PATH,
+        "gpg_homedir": DEFAULT_GPG_HOMEDIR,
+        "approved_updates_path": DEFAULT_APPROVED_UPDATES_PATH,
+        "staged_updates_path": DEFAULT_STAGED_UPDATES_PATH,
     }
     if os.path.isfile(conf_path) and not os.path.islink(conf_path):
         try:
@@ -127,6 +136,11 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
                     cfg["unity_auto_upgrade"] = bool(data["unity_auto_upgrade"])
                 if "unity_disabled" in data:
                     cfg["unity_disabled"] = bool(data["unity_disabled"])
+                if "require_verified_updates" in data and data["require_verified_updates"] is not None:
+                    cfg["require_verified_updates"] = bool(data["require_verified_updates"])
+                for k_path in ("allowed_signers_path", "gpg_homedir", "approved_updates_path", "staged_updates_path"):
+                    if isinstance(data.get(k_path), str) and data[k_path].strip():
+                        cfg[k_path] = data[k_path].strip()
                 if isinstance(data.get("disabled_components"), list):
                     cfg["disabled_components"] = [str(x).strip().lower() for x in data["disabled_components"] if str(x).strip()]
                 if isinstance(data.get("components"), dict):
@@ -364,6 +378,201 @@ def notify_desktop_sessions(
     return sent
 
 
+def verify_repo_commit_integrity(
+    repo_path: str,
+    target_ref: str = "HEAD",
+    *,
+    repo_name: str = "sentinel-stack",
+    allowed_signers_path: str = DEFAULT_ALLOWED_SIGNERS_PATH,
+    gpg_homedir: str = DEFAULT_GPG_HOMEDIR,
+    approved_updates_path: str = DEFAULT_APPROVED_UPDATES_PATH,
+) -> tuple[bool, str, str]:
+    """
+    Verifies target commit/tag integrity before root updates or root installer execution.
+    Accepts:
+      1. Explicit root operator approval in `/etc/fritshield/approved_updates.json`
+      2. Valid OpenSSH commit or tag signature against `/etc/fritshield/updater_allowed_signers`
+      3. Valid GPG commit or tag signature against `/etc/fritshield/updater-gnupg`
+    Returns `(verified, method_or_reason, full_commit_sha)`.
+    """
+    rev = _run_git(repo_path, ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], timeout=10)
+    full_sha = (rev.stdout or "").strip().lower() if rev.returncode == 0 else ""
+    if len(full_sha) != 40 or any(c not in "0123456789abcdef" for c in full_sha):
+        return False, f"invalid_commit_ref:{target_ref}", ""
+
+    # 1. Explicit operator approval file (fail-closed on symlinks or non-root ownership when running as root)
+    if approved_updates_path and not os.path.islink(approved_updates_path) and os.path.isfile(approved_updates_path):
+        try:
+            st = os.stat(approved_updates_path)
+            owner_ok = (os.geteuid() != 0) or (st.st_uid == 0 and (st.st_mode & 0o022) == 0)
+            if owner_ok:
+                with open(approved_updates_path, "r", encoding="utf-8") as fh:
+                    approved_data = json.load(fh)
+                if isinstance(approved_data, dict):
+                    entries = approved_data.get(repo_name) or approved_data.get("*") or []
+                    if isinstance(entries, list):
+                        for item in entries:
+                            tok = str(item.get("sha") if isinstance(item, dict) else item or "").strip().lower()
+                            if len(tok) >= 12 and full_sha.startswith(tok):
+                                return True, f"operator_approved:{full_sha[:12]}", full_sha
+        except Exception:
+            pass
+
+    # 2. OpenSSH allowed_signers commit / tag verification
+    if allowed_signers_path and not os.path.islink(allowed_signers_path) and os.path.isfile(allowed_signers_path):
+        try:
+            st_sig = os.stat(allowed_signers_path)
+            sig_owner_ok = (os.geteuid() != 0) or (st_sig.st_uid == 0 and (st_sig.st_mode & 0o022) == 0)
+            if sig_owner_ok and st_sig.st_size > 0:
+                ssh_args = ["-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={allowed_signers_path}"]
+                vc = _run_git(repo_path, [*ssh_args, "verify-commit", full_sha], timeout=10)
+                if vc.returncode == 0:
+                    return True, f"ssh_commit_signature:{full_sha[:12]}", full_sha
+                tags_res = _run_git(repo_path, ["tag", "--points-at", full_sha], timeout=10)
+                if tags_res.returncode == 0:
+                    for tag in [t.strip() for t in (tags_res.stdout or "").splitlines() if t.strip()]:
+                        vt = _run_git(repo_path, [*ssh_args, "verify-tag", tag], timeout=10)
+                        if vt.returncode == 0:
+                            return True, f"ssh_tag_signature:{tag}", full_sha
+        except Exception:
+            pass
+
+    # 3. GPG keyring commit / tag verification
+    if gpg_homedir and not os.path.islink(gpg_homedir) and os.path.isdir(gpg_homedir):
+        try:
+            st_gpg = os.stat(gpg_homedir)
+            gpg_owner_ok = (os.geteuid() != 0) or (st_gpg.st_uid == 0 and (st_gpg.st_mode & 0o022) == 0)
+            if gpg_owner_ok:
+                gpg_env = dict(os.environ)
+                gpg_env["GNUPGHOME"] = gpg_homedir
+                vc_gpg = subprocess.run(
+                    ["git", "-C", repo_path, "verify-commit", full_sha],
+                    env=gpg_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if vc_gpg.returncode == 0:
+                    return True, f"gpg_commit_signature:{full_sha[:12]}", full_sha
+                tags_res = _run_git(repo_path, ["tag", "--points-at", full_sha], timeout=10)
+                if tags_res.returncode == 0:
+                    for tag in [t.strip() for t in (tags_res.stdout or "").splitlines() if t.strip()]:
+                        vt_gpg = subprocess.run(
+                            ["git", "-C", repo_path, "verify-tag", tag],
+                            env=gpg_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        if vt_gpg.returncode == 0:
+                            return True, f"gpg_tag_signature:{tag}", full_sha
+        except Exception:
+            pass
+
+    return False, f"unverified_commit:{full_sha[:12]}", full_sha
+
+
+def record_staged_update(
+    *,
+    repo_name: str,
+    repo_path: str,
+    current_commit: str,
+    candidate_commit: str,
+    reason: str,
+    changed_files: Optional[List[str]] = None,
+    staged_updates_path: str = DEFAULT_STAGED_UPDATES_PATH,
+) -> None:
+    """Stages an unverified remote update for explicit operator review instead of executing as root."""
+    if not staged_updates_path or os.path.islink(staged_updates_path):
+        return
+    existing: Dict[str, Any] = {"staged": {}}
+    if os.path.isfile(staged_updates_path):
+        try:
+            with open(staged_updates_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict) and isinstance(loaded.get("staged"), dict):
+                existing = loaded
+        except Exception:
+            existing = {"staged": {}}
+    existing["updated_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    existing["staged"][repo_name] = {
+        "repo": repo_name,
+        "path": repo_path,
+        "current_commit": current_commit,
+        "candidate_commit": candidate_commit,
+        "changed_files": list(changed_files or [])[:50],
+        "reason": reason,
+        "staged_at_utc": existing["updated_at_utc"],
+        "approve_command": f"pkexec /usr/bin/python3 /opt/sentinel-healer/updater/suite_updater.py --approve-staged {repo_name} --sha {candidate_commit}",
+    }
+    try:
+        parent = os.path.dirname(os.path.abspath(staged_updates_path))
+        if parent:
+            os.makedirs(parent, mode=0o755, exist_ok=True)
+        atomic_write_json(staged_updates_path, existing, mode=0o644)
+    except OSError:
+        pass
+
+
+def approve_staged_update(
+    repo_name: str,
+    *,
+    sha: Optional[str] = None,
+    approved_updates_path: str = DEFAULT_APPROVED_UPDATES_PATH,
+    staged_updates_path: str = DEFAULT_STAGED_UPDATES_PATH,
+) -> Dict[str, Any]:
+    """Records an explicit root-operator approval for a staged commit SHA."""
+    if os.path.islink(approved_updates_path):
+        raise RuntimeError(f"Refusing symlink approved_updates_path: {approved_updates_path}")
+    staged_map: Dict[str, Any] = {}
+    if staged_updates_path and os.path.isfile(staged_updates_path) and not os.path.islink(staged_updates_path):
+        try:
+            with open(staged_updates_path, "r", encoding="utf-8") as fh:
+                staged_map = (json.load(fh) or {}).get("staged") or {}
+        except Exception:
+            staged_map = {}
+
+    targets: List[tuple[str, str]] = []
+    if repo_name == "all":
+        for r_key, info in staged_map.items():
+            cand = str((info or {}).get("candidate_commit") or "").strip().lower()
+            if len(cand) >= 12:
+                targets.append((r_key, cand))
+    else:
+        cand = str(sha or (staged_map.get(repo_name) or {}).get("candidate_commit") or "").strip().lower()
+        if len(cand) < 12 or any(c not in "0123456789abcdef" for c in cand):
+            raise ValueError(f"Provide a valid >=12-char commit SHA via --sha (no staged SHA found for {repo_name!r})")
+        targets.append((repo_name, cand))
+
+    if not targets:
+        raise ValueError("No staged updates found to approve")
+
+    approved: Dict[str, Any] = {}
+    if os.path.isfile(approved_updates_path):
+        try:
+            with open(approved_updates_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                approved = loaded
+        except Exception:
+            approved = {}
+
+    now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for r_key, cand_sha in targets:
+        lst = approved.get(r_key)
+        if not isinstance(lst, list):
+            lst = []
+        if not any(str(x.get("sha") if isinstance(x, dict) else x).lower().startswith(cand_sha) for x in lst):
+            lst.append({"sha": cand_sha, "approved_at_utc": now_utc})
+        approved[r_key] = lst[-25:]
+
+    parent = os.path.dirname(os.path.abspath(approved_updates_path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    atomic_write_json(approved_updates_path, approved, mode=0o600)
+    return {"ok": True, "approved": [{"repo": r, "sha": s} for r, s in targets], "path": approved_updates_path}
+
+
 def update_single_repo(
     repo: Dict[str, Any],
     *,
@@ -371,6 +580,11 @@ def update_single_repo(
     ledger: Optional[ForensicLedger] = None,
     reconciler: Optional[Callable[[Dict[str, Any]], None]] = None,
     service_restarter: Optional[Callable[[List[str]], None]] = None,
+    require_verified: Optional[bool] = None,
+    allowed_signers_path: str = DEFAULT_ALLOWED_SIGNERS_PATH,
+    gpg_homedir: str = DEFAULT_GPG_HOMEDIR,
+    approved_updates_path: str = DEFAULT_APPROVED_UPDATES_PATH,
+    staged_updates_path: str = DEFAULT_STAGED_UPDATES_PATH,
 ) -> Dict[str, Any]:
     """
     Fetches upstream commits for one repo, verifies clean working tree,
@@ -450,6 +664,10 @@ def update_single_repo(
                 if reconciler is not None:
                     repo_ctx = dict(repo)
                     repo_ctx["_changed_files"] = drift_changed
+                    repo_ctx["_allowed_signers_path"] = allowed_signers_path
+                    repo_ctx["_gpg_homedir"] = gpg_homedir
+                    repo_ctx["_approved_updates_path"] = approved_updates_path
+                    repo_ctx["_staged_updates_path"] = staged_updates_path
                     try:
                         reconciler(repo_ctx)
                     except Exception as exc:
@@ -544,6 +762,59 @@ def update_single_repo(
         )
         return {"name": name, "path": path, "status": "dirty_skipped", "commit": old_sha, "behind": behind}
 
+    env_req_ver = os.environ.get("FRITSHIELD_REQUIRE_VERIFIED_UPDATES", "").strip().lower() in ("1", "true", "yes")
+    must_verify = (
+        bool(require_verified)
+        if require_verified is not None
+        else ((os.geteuid() == 0 or env_req_ver) and reconciler is _default_reconciler)
+    )
+    verification_method = "not_required"
+    if must_verify:
+        ok_sig, verify_reason, full_cand_sha = verify_repo_commit_integrity(
+            path,
+            f"{remote}/{branch}",
+            repo_name=name,
+            allowed_signers_path=allowed_signers_path,
+            gpg_homedir=gpg_homedir,
+            approved_updates_path=approved_updates_path,
+        )
+        if not ok_sig:
+            cand_diff = _run_git(path, ["diff", "--name-only", f"HEAD..{remote}/{branch}"], timeout=10)
+            cand_files = [f.strip() for f in (cand_diff.stdout or "").splitlines() if f.strip()] if cand_diff.returncode == 0 else []
+            record_staged_update(
+                repo_name=name,
+                repo_path=path,
+                current_commit=old_sha,
+                candidate_commit=full_cand_sha or f"{remote}/{branch}",
+                reason=verify_reason,
+                changed_files=cand_files,
+                staged_updates_path=staged_updates_path,
+            )
+            _record_ledger_event(
+                ledger,
+                event_type="suite_auto_update_staged",
+                severity="medium",
+                code="UPDATE_STAGED_UNVERIFIED",
+                description=f"Staged unverified update for {name} ({old_sha} -> {(full_cand_sha or '?')[:12]}): {verify_reason}",
+                metadata={
+                    "repo": name,
+                    "old_sha": old_sha,
+                    "candidate_sha": full_cand_sha,
+                    "behind": behind,
+                    "reason": verify_reason,
+                },
+            )
+            return {
+                "name": name,
+                "path": path,
+                "status": "staged_approval_required",
+                "commit": old_sha,
+                "candidate_commit": full_cand_sha,
+                "behind": behind,
+                "reason": verify_reason,
+            }
+        verification_method = verify_reason
+
     pull_res = _run_git(path, ["pull", "--ff-only", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
     if pull_res.returncode != 0:
         err_msg = (pull_res.stderr or "").strip()[:200]
@@ -581,6 +852,11 @@ def update_single_repo(
     if reconciler is not None:
         repo_ctx = dict(repo)
         repo_ctx["_changed_files"] = changed_files
+        repo_ctx["_verified_by"] = verification_method
+        repo_ctx["_allowed_signers_path"] = allowed_signers_path
+        repo_ctx["_gpg_homedir"] = gpg_homedir
+        repo_ctx["_approved_updates_path"] = approved_updates_path
+        repo_ctx["_staged_updates_path"] = staged_updates_path
         try:
             reconciler(repo_ctx)
         except Exception as exc:
@@ -699,6 +975,30 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
     repo_name = str(repo.get("name") or "")
     repo_path = str(repo.get("local_path") or "")
     changed_files = [str(f) for f in (repo.get("_changed_files") or [])]
+
+    if os.path.isdir(os.path.join(repo_path, ".git")):
+        ok_sig, sig_reason, head_full = verify_repo_commit_integrity(
+            repo_path,
+            "HEAD",
+            repo_name=repo_name or os.path.basename(repo_path),
+            allowed_signers_path=str(repo.get("_allowed_signers_path") or DEFAULT_ALLOWED_SIGNERS_PATH),
+            gpg_homedir=str(repo.get("_gpg_homedir") or DEFAULT_GPG_HOMEDIR),
+            approved_updates_path=str(repo.get("_approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
+        )
+        if not ok_sig:
+            record_staged_update(
+                repo_name=repo_name or os.path.basename(repo_path),
+                repo_path=repo_path,
+                current_commit="installed",
+                candidate_commit=head_full or "HEAD",
+                reason=sig_reason,
+                changed_files=changed_files,
+                staged_updates_path=str(repo.get("_staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH),
+            )
+            raise RuntimeError(
+                f"Refusing unverified root update/installer execution for {repo_name} ({sig_reason}); "
+                f"staged for operator approval in {repo.get('_staged_updates_path') or DEFAULT_STAGED_UPDATES_PATH}"
+            )
 
     if repo_name == "sentinel-stack" and os.path.isdir(repo_path):
         is_host = os.path.exists("/usr/local/bin/sentinel-healer")
@@ -1195,6 +1495,24 @@ def check_and_upgrade_apt_packages(
     if os.geteuid() != 0 or not apt_source_list or not os.path.isfile(apt_source_list) or os.path.islink(apt_source_list):
         return None
 
+    try:
+        src_txt = Path(apt_source_list).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if "trusted=yes" in src_txt or "signed-by=" not in src_txt:
+        _record_ledger_event(
+            ledger,
+            event_type="suite_auto_update_error",
+            severity="high",
+            code="APT_UNSIGNED_SOURCE_REJECTED",
+            description=f"Refused APT auto-upgrade: {apt_source_list} must use signed-by= keyring without trusted=yes",
+            metadata={"apt_source_list": apt_source_list},
+        )
+        return {
+            "status": "apt_unsigned_source_rejected",
+            "error": f"{apt_source_list} must specify signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg (trusted=yes forbidden)",
+        }
+
     tracked_pkgs = ["fritshield-unity-node", "fritshield-unity-host"]
     if not unity_opted_out:
         tracked_pkgs.append("fritshield-unity")
@@ -1392,6 +1710,11 @@ def run_update_cycle(
             ledger=ledger,
             reconciler=reconciler,
             service_restarter=service_restarter,
+            require_verified=cfg.get("require_verified_updates"),
+            allowed_signers_path=str(cfg.get("allowed_signers_path") or DEFAULT_ALLOWED_SIGNERS_PATH),
+            gpg_homedir=str(cfg.get("gpg_homedir") or DEFAULT_GPG_HOMEDIR),
+            approved_updates_path=str(cfg.get("approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
+            staged_updates_path=str(cfg.get("staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH),
         )
         for r in repos
     ]
@@ -1448,8 +1771,8 @@ def run_update_cycle(
                 pass
         for r in results:
             st = r.get("status")
-            if st in ("dirty_skipped", "fetch_error", "reconcile_error"):
-                detail = r.get("error") or (
+            if st in ("dirty_skipped", "fetch_error", "reconcile_error", "staged_approval_required"):
+                detail = r.get("error") or r.get("reason") or (
                     f"{r.get('behind', 0)} commit(s) behind with uncommitted local changes"
                     if st == "dirty_skipped"
                     else st
@@ -1470,11 +1793,40 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="FritShield Suite Auto-Update Daemon")
     parser.add_argument("--check-now", action="store_true", help="Run one update check cycle and exit")
     parser.add_argument("--daemon", action="store_true", help="Run continuously on poll_interval_sec")
+    parser.add_argument("--list-staged", action="store_true", help="List unverified updates staged for operator approval")
+    parser.add_argument("--approve-staged", metavar="REPO_OR_ALL", help="Approve a staged repo commit ('sentinel-stack' or 'all') as root")
+    parser.add_argument("--sha", default="", help="Explicit commit SHA to approve with --approve-staged")
     parser.add_argument("--manifest", default=DEFAULT_REPOS_MANIFEST)
     parser.add_argument("--conf", default=DEFAULT_UPDATER_CONF)
     parser.add_argument("--status-path", default=DEFAULT_UPDATER_STATUS_PATH)
     parser.add_argument("--ledger-path", default="/var/lib/sentinel-healer/forensic_ledger.jsonl")
     args = parser.parse_args()
+
+    cfg = load_updater_config(args.conf)
+    if args.list_staged:
+        sp = str(cfg.get("staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH)
+        data = {}
+        if os.path.isfile(sp) and not os.path.islink(sp):
+            try:
+                with open(sp, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception:
+                data = {}
+        print(json.dumps(data or {"staged": {}}, indent=2, sort_keys=True))
+        return 0
+
+    if args.approve_staged:
+        if os.geteuid() != 0:
+            print("Error: --approve-staged requires root privileges (use pkexec).", file=sys.stderr)
+            return 1
+        out = approve_staged_update(
+            args.approve_staged.strip(),
+            sha=args.sha.strip() or None,
+            approved_updates_path=str(cfg.get("approved_updates_path") or DEFAULT_APPROVED_UPDATES_PATH),
+            staged_updates_path=str(cfg.get("staged_updates_path") or DEFAULT_STAGED_UPDATES_PATH),
+        )
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
 
     ledger = ForensicLedger(args.ledger_path) if os.access(os.path.dirname(args.ledger_path) or "/", os.W_OK) else None
 

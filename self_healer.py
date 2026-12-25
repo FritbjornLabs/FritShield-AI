@@ -1207,29 +1207,29 @@ class LocalSentinelEngine:
                     )
                 )
 
-        # ClamAV Signature Freshness
+        # ClamAV Signature Freshness (check daily DB only; main.cvd is the baseline DB)
         clam_cfg = self.local_cfg.get("malware_protection", {})
-        db_paths = ["/var/lib/clamav/daily.cvd", "/var/lib/clamav/daily.cld", "/var/lib/clamav/main.cvd"]
-        found_db = False
+        daily_db_paths = ["/var/lib/clamav/daily.cld", "/var/lib/clamav/daily.cvd"]
+        existing_daily = [db for db in daily_db_paths if os.path.exists(db)]
+        found_db = bool(existing_daily)
         threshold_days = clam_cfg.get("stale_db_threshold_days", 7)
         now = time.time()
 
-        for db in db_paths:
-            if os.path.exists(db):
-                found_db = True
-                age_days = (now - os.path.getmtime(db)) / 86400.0
-                if age_days > threshold_days:
-                    anomalies.append(
-                        Anomaly(
-                            domain="local",
-                            component="clamav_database",
-                            severity=Severity.MEDIUM,
-                            code="CLAMAV_DB_STALE",
-                            description=f"ClamAV definitions ({db}) are {age_days:.1f} days old (threshold: {threshold_days}d)",
-                            remediation_action="update_freshclam",
-                            metadata={"db_path": db, "age_days": age_days},
-                        )
+        if existing_daily:
+            freshest_daily = max(existing_daily, key=os.path.getmtime)
+            age_days = (now - os.path.getmtime(freshest_daily)) / 86400.0
+            if age_days > threshold_days:
+                anomalies.append(
+                    Anomaly(
+                        domain="local",
+                        component="clamav_database",
+                        severity=Severity.MEDIUM,
+                        code="CLAMAV_DB_STALE",
+                        description=f"ClamAV definitions ({freshest_daily}) are {age_days:.1f} days old (threshold: {threshold_days}d)",
+                        remediation_action="update_freshclam",
+                        metadata={"db_path": freshest_daily, "age_days": age_days},
                     )
+                )
 
         if not found_db and os.path.exists("/var/lib/clamav"):
             anomalies.append(
@@ -2734,6 +2734,23 @@ class LocalSentinelEngine:
                     success=False,
                     output="",
                     error=err_msg,
+                )
+            _, freshclam_state, _ = self.executor.run_read_only(["systemctl", "is-active", "clamav-freshclam.service"])
+            if (freshclam_state or "").strip() == "active":
+                msg = (
+                    "clamav-freshclam.service is already active; skipping direct 'freshclam --stdout' "
+                    "to avoid /var/log/clamav/freshclam.log lock contention."
+                )
+                self.logger.info(msg)
+                if not self.executor.dry_run:
+                    self._record_service_restart(cb_key)
+                return RemediationResult(
+                    action="update_freshclam",
+                    target="ClamAV database definitions",
+                    executed=not self.executor.dry_run,
+                    dry_run=self.executor.dry_run,
+                    success=True,
+                    output=msg,
                 )
             res = self.executor.run_remediation("freshclam_update", privileged_cmd(["freshclam", "--stdout"]), "ClamAV database definitions")
             if not self.executor.dry_run and res.executed:
