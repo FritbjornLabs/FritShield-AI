@@ -111,11 +111,17 @@ class HubAndSpokeHiveBus:
             host_posture = "NORMAL"
             recent_tasks: List[Dict[str, Any]] = []
             correlation_alerts: List[Dict[str, Any]] = []
+            sniper_comms: List[Dict[str, Any]] = []
+            pending_sniper_approvals: List[Dict[str, Any]] = []
+            fleet_knowledge_gaps: List[Dict[str, Any]] = []
 
             if isinstance(live, dict):
                 host_name = str(live.get("host") or host_name)
                 host_posture = str((live.get("posture") or {}).get("host_posture") or "NORMAL")
                 recent_tasks = [dict(t) for t in (live.get("recent_tasks") or []) if isinstance(t, dict)]
+                sniper_comms = [dict(c) for c in (live.get("sniper_comms") or []) if isinstance(c, dict)]
+                pending_sniper_approvals = [dict(p) for p in (live.get("pending_sniper_approvals") or []) if isinstance(p, dict)]
+                fleet_knowledge_gaps = [dict(g) for g in (live.get("fleet_knowledge_gaps") or []) if isinstance(g, dict)]
                 for a in (live.get("correlation_alerts") or [])[-20:]:
                     if not isinstance(a, dict):
                         continue
@@ -193,6 +199,9 @@ class HubAndSpokeHiveBus:
                             }
                             if raw_ai
                             else {},
+                            "self_awareness": n.get("self_awareness") if isinstance(n.get("self_awareness"), dict) else {},
+                            "last_sniper_receipt": n.get("last_sniper_receipt") if isinstance(n.get("last_sniper_receipt"), dict) else None,
+                            "last_bashcraft_result": n.get("last_bashcraft_result") if isinstance(n.get("last_bashcraft_result"), dict) else None,
                             "source": "live_hive_bridge",
                         }
                     )
@@ -256,6 +265,9 @@ class HubAndSpokeHiveBus:
                 ],
                 "recent_tasks": recent_tasks,
                 "correlation_alerts": list(reversed(correlation_alerts)),
+                "sniper_comms": list(reversed(sniper_comms)),
+                "pending_sniper_approvals": pending_sniper_approvals,
+                "fleet_knowledge_gaps": list(reversed(fleet_knowledge_gaps)),
                 "recent_messages": list(reversed(self._messages[-20:])),
                 "active_pair_codes": sum(
                     1 for c in self._pair_codes.values() if not c["redeemed"] and now < c["expires_at"]

@@ -2702,9 +2702,21 @@
     document.getElementById("modal-cloud-key").value = "";
     document.getElementById("ai-settings-msg").textContent = "";
     const ck = eng.cloud_key || {};
-    document.getElementById("modal-cloud-key-status").textContent = ck.configured
-      ? `Cloud key configured (${ck.source}, ${ck.fingerprint || "hidden"})`
-      : "Cloud key: not configured (100% optional)";
+    const cp = (eng.cloud_providers && eng.cloud_providers.providers) ? eng.cloud_providers.providers : {};
+    const vendorSel = document.getElementById("modal-cloud-vendor");
+    if (vendorSel) {
+      if (eng.provider === "cloud_claude") vendorSel.value = "claude";
+      else if (eng.provider === "cloud_openai") vendorSel.value = "openai";
+      else vendorSel.value = "gemini";
+    }
+    const configuredSummary = Object.entries(cp)
+      .filter(([, st]) => st && st.configured)
+      .map(([p, st]) => `${p}(${st.fingerprint || "set"})`);
+    document.getElementById("modal-cloud-key-status").textContent = configuredSummary.length
+      ? `Configured 0600 BYOK keys: ${configuredSummary.join(", ")}`
+      : (ck.configured
+        ? `Cloud key configured (${ck.source}, ${ck.fingerprint || "hidden"})`
+        : "Cloud keys: none configured (100% optional — Gemini, Claude & OpenAI supported)");
 
     try {
       const mres = await apiGet("/api/v1/ai/models");
@@ -2744,22 +2756,36 @@
       document.getElementById("modal-ollama-custom").value = e.target.value;
     }
   });
+  document.getElementById("modal-cloud-vendor")?.addEventListener("change", (e) => {
+    const v = e.target.value;
+    const cmInput = document.getElementById("modal-cloud-model");
+    if (!cmInput) return;
+    if (v === "claude" && (!cmInput.value || cmInput.value.startsWith("gemini") || cmInput.value.startsWith("gpt-"))) {
+      cmInput.value = "claude-sonnet-4-5";
+    } else if (v === "openai" && (!cmInput.value || cmInput.value.startsWith("gemini") || cmInput.value.startsWith("claude"))) {
+      cmInput.value = "gpt-4.1-mini";
+    } else if (v === "gemini" && (!cmInput.value || cmInput.value.startsWith("claude") || cmInput.value.startsWith("gpt-"))) {
+      cmInput.value = "gemini-flash-lite-latest";
+    }
+  });
   document.getElementById("btn-clear-cloud-key")?.addEventListener("click", async () => {
-    await fetch("/api/v1/ai/cloud-key", {
+    const vendor = document.getElementById("modal-cloud-vendor")?.value || "gemini";
+    await fetch(`/api/v1/ai/cloud-key?provider=${encodeURIComponent(vendor)}`, {
       method: "DELETE",
       headers: { "X-Unity-Token": TOKEN },
     });
     await refreshState();
-    document.getElementById("modal-cloud-key-status").textContent = "Cloud key cleared.";
+    document.getElementById("modal-cloud-key-status").textContent = `${vendor} cloud key cleared.`;
   });
   document.getElementById("btn-save-ai-settings")?.addEventListener("click", async () => {
     const provider = document.getElementById("modal-ai-provider").value;
     const ollama_model = document.getElementById("modal-ollama-custom").value.trim();
     const cloud_model = document.getElementById("modal-cloud-model").value.trim();
+    const vendor = document.getElementById("modal-cloud-vendor")?.value || "gemini";
     const apiKey = document.getElementById("modal-cloud-key").value.trim();
     const msgEl = document.getElementById("ai-settings-msg");
     if (apiKey) {
-      const kres = await apiPost("/api/v1/ai/cloud-key", { api_key: apiKey });
+      const kres = await apiPost("/api/v1/ai/cloud-key", { api_key: apiKey, provider: vendor });
       if (!kres.ok) {
         msgEl.textContent = kres.error || "Invalid API key.";
         return;

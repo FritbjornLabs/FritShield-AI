@@ -71,6 +71,7 @@ CANONICAL_DOMAIN_C2_POLL = b"FRITSHIELD_C2_POLL_V1\x00"
 CANONICAL_DOMAIN_C2_ACK = b"FRITSHIELD_C2_ACK_V1\x00"
 CANONICAL_DOMAIN_QUORUM_REQ = b"FRITSHIELD_QUORUM_REQ_V1\x00"
 CANONICAL_DOMAIN_AI_ADVISORY = b"FRITSHIELD_AI_ADVISORY_V1\x00"
+CANONICAL_DOMAIN_SNIPER_RECEIPT = b"FRITSHIELD_SNIPER_RECEIPT_V1\x00"
 CANONICAL_DOMAIN_LAN_UPDATE = b"FRITSHIELD_LAN_UPDATE_V1\x00"
 CANONICAL_DOMAIN_NODE_ROLLBACK = b"FRITSHIELD_NODE_ROLLBACK_V1\x00"
 HKDF_NODE_HMAC_INFO = b"FRITSHIELD_NODE_HMAC_ROTATE_V1"
@@ -1344,6 +1345,24 @@ class HostC2Signer:
         parse_json_payload_bounded(candidate)
         return candidate
 
+    def sign_sniper_receipt(self, receipt_payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Ed25519-signs a `sniper_comm_receipt` payload excluding HMAC/Ed25519 signature fields."""
+        if not isinstance(receipt_payload, dict):
+            raise ValueError("receipt_payload must be a dictionary")
+        if receipt_payload.get("schema_type") != "sniper_comm_receipt":
+            raise ValueError("receipt_payload schema_type must be 'sniper_comm_receipt'")
+        candidate = dict(receipt_payload)
+        parse_json_payload_bounded(candidate)
+        signing_input = build_signing_input(
+            CANONICAL_DOMAIN_SNIPER_RECEIPT,
+            candidate,
+            exclude_keys=("signature", "ed25519_signature"),
+        )
+        sig_b64 = base64.b64encode(self._privkey.sign(signing_input)).decode("ascii")
+        candidate["ed25519_signature"] = sig_b64
+        parse_json_payload_bounded(candidate)
+        return candidate
+
 
 def verify_lan_update_manifest(
     manifest: Dict[str, Any],
@@ -1876,6 +1895,56 @@ class WorkstationC2Verifier:
             )
         sig_ok, sig_reason = self._verify_ed25519_sig(
             CANONICAL_DOMAIN_AI_ADVISORY,
+            data,
+            sig_b64,
+            exclude_keys=("signature", "ed25519_signature"),
+        )
+        if not sig_ok:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SIGNATURE",
+                reason=sig_reason,
+                is_auth_failure=True,
+            )
+        return VerificationResult(
+            ok=True,
+            error_code="OK",
+            reason="ok",
+            envelope=data,
+            is_auth_failure=False,
+        )
+
+    def verify_sniper_receipt_signature(
+        self,
+        receipt_payload: Union[bytes, str, Dict[str, Any]],
+    ) -> VerificationResult:
+        """Verifies `ed25519_signature` on a `sniper_comm_receipt` against the pinned host public key."""
+        try:
+            data = parse_json_payload_bounded(receipt_payload, max_bytes=MAX_C2_BODY_BYTES)
+        except Exception as exc:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SCHEMA",
+                reason=f"Sniper receipt size/JSON validation failed: {exc}",
+                is_auth_failure=False,
+            )
+        if data.get("schema_type") != "sniper_comm_receipt":
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SCHEMA",
+                reason="Invalid schema_type for sniper_comm_receipt",
+                is_auth_failure=False,
+            )
+        sig_b64 = data.get("ed25519_signature")
+        if not isinstance(sig_b64, str) or not sig_b64:
+            return VerificationResult(
+                ok=False,
+                error_code="INVALID_SIGNATURE",
+                reason="Missing ed25519_signature on sniper_comm_receipt",
+                is_auth_failure=True,
+            )
+        sig_ok, sig_reason = self._verify_ed25519_sig(
+            CANONICAL_DOMAIN_SNIPER_RECEIPT,
             data,
             sig_b64,
             exclude_keys=("signature", "ed25519_signature"),

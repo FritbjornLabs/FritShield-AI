@@ -1,61 +1,164 @@
 """
-BashCraft — Governed IT-Carrier & Diagnostic CLI Toolset for Local Ollama & Unity HUD.
+BashCraft — Governed IT-Carrier, Remote Workstation Diagnostic & Tactical Cyber-Defense Authority.
 
-Security model:
+Security & Authority Model (Extended Tactical Autonomy):
 - Zero-shell execution (`shell=False`) for all built-in BashCraft tools.
-- Read-only diagnostic tools (`risk="read_only"`) can be executed directly by local
-  Ollama (`gemma4-fast` / `gemma4-smart`) or the operator.
-- Privileged / mutating tools (`risk="privileged"`) always require explicit human
-  operator approval (via `bashcraft_exec` / `request_action` or Unity Approvals).
+- 4 explicit authority tiers (`authority_tier`):
+  1. `host_ai_auto`     : Read-only diagnostics (`risk="read_only"`). Host AI and local Ollama
+                          may self-approve and execute/delegate immediately.
+  2. `host_ai_logical`  : Safe, bounded defensive & maintenance items (e.g., `clam_scan` on
+                          allowlisted directories, reviving failed defensive daemons,
+                          `reapply_tier`, `journal_vacuum` on disk pressure, `apt_update_cache`,
+                          `PURGE_LOCAL_CONTEXT`, and `ENFORCE_POSTURE(ELEVATED)`). Host AI has
+                          authority to self-approve when a Node Sniper AI requests permission/help
+                          or telemetry corroborates need.
+  3. `host_ai_tactical` : High-impact active containment (`ENFORCE_POSTURE(CONTAINMENT)` and
+                          `QUARANTINE_NODE` with `arm_rollback=True`). Host AI may self-approve
+                          ONLY when `confirmed_critical_exploit=True` (corroborated HI-01 core
+                          file/config tampering, HI-02 fileless `memfd:`/deleted-binary exec,
+                          reverse-shell cradle, `ld.so.preload` rootkit, ClamAV `infected`, or
+                          critical multi-node exploit correlation). Otherwise queued for human click.
+  4. `operator_only`    : Strictly human-operator approved (`suite_rollback`, `revoke_node`,
+                          arbitrary freeform `bashcraft_exec` shell strings, and interactive
+                          BashCraft SSH pop-up admin tunnels).
 - Pull-only boundary: maintainer push/mirror/release tools are strictly forbidden.
 """
 
 from __future__ import annotations
 
 import subprocess
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+AUTHORITY_TIERS: Tuple[str, ...] = (
+    "host_ai_auto",
+    "host_ai_logical",
+    "host_ai_tactical",
+    "operator_only",
+)
+
+CRITICAL_EXPLOIT_EVENT_TYPES: Set[str] = {
+    "exploit_payload",
+    "temp_executable",
+    "fileless_memfd_exec",
+    "deleted_temp_binary_exec",
+    "reverse_shell_process",
+    "rootkit_preload",
+    "node_integrity_fingerprint_drift",
+    "node_exploit_activity_detected",
+    "cross_node_shared_hash",
+    "clam_infected",
+}
+
+OPERATOR_ONLY_ACTIONS: Set[str] = {
+    "suite_rollback",
+    "node_rollback",
+    "ROLLBACK_NODE",
+    "revoke_node",
+    "revoke_hive_node",
+    "bashcraft_remote_terminal",
+    "bashcraft_send_file",
+    "bashcraft_exec_raw",
+    "ROTATE_NODE_KEYS",
+}
 
 BASHCRAFT_TOOLS: Dict[str, Dict[str, Any]] = {
     "df_health": {
         "category": "Storage",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "Check mounted filesystem disk usage and types (df -hT).",
         "argv": ["df", "-hT"],
     },
     "mem_top": {
         "category": "Compute",
         "risk": "read_only",
-        "desc": "Show memory summary (free -h) and top memory-consuming processes.",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Show top memory/CPU processes (ps -eo pid,ppid,comm,%mem,%cpu).",
         "argv": ["ps", "-eo", "pid,ppid,comm,%mem,%cpu", "--sort=-%mem"],
         "max_lines": 18,
     },
     "net_sockets": {
         "category": "Network",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "List listening TCP/UDP sockets and owning processes (ss -tulnp).",
         "argv": ["ss", "-tulnp"],
     },
     "net_routes": {
         "category": "Network",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "Show brief interface addresses (ip -brief addr).",
         "argv": ["ip", "-brief", "addr"],
     },
     "systemd_failed": {
         "category": "Services",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "List any failed systemd units (systemctl --failed --no-pager).",
         "argv": ["systemctl", "--failed", "--no-pager"],
     },
     "journal_errors": {
         "category": "Logs",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "Show the 25 most recent error-level journald entries.",
         "argv": ["journalctl", "-p", "err", "-n", "25", "--no-pager"],
+    },
+    "auth_summary": {
+        "category": "Security",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Show recent authentication, sudo, and notice..emerg security log lines (15m).",
+        "argv": ["journalctl", "-p", "notice..emerg", "-n", "30", "--since", "-15m", "--no-pager"],
+        "max_lines": 30,
+    },
+    "usb_inventory": {
+        "category": "Hardware",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "List attached USB bus and peripheral devices (lsusb).",
+        "argv": ["lsusb"],
+        "max_lines": 25,
+    },
+    "temp_exec_audit": {
+        "category": "Security",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Audit executable files staged in /tmp, /var/tmp, or /dev/shm (maxdepth 2).",
+        "argv": ["find", "/tmp", "/var/tmp", "/dev/shm", "-maxdepth", "2", "-type", "f", "-executable", "-ls"],
+        "max_lines": 30,
+    },
+    "ufw_status": {
+        "category": "Security",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Check UFW firewall unit active state (systemctl is-active ufw.service).",
+        "argv": ["systemctl", "is-active", "ufw.service"],
+    },
+    "auditd_health": {
+        "category": "Security",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Check kernel auditd service active state (systemctl is-active auditd.service).",
+        "argv": ["systemctl", "is-active", "auditd.service"],
     },
     "pkg_updates": {
         "category": "Packages",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "List upgradable apt packages (apt list --upgradable).",
         "argv": ["apt", "list", "--upgradable"],
         "max_lines": 30,
@@ -63,77 +166,401 @@ BASHCRAFT_TOOLS: Dict[str, Dict[str, Any]] = {
     "apt_update_cache": {
         "category": "Packages",
         "risk": "privileged",
-        "desc": "Refresh apt package index (requires operator approval).",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": False,
+        "desc": "Refresh apt package index (Host AI logical self-approvable or operator approved).",
         "argv": ["apt-get", "update"],
     },
     "journal_vacuum": {
         "category": "Logs",
         "risk": "privileged",
-        "desc": "Vacuum journald logs older than 7 days (requires operator approval).",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": False,
+        "desc": "Vacuum journald logs older than 7 days when disk/log pressure rises.",
         "argv": ["journalctl", "--vacuum-time=7d"],
     },
     "sentinel_timers": {
         "category": "Services",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "List all system systemd timers (systemctl list-timers --all).",
         "argv": ["systemctl", "list-timers", "--all", "--no-pager"],
     },
     "user_timers": {
         "category": "Services",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": False,
         "desc": "List user-level systemd timers including website-sentinel.timer.",
         "argv": ["systemctl", "--user", "list-timers", "--all", "--no-pager"],
     },
     "hive_journal": {
         "category": "Hive",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": False,
         "desc": "Show the 25 most recent fritnet-host-hive.service journal entries.",
         "argv": ["journalctl", "-u", "fritnet-host-hive.service", "-n", "25", "--no-pager"],
+    },
+    "client_ai_journal": {
+        "category": "Hive",
+        "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
+        "desc": "Show the 25 most recent fritnet-client-ai.service journal entries.",
+        "argv": ["journalctl", "-u", "fritnet-client-ai.service", "-n", "25", "--no-pager"],
     },
     "website_sentinel_logs": {
         "category": "WebShield",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": False,
         "desc": "Show the 15 most recent user website-sentinel.service scan logs.",
         "argv": ["journalctl", "--user", "-u", "website-sentinel.service", "-n", "15", "--no-pager"],
     },
     "ollama_ps": {
         "category": "AI",
         "risk": "read_only",
+        "authority_tier": "host_ai_auto",
+        "allowed_on_node": True,
         "desc": "Show currently loaded local Ollama models and VRAM usage.",
         "argv": ["ollama", "ps"],
+    },
+    "restart_client_ai": {
+        "category": "Autofix",
+        "risk": "privileged",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": True,
+        "desc": "Self-heal/restart fritnet-client-ai.service via least-privilege sudoers rule.",
+        "argv": ["/usr/bin/sudo", "-n", "/usr/bin/systemctl", "restart", "--no-block", "fritnet-client-ai.service"],
     },
     "restart_hive": {
         "category": "Autofix",
         "risk": "privileged",
-        "desc": "Restart fritnet-host-hive.service (requires operator approval).",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": False,
+        "desc": "Restart fritnet-host-hive.service (requires privilege).",
         "argv": ["systemctl", "restart", "fritnet-host-hive.service"],
     },
     "restart_ollama": {
         "category": "Autofix",
         "risk": "privileged",
-        "desc": "Restart ollama.service (requires operator approval).",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": False,
+        "desc": "Restart ollama.service (Host AI logical self-approvable when Ollama stalls).",
         "argv": ["systemctl", "restart", "ollama.service"],
     },
     "restart_website_sentinel": {
         "category": "Autofix",
         "risk": "privileged",
-        "desc": "Trigger an immediate user website-sentinel.service scan (requires operator approval).",
+        "authority_tier": "host_ai_logical",
+        "allowed_on_node": False,
+        "desc": "Trigger an immediate user website-sentinel.service scan.",
         "argv": ["systemctl", "--user", "restart", "website-sentinel.service"],
     },
 }
 
 
-def list_bashcraft_tools() -> List[Dict[str, str]]:
-    """Return a clean summary list of all registered BashCraft tools."""
-    return [
-        {
-            "id": tid,
-            "category": spec["category"],
-            "risk": spec["risk"],
-            "desc": spec["desc"],
+def list_bashcraft_tools(*, node_only: bool = False) -> List[Dict[str, Any]]:
+    """Return a summary list of registered BashCraft tools including Host AI authority tier."""
+    out: List[Dict[str, Any]] = []
+    for tid, spec in BASHCRAFT_TOOLS.items():
+        if node_only and not spec.get("allowed_on_node", False):
+            continue
+        out.append(
+            {
+                "id": tid,
+                "category": spec["category"],
+                "risk": spec["risk"],
+                "authority_tier": spec.get("authority_tier", "host_ai_auto" if spec["risk"] == "read_only" else "operator_only"),
+                "allowed_on_node": bool(spec.get("allowed_on_node", False)),
+                "desc": spec["desc"],
+            }
+        )
+    return out
+
+
+def list_node_bashcraft_tool_ids(*, include_logical: bool = True) -> List[str]:
+    """Return allowlisted BashCraft tool IDs safe to delegate to a workstation node."""
+    ids: List[str] = []
+    for tid, spec in BASHCRAFT_TOOLS.items():
+        if not spec.get("allowed_on_node", False):
+            continue
+        tier = spec.get("authority_tier", "operator_only")
+        if tier == "host_ai_auto" or (include_logical and tier == "host_ai_logical"):
+            ids.append(tid)
+    return sorted(ids)
+
+
+def has_confirmed_critical_exploit(
+    *,
+    severity: str = "low",
+    event_types: Optional[Iterable[str]] = None,
+    ld_preload_present: bool = False,
+    clam_infected: bool = False,
+    unverified_integrity_drift: bool = False,
+    confidence: float = 0.0,
+) -> bool:
+    """
+    Determines whether telemetry contains corroborated high-confidence critical exploitation
+    or tampering evidence sufficient for Host AI Extended Tactical Autonomy (`CONTAINMENT` /
+    `QUARANTINE_NODE`).
+    """
+    if ld_preload_present or clam_infected or unverified_integrity_drift:
+        return True
+    ev_set = {str(e or "").strip().lower() for e in (event_types or []) if e}
+    if ev_set & {x.lower() for x in CRITICAL_EXPLOIT_EVENT_TYPES}:
+        return True
+    if str(severity or "").strip().lower() == "critical" and float(confidence or 0.0) >= 0.85 and bool(ev_set):
+        return True
+    return False
+
+
+def evaluate_host_self_approval(
+    *,
+    requested_bashcraft_tool: Optional[str] = None,
+    requested_defense_action: Optional[str] = None,
+    requested_posture: Optional[str] = None,
+    severity: str = "low",
+    confirmed_critical_exploit: bool = False,
+    on_node: bool = True,
+) -> Dict[str, Any]:
+    """
+    Evaluates whether the Host AI has authority to self-approve a Node Sniper AI's
+    requested BashCraft tool or cyber-defense command under Extended Tactical Autonomy.
+
+    Returns:
+      {
+        "approved": bool,
+        "authority_tier": "host_ai_auto" | "host_ai_logical" | "host_ai_tactical" | "operator_only",
+        "status": "auto_approved" | "operator_queued" | "denied",
+        "rationale": str,
+        "normalized_task": str | None,
+        "normalized_c2_action": str | None,
+        "normalized_posture": str | None,
+        "bashcraft_tool_id": str | None,
+      }
+    """
+    bc_id = str(requested_bashcraft_tool or "").strip()
+    def_act = str(requested_defense_action or "").strip()
+    pos_req = str(requested_posture or "").strip().upper()
+    sev = str(severity or "low").strip().lower()
+
+    # 1. Hard operator-only boundary (rollback, node revocation, raw shell, SSH tunnels)
+    if def_act in OPERATOR_ONLY_ACTIONS or bc_id in OPERATOR_ONLY_ACTIONS:
+        item = def_act or bc_id
+        return {
+            "approved": False,
+            "authority_tier": "operator_only",
+            "status": "operator_queued",
+            "rationale": f"'{item}' is strictly human-operator gated under FritShield policy.",
+            "normalized_task": None,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
         }
-        for tid, spec in BASHCRAFT_TOOLS.items()
-    ]
+
+    # 2. Evaluate requested BashCraft tool
+    if bc_id:
+        spec = BASHCRAFT_TOOLS.get(bc_id)
+        if spec is None:
+            return {
+                "approved": False,
+                "authority_tier": "operator_only",
+                "status": "denied",
+                "rationale": f"Unknown or unallowlisted BashCraft tool '{bc_id}'.",
+                "normalized_task": None,
+                "normalized_c2_action": None,
+                "normalized_posture": None,
+                "bashcraft_tool_id": None,
+            }
+        if on_node and not spec.get("allowed_on_node", False):
+            return {
+                "approved": False,
+                "authority_tier": "operator_only",
+                "status": "denied",
+                "rationale": f"BashCraft tool '{bc_id}' is Host-local only and cannot be delegated to a workstation.",
+                "normalized_task": None,
+                "normalized_c2_action": None,
+                "normalized_posture": None,
+                "bashcraft_tool_id": None,
+            }
+        tier = str(spec.get("authority_tier") or "operator_only")
+        if tier in ("host_ai_auto", "host_ai_logical"):
+            return {
+                "approved": True,
+                "authority_tier": tier,
+                "status": "auto_approved",
+                "rationale": f"Host AI self-approved logical BashCraft tool '{bc_id}' ({spec['category']}).",
+                "normalized_task": "bashcraft_tool" if on_node else None,
+                "normalized_c2_action": None,
+                "normalized_posture": None,
+                "bashcraft_tool_id": bc_id,
+            }
+        return {
+            "approved": False,
+            "authority_tier": "operator_only",
+            "status": "operator_queued",
+            "rationale": f"BashCraft tool '{bc_id}' requires human operator approval.",
+            "normalized_task": None,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": bc_id,
+        }
+
+    # 3. Evaluate Cyber-Defense / Hive Task / Ed25519 C2 Action
+    low_act = def_act.lower()
+    if low_act in ("sniper_probe", "sniper_telemetry_probe", "endpoint_check", "hash_lookup", "log_chunk_summary"):
+        task_name = "sniper_probe" if low_act == "sniper_telemetry_probe" else low_act
+        return {
+            "approved": True,
+            "authority_tier": "host_ai_auto",
+            "status": "auto_approved",
+            "rationale": f"Host AI self-approved read-only diagnostic task '{task_name}'.",
+            "normalized_task": task_name,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    if def_act == "ATTEST_INTEGRITY" or low_act in ("attest", "attest_integrity"):
+        return {
+            "approved": True,
+            "authority_tier": "host_ai_auto",
+            "status": "auto_approved",
+            "rationale": "Host AI self-approved Ed25519 ATTEST_INTEGRITY cryptographic verification.",
+            "normalized_task": None,
+            "normalized_c2_action": "ATTEST_INTEGRITY",
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    if low_act in ("clam_scan", "reapply_tier"):
+        return {
+            "approved": True,
+            "authority_tier": "host_ai_logical",
+            "status": "auto_approved",
+            "rationale": f"Host AI self-approved logical defensive task '{low_act}'.",
+            "normalized_task": low_act,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    if def_act == "PURGE_LOCAL_CONTEXT" or low_act in ("purge_context", "purge_local_context"):
+        return {
+            "approved": True,
+            "authority_tier": "host_ai_logical",
+            "status": "auto_approved",
+            "rationale": "Host AI self-approved PURGE_LOCAL_CONTEXT to clear transient LLM caches safely.",
+            "normalized_task": None,
+            "normalized_c2_action": "PURGE_LOCAL_CONTEXT",
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    if def_act == "ENFORCE_POSTURE" or low_act in ("enforce_posture", "elevate_posture", "posture_elevated", "posture_containment"):
+        eff_pos = pos_req
+        if not eff_pos:
+            if "containment" in low_act:
+                eff_pos = "CONTAINMENT"
+            else:
+                eff_pos = "ELEVATED"
+        if eff_pos == "ELEVATED":
+            return {
+                "approved": True,
+                "authority_tier": "host_ai_logical",
+                "status": "auto_approved",
+                "rationale": "Host AI self-approved ENFORCE_POSTURE(ELEVATED) heightened monitoring.",
+                "normalized_task": None,
+                "normalized_c2_action": "ENFORCE_POSTURE",
+                "normalized_posture": "ELEVATED",
+                "bashcraft_tool_id": None,
+            }
+        if eff_pos == "CONTAINMENT":
+            if confirmed_critical_exploit:
+                return {
+                    "approved": True,
+                    "authority_tier": "host_ai_tactical",
+                    "status": "auto_approved",
+                    "rationale": "Host AI self-approved ENFORCE_POSTURE(CONTAINMENT) under Extended Tactical Autonomy (confirmed critical exploit/tamper indicator).",
+                    "normalized_task": None,
+                    "normalized_c2_action": "ENFORCE_POSTURE",
+                    "normalized_posture": "CONTAINMENT",
+                    "bashcraft_tool_id": None,
+                }
+            return {
+                "approved": False,
+                "authority_tier": "operator_only",
+                "status": "operator_queued",
+                "rationale": "CONTAINMENT requested without confirmed critical exploit indicator; staged for human operator approval (elevating to ELEVATED in interim).",
+                "normalized_task": None,
+                "normalized_c2_action": "ENFORCE_POSTURE",
+                "normalized_posture": "ELEVATED",
+                "bashcraft_tool_id": None,
+            }
+        if eff_pos == "NORMAL":
+            return {
+                "approved": False,
+                "authority_tier": "operator_only",
+                "status": "operator_queued",
+                "rationale": "Lowering posture back to NORMAL requires explicit human operator confirmation.",
+                "normalized_task": None,
+                "normalized_c2_action": None,
+                "normalized_posture": None,
+                "bashcraft_tool_id": None,
+            }
+
+    if def_act == "QUARANTINE_NODE" or low_act == "quarantine_node":
+        if confirmed_critical_exploit:
+            return {
+                "approved": True,
+                "authority_tier": "host_ai_tactical",
+                "status": "auto_approved",
+                "rationale": "Host AI self-approved QUARANTINE_NODE (arm_rollback=True) under Extended Tactical Autonomy on confirmed critical exploit.",
+                "normalized_task": None,
+                "normalized_c2_action": "QUARANTINE_NODE",
+                "normalized_posture": "CONTAINMENT",
+                "bashcraft_tool_id": None,
+            }
+        return {
+            "approved": False,
+            "authority_tier": "operator_only",
+            "status": "operator_queued",
+            "rationale": "QUARANTINE_NODE requires confirmed critical exploit evidence or human operator approval.",
+            "normalized_task": None,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    if low_act in ("suite_update", "node_update", "UPDATE_NODE"):
+        return {
+            "approved": False,
+            "authority_tier": "operator_only",
+            "status": "operator_queued",
+            "rationale": f"Suite update request (severity={sev}) queued for operator confirmation or scheduled pull window.",
+            "normalized_task": None,
+            "normalized_c2_action": None,
+            "normalized_posture": None,
+            "bashcraft_tool_id": None,
+        }
+
+    return {
+        "approved": False,
+        "authority_tier": "operator_only",
+        "status": "denied" if (def_act or bc_id) else "acknowledged",
+        "rationale": (
+            f"Unrecognized defense action '{def_act}'."
+            if def_act
+            else "No mutating action requested; receipt acknowledged."
+        ),
+        "normalized_task": None,
+        "normalized_c2_action": None,
+        "normalized_posture": None,
+        "bashcraft_tool_id": None,
+    }
 
 
 def bashcraft_tool_schemas() -> List[Dict[str, Any]]:
@@ -144,7 +571,7 @@ def bashcraft_tool_schemas() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "bashcraft_list",
-                "description": "List all available BashCraft IT diagnostic and maintenance tools.",
+                "description": "List all available BashCraft IT diagnostic and maintenance tools and their authority tiers.",
                 "parameters": {"type": "object", "properties": {}, "required": []},
             },
         },
@@ -155,7 +582,7 @@ def bashcraft_tool_schemas() -> List[Dict[str, Any]]:
                 "description": (
                     "Run a governed BashCraft diagnostic tool on the local host. "
                     f"Read-only tools ({', '.join(read_only_ids)}) run immediately. "
-                    "Privileged tools require human operator approval."
+                    "Privileged tools require Host AI logical authority or human operator approval."
                 ),
                 "parameters": {
                     "type": "object",
@@ -182,6 +609,8 @@ def execute_bashcraft_tool(
     *,
     reason: str = "",
     allow_privileged: bool = False,
+    allow_host_ai_logical: bool = False,
+    on_node: bool = False,
     timeout: int = 10,
 ) -> Dict[str, Any]:
     """Execute a BashCraft tool safely with `shell=False`."""
@@ -193,14 +622,23 @@ def execute_bashcraft_tool(
             "tool_id": tid,
             "error": f"Unknown BashCraft tool '{tid}'. Use bashcraft_list to see available tools.",
         }
-    if spec["risk"] == "privileged" and not allow_privileged:
+    if on_node and not spec.get("allowed_on_node", False):
+        return {
+            "ok": False,
+            "tool_id": tid,
+            "error": f"BashCraft tool '{tid}' is not permitted on workstation nodes.",
+        }
+    tier = spec.get("authority_tier", "operator_only")
+    can_run_priv = allow_privileged or (allow_host_ai_logical and tier == "host_ai_logical")
+    if spec["risk"] == "privileged" and not can_run_priv:
         return {
             "ok": False,
             "tool_id": tid,
             "approval_required": True,
             "risk": "privileged",
+            "authority_tier": tier,
             "reason": reason or spec["desc"],
-            "error": f"BashCraft tool '{tid}' is privileged and requires human operator approval.",
+            "error": f"BashCraft tool '{tid}' is privileged and requires operator approval.",
         }
     try:
         proc = subprocess.run(
@@ -221,6 +659,7 @@ def execute_bashcraft_tool(
             "tool_id": tid,
             "category": spec["category"],
             "risk": spec["risk"],
+            "authority_tier": tier,
             "returncode": proc.returncode,
             "output": combined[:3500],
         }

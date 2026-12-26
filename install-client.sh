@@ -215,11 +215,11 @@ NICE_VAL="$(python3 -c 'import json; print(json.load(open("/etc/fritnet/client_t
 if [ "${TIER_NUM:-0}" -le 1 ] 2>/dev/null; then
     MEM_HIGH="128M"
     MEM_MAX="192M"
-    CLIENT_INTERVAL="60"
+    CLIENT_INTERVAL="90"
 else
     MEM_HIGH="256M"
     MEM_MAX="384M"
-    CLIENT_INTERVAL="30"
+    CLIENT_INTERVAL="90"
 fi
 
 # Ensure ClamAV CLI + freshclam signatures are installed on every workstation,

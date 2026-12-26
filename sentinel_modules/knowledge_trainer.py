@@ -611,39 +611,27 @@ def synthesize_cloud_skill_patches(
     *,
     model: str = "gemini-flash-lite-latest",
     api_key: Optional[str] = None,
+    provider: str = "gemini",
 ) -> Dict[str, Any]:
     """
-    Escalates unresolved knowledge gaps to Cloud Gemini to draft validated Knowledgebank
-    skill patches. Every returned patch is strictly vetted by `validate_proposed_skill_patch`.
+    Escalates unresolved knowledge gaps to Cloud AI (Google Gemini, Anthropic Claude,
+    OpenAI GPT, or `auto` cascade) to draft validated Knowledgebank skill patches.
+    Every returned patch is strictly vetted by `validate_proposed_skill_patch`.
     Redacts secrets, enforces payload size caps, and isolates untrusted gap fields.
     """
-    key = resolve_gemini_api_key(api_key)
-    if not key:
+    norm_prov = str(provider or "gemini").strip().lower()
+    if norm_prov not in ("gemini", "claude", "openai", "auto"):
         return {
             "ok": False,
-            "error": "GEMINI_API_KEY is not set in environment or Sentinel Stack .env; use --escalate agent or configure GEMINI_API_KEY.",
+            "error": f"Unsupported cloud provider {provider!r}; choose from gemini, claude, openai, auto.",
             "model": model,
-            "valid_patches": [],
-            "rejected_patches": [],
-        }
-    if not gaps:
-        return {"ok": True, "model": model, "valid_patches": [], "rejected_patches": []}
-
-    try:
-        from google import genai
-        from google.genai import types
-    except Exception as exc:
-        return {
-            "ok": False,
-            "error": redact_secrets(f"google-genai SDK unavailable: {exc}", extra_secrets=[key]),
-            "model": model,
+            "provider": norm_prov,
             "valid_patches": [],
             "rejected_patches": [],
         }
 
     manifest = json.loads((kb_dir / "manifest.json").read_text(encoding="utf-8"))
     valid_skill_ids = [s["id"] for s in manifest.get("skills", []) if s.get("id")]
-
     gaps_json = _bounded_gaps_json(gaps, MAX_CLOUD_SYNTHESIS_GAPS, MAX_GAP_PAYLOAD_CHARS)
     isolated_gaps = _wrap_untrusted_gap_payload(gaps_json)
 
@@ -667,6 +655,75 @@ def synthesize_cloud_skill_patches(
         '"escalate_to_cloud": false, "escalation_reason": null, "knowledge_gap": null}} | null}]}\n\n'
         f"Recorded Knowledge Gaps:\n{isolated_gaps}"
     )
+
+    # Non-Gemini or `auto` multi-provider escalation path (Claude / OpenAI / Gemini stdlib cascade)
+    if norm_prov in ("claude", "openai", "auto"):
+        from sentinel_modules.cloud_providers import DEFAULT_PROVIDER_MODELS, query_cloud_json
+
+        if not gaps:
+            return {"ok": True, "model": model, "provider": norm_prov, "valid_patches": [], "rejected_patches": []}
+        eff_model = None if (norm_prov != "gemini" and model == "gemini-flash-lite-latest") else model
+        parsed, used_label, err = query_cloud_json(
+            "You synthesize strictly validated Ubuntu 24.04 security Knowledgebank JSON patches.",
+            prompt,
+            provider=norm_prov,
+            model=eff_model,
+            api_key=api_key,
+            timeout_sec=25.0,
+            temperature=0.1,
+            max_tokens=2000,
+        )
+        if parsed is None:
+            return {
+                "ok": False,
+                "error": f"Cloud {norm_prov} synthesis failed: {err}",
+                "model": eff_model or DEFAULT_PROVIDER_MODELS.get(norm_prov, model),
+                "provider": norm_prov,
+                "valid_patches": [],
+                "rejected_patches": [],
+            }
+        raw_patches = parsed.get("patches", []) if isinstance(parsed, dict) else []
+        if not isinstance(raw_patches, list):
+            raw_patches = []
+        valid_p: List[Dict[str, Any]] = []
+        rejected_p: List[Dict[str, Any]] = []
+        for p in raw_patches[:MAX_SYNTHESIZED_PATCHES]:
+            ok_p, errs_p = validate_proposed_skill_patch(p, kb_dir)
+            if ok_p:
+                valid_p.append(p)
+            else:
+                rejected_p.append({"patch": redact_secrets_in_obj(p), "errors": errs_p})
+        return {
+            "ok": True,
+            "model": used_label,
+            "provider": used_label.split(":", 1)[0],
+            "valid_patches": valid_p,
+            "rejected_patches": rejected_p,
+        }
+
+    key = resolve_gemini_api_key(api_key)
+    if not key:
+        return {
+            "ok": False,
+            "error": "GEMINI_API_KEY is not set in environment or Sentinel Stack .env; use --escalate agent or configure GEMINI_API_KEY.",
+            "model": model,
+            "valid_patches": [],
+            "rejected_patches": [],
+        }
+    if not gaps:
+        return {"ok": True, "model": model, "valid_patches": [], "rejected_patches": []}
+
+    try:
+        from google import genai
+        from google.genai import types
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": redact_secrets(f"google-genai SDK unavailable: {exc}", extra_secrets=[key]),
+            "model": model,
+            "valid_patches": [],
+            "rejected_patches": [],
+        }
 
     try:
         client = genai.Client(api_key=key)

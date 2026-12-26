@@ -806,6 +806,33 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     self._send_json(HTTPStatus.OK, {"ok": True, "escalation": record})
                     return
 
+                if self.path == "/hive/v1/sniper/comm":
+                    if _has_non_finite_float(body):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "non_finite_float"})
+                        return
+                    ok, status_msg, receipt = hive.handle_sniper_comm(body)
+                    if not ok or receipt is None:
+                        http_st = (
+                            HTTPStatus.UNAUTHORIZED
+                            if ("signature" in status_msg.lower() or "unregistered" in status_msg.lower())
+                            else HTTPStatus.BAD_REQUEST
+                        )
+                        self._send_json(http_st, {"ok": False, "error": status_msg})
+                        return
+                    hive.export_hud_snapshot()
+                    s_nid = _sanitize_log_token(body.get("node_id") or "unknown", 64)
+                    s_intent = _sanitize_log_token(body.get("intent") or "comm", 32)
+                    s_sev = _sanitize_log_token(body.get("severity") or "low", 24)
+                    s_st = _sanitize_log_token(receipt.get("status") or status_msg, 32)
+                    s_bc = _sanitize_log_token(receipt.get("bashcraft_tool_id") or "none", 32)
+                    print(
+                        f"[fritnet-host-hive] [SNIPER_COMM] node={s_nid} intent={s_intent} "
+                        f"severity={s_sev} receipt_status={s_st} bashcraft={s_bc}",
+                        flush=True,
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "status": status_msg, "receipt": receipt})
+                    return
+
                 if self.path == "/hive/v1/c2/poll":
                     res = hive.handle_c2_poll(body)
                     if not res.get("ok"):
@@ -1031,6 +1058,7 @@ def run_client_sync_cycle(
     timeout: int = 30,
     escalate_to_host: bool = True,
     outbox: Any = None,
+    proactive_sniper_comm: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Executes one full Tier-1 <-> Tier-2 sync cycle over HTTP:
@@ -1045,6 +1073,7 @@ def run_client_sync_cycle(
     base = host_url.rstrip("/")
     eff_outbox = outbox if outbox is not None else getattr(client, "outbox_store", None)
     host_ip = _extract_host_ip_from_url(base)
+    client.next_follow_up_sec = None
     digest = client.prepare_connection_handshake(raw_events=raw_events)
     handshake_resp: Dict[str, Any] = {"ok": False}
 
@@ -1093,6 +1122,29 @@ def run_client_sync_cycle(
         )
         if advisory_verified:
             verified_advisory = advisory
+
+    # Proactive Self-Aware Sniper AI Dialogue (Benign ignored; slightly-raised/help/permission sent BEFORE C2 & task polls
+    # so self-approved Host BashCraft or C2 responses execute in this very same sync cycle!)
+    sniper_comm_sent = False
+    sniper_receipt_verified = False
+    verified_sniper_receipt: Optional[Dict[str, Any]] = None
+    eff_sniper_comm = bool(escalate_to_host) if proactive_sniper_comm is None else bool(proactive_sniper_comm)
+    if eff_sniper_comm and handshake_resp.get("ok") and client.token:
+        try:
+            sniper_req = client.synthesize_proactive_sniper_comm(digest)
+            if isinstance(sniper_req, dict):
+                sniper_comm_sent = True
+                comm_resp = _post_hive_json(f"{base}/hive/v1/sniper/comm", sniper_req, timeout=timeout)
+                raw_rcpt = comm_resp.get("receipt") if isinstance(comm_resp, dict) else None
+                if isinstance(raw_rcpt, dict):
+                    sniper_receipt_verified, _ = client.apply_sniper_comm_receipt(
+                        raw_rcpt,
+                        expected_request_id=sniper_req.get("request_id"),
+                    )
+                    if sniper_receipt_verified:
+                        verified_sniper_receipt = raw_rcpt
+        except Exception:
+            pass
 
     c2_poll_ok: Optional[bool] = None
     c2_directives_processed = 0
@@ -1233,6 +1285,11 @@ def run_client_sync_cycle(
         "broadcast_applied": bcast_applied,
         "advisory_verified": advisory_verified,
         "host_ai_advisory": verified_advisory,
+        "sniper_comm_sent": sniper_comm_sent,
+        "sniper_receipt_verified": sniper_receipt_verified,
+        "sniper_receipt": verified_sniper_receipt,
+        "follow_up_in_sec": client.next_follow_up_sec,
+        "triage_band": (client.self_awareness_state or {}).get("triage_band", "benign"),
         "escalations_sent": escalations_sent,
         "tasks_processed": tasks_done,
         "chat_turns_answered": chat_turns_answered,

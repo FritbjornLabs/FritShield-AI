@@ -144,6 +144,15 @@ SNIPER_OPERATION_SPECS: Dict[str, Dict[str, Any]] = {
         "requires_approval": True,
         "description": "Recover allowlisted FritShield workstation units via Hive C2/task first, or BashCraft SSH fallback when available.",
     },
+    "bashcraft_tool": {
+        "title": "Remote BashCraft Workstation Diagnostic / Tool",
+        "transport": "hive_task",
+        "task_type": "bashcraft_tool",
+        "live_action": "bashcraft_tool",
+        "risk_tier": "read_only",
+        "requires_approval": False,
+        "description": "Execute an allowlisted zero-shell BashCraft diagnostic or logical self-healing tool on the remote node.",
+    },
     "abstain": {
         "title": "Sniper Safe Abstention",
         "transport": "none",
@@ -450,6 +459,14 @@ class SniperEngine:
                 tv = str(params["target_version"]).strip()
                 if re.match(r"^[0-9A-Za-z.+:~-]+$", tv):
                     clean["target_version"] = tv
+        elif op == "bashcraft_tool":
+            from sentinel_modules.bashcraft import list_node_bashcraft_tool_ids
+
+            allowed_bc = list_node_bashcraft_tool_ids(include_logical=True)
+            tid = str(params.get("tool_id") or "df_health").strip()
+            if tid not in allowed_bc:
+                return None
+            clean["tool_id"] = tid
         return {
             "operation": op,
             "params": clean,
@@ -644,6 +661,19 @@ class SniperEngine:
                 f"Run Sniper structured log & anomaly triage on `{target_node}`.",
                 0.93,
             )
+
+        # 12.5 Remote BashCraft diagnostic tool (`bashcraft <tool_id>` or exact node tool ID)
+        from sentinel_modules.bashcraft import list_node_bashcraft_tool_ids
+
+        allowed_node_bc = list_node_bashcraft_tool_ids(include_logical=True)
+        for bc_tid in allowed_node_bc:
+            if low == bc_tid or re.search(rf"\bbashcraft\s+(?:run\s+)?{re.escape(bc_tid)}\b", low):
+                return (
+                    "bashcraft_tool",
+                    {"tool_id": bc_tid},
+                    f"Run allowlisted zero-shell BashCraft tool `{bc_tid}` on `{target_node}` over Hive.",
+                    0.97,
+                )
 
         # 13. Read-only deep telemetry / health / version / rollback probe
         if re.search(
@@ -1027,6 +1057,7 @@ class SniperEngine:
             "quarantine_node": "quarantine_node",
             "purge_context": "purge_context",
             "restart_services": "lockdown",
+            "bashcraft_tool": "bashcraft_tool",
         }
         if operation == "enforce_posture":
             p = str(params.get("posture") or "ELEVATED").lower()

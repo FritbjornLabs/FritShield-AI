@@ -23,6 +23,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from sentinel_modules.cloud_providers import (
+    DEFAULT_PROVIDER_MODELS,
+    RECOMMENDED_CLOUD_MODELS,
+    MultiProviderKeyVault,
+    query_cloud_json,
+)
+
 from .genui_engine import (
     ALLOWED_COMPONENT_KINDS,
     ALLOWED_WIDGET_TYPES,
@@ -36,7 +43,14 @@ from .genui_engine import (
 from .hive_bus import HubAndSpokeHiveBus
 from .skillset import ALLOWED_NODE_C2_ACTIONS, ALLOWED_POSTURES, SkillExecutor, SkillSecurityError
 
-VALID_PROVIDERS = ("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto")
+VALID_PROVIDERS = (
+    "deterministic",
+    "local_ollama",
+    "cloud_gemini",
+    "cloud_claude",
+    "cloud_openai",
+    "hybrid_auto",
+)
 
 RECOMMENDED_MODELS: List[Dict[str, str]] = [
     {"id": "qwen2.5:0.5b", "tier": "Workstation Ultra-Light (~400 MB)", "desc": "Fast local CPU model for 4-6 GB laptops"},
@@ -73,56 +87,37 @@ def _detect_default_ollama_model(role: str = "host", tier_path: str = "/etc/frit
 
 
 class CloudKeyStore:
-    """Write-only 0600 local BYOK storage for optional Cloud Gemini API key (never echoed back)."""
+    """
+    Write-only 0600 local BYOK storage for Google Gemini, Anthropic Claude, and OpenAI GPT
+    (never echoes raw keys back; 100% backwards-compatible with single-key `cloud_gemini.key`).
+    """
 
     def __init__(self, key_file: Path) -> None:
         self.path = Path(key_file)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._vault = MultiProviderKeyVault(self.path)
 
-    def save_key(self, api_key: str) -> Dict[str, Any]:
-        clean = str(api_key or "").strip()
-        if len(clean) < 16 or any(ch.isspace() for ch in clean):
-            raise ValueError("Cloud API key appears invalid (must be >=16 non-whitespace characters).")
-        if self.path.is_symlink():
-            raise ValueError("Refusing symlink cloud key path.")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(self.path), flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(clean + "\n")
-        except Exception:
-            raise
-        return self.status()
+    def save_key(self, api_key: str, *, provider: str = "gemini") -> Dict[str, Any]:
+        return self._vault.save_key(api_key, provider=provider)
 
-    def clear_key(self) -> Dict[str, Any]:
-        if self.path.exists() and not self.path.is_symlink():
-            self.path.unlink()
-        return self.status()
+    def clear_key(self, *, provider: str = "gemini") -> Dict[str, Any]:
+        return self._vault.clear_key(provider=provider)
 
-    def get_key_internal(self) -> str:
-        env_key = os.environ.get("FRITSHIELD_UNITY_GEMINI_API_KEY", "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
-        if self.path.is_file() and not self.path.is_symlink():
-            try:
-                file_key = self.path.read_text(encoding="utf-8").strip()
-                if file_key:
-                    return file_key
-            except OSError:
-                pass
-        return env_key
+    def get_key_internal(self, provider: str = "gemini") -> str:
+        return self._vault.get_key_internal(provider)
 
-    def status(self) -> Dict[str, Any]:
-        key = self.get_key_internal()
-        source = "none"
-        if self.path.is_file() and not self.path.is_symlink():
-            source = "local_0600_vault"
-        elif key:
-            source = "environment"
+    def status(self, provider: str = "gemini") -> Dict[str, Any]:
+        base = self._vault.provider_status(provider)
         return {
-            "configured": bool(key),
-            "source": source,
-            "fingerprint": f"****{key[-4:]}" if len(key) >= 8 else None,
+            "configured": base["configured"],
+            "source": base["source"],
+            "fingerprint": base["fingerprint"],
+            "provider": base["provider"],
+            "all_providers": self._vault.all_status(),
         }
+
+    def all_status(self) -> Dict[str, Any]:
+        return self._vault.all_status()
 
 
 _UI_ARTIFACT_RE = re.compile(
@@ -338,8 +333,10 @@ class UnityAIRouter:
             "ollama_model": self.ollama_model,
             "cloud_model": self.cloud_model,
             "recommended_models": list(RECOMMENDED_MODELS),
+            "recommended_cloud_models": list(RECOMMENDED_CLOUD_MODELS),
             "third_party_ai_notice": THIRD_PARTY_AI_NOTICE,
             "cloud_key": self.cloud_keys.status() if self.cloud_keys else {"configured": False, "source": "none", "fingerprint": None},
+            "cloud_providers": self.cloud_keys.all_status() if self.cloud_keys else {"any_configured": False, "configured_providers": [], "providers": {}},
         }
 
     def _allowed_skill_ids(self) -> set[str]:
@@ -500,12 +497,12 @@ class UnityAIRouter:
                 except ValueError:
                     bp = None
 
-        if bp is None and active_provider in ("cloud_gemini", "hybrid_auto"):
-            llm_intent = self._try_cloud_gemini_plan(llm_prompt)
+        if bp is None and active_provider in ("cloud_gemini", "cloud_claude", "cloud_openai", "hybrid_auto"):
+            llm_intent, cloud_lbl = self._try_cloud_plan(llm_prompt, provider_mode=active_provider)
             if isinstance(llm_intent, dict) and llm_intent.get("intent") == "genui" and isinstance(llm_intent.get("blueprint"), dict):
                 try:
                     bp = validate_genui_blueprint(llm_intent["blueprint"], allowed_skill_ids=allowed_ids)
-                    used_provider = f"cloud_gemini:{self.cloud_model}"
+                    used_provider = cloud_lbl
                 except ValueError:
                     bp = None
 
@@ -574,22 +571,20 @@ class UnityAIRouter:
             intent = self._try_ollama_plan(text)
             if intent is not None:
                 used_provider = f"local_ollama:{self.ollama_model}"
-        elif active_provider == "cloud_gemini":
-            intent = self._try_cloud_gemini_plan(text)
-            if intent is not None:
-                used_provider = f"cloud_gemini:{self.cloud_model}"
+        elif active_provider in ("cloud_gemini", "cloud_claude", "cloud_openai"):
+            intent, used_provider = self._try_cloud_plan(text, provider_mode=active_provider)
         elif active_provider == "hybrid_auto":
             intent = self._try_ollama_plan(text)
             if intent is not None:
                 used_provider = f"local_ollama:{self.ollama_model}"
             else:
-                intent = self._try_cloud_gemini_plan(text)
-                if intent is not None:
-                    used_provider = f"cloud_gemini:{self.cloud_model}"
+                intent, used_provider = self._try_cloud_plan(text, provider_mode="hybrid_auto")
 
         if intent is None:
             intent = self._deterministic_plan(text, current_blueprint=current_blueprint)
-            if active_provider == "cloud_gemini" and not (self.cloud_keys and self.cloud_keys.get_key_internal()):
+            if active_provider in ("cloud_gemini", "cloud_claude", "cloud_openai") and not (
+                self.cloud_keys and self.cloud_keys.all_status().get("any_configured")
+            ):
                 used_provider = "deterministic (cloud key not configured)"
             else:
                 used_provider = "deterministic_router"
@@ -1213,34 +1208,37 @@ class UnityAIRouter:
             return None
         return None
 
-    def _try_cloud_gemini_plan(self, text: str) -> Optional[Dict[str, Any]]:
-        """Opt-in BYOK Cloud Gemini structured intent & GenUI planner (pure stdlib HTTPS, zero pip deps)."""
-        api_key = self.cloud_keys.get_key_internal() if self.cloud_keys else ""
-        if not api_key:
-            return None
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.cloud_model}:generateContent"
-        payload = {
-            "systemInstruction": {"parts": [{"text": self._build_planner_system_prompt()}]},
-            "contents": [{"role": "user", "parts": [{"text": f"<USER_REQUEST>{text[:1600]}</USER_REQUEST>"}]}],
-            "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json", "maxOutputTokens": 1200},
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-            method="POST",
+    def _try_cloud_plan(self, text: str, *, provider_mode: str = "cloud_gemini") -> tuple[Optional[Dict[str, Any]], str]:
+        """Opt-in Multi-Provider BYOK Cloud Planner supporting Google Gemini, Anthropic Claude & OpenAI GPT."""
+        if provider_mode == "cloud_claude":
+            prov = "claude"
+            eff_model = self.cloud_model if self.cloud_model.startswith("claude") else DEFAULT_PROVIDER_MODELS["claude"]
+        elif provider_mode == "cloud_openai":
+            prov = "openai"
+            eff_model = self.cloud_model if self.cloud_model.startswith(("gpt-", "o1", "o3", "o4")) else DEFAULT_PROVIDER_MODELS["openai"]
+        elif provider_mode == "hybrid_auto":
+            prov = "auto"
+            eff_model = None
+        else:
+            prov = "gemini"
+            eff_model = self.cloud_model if self.cloud_model.startswith("gemini") else DEFAULT_PROVIDER_MODELS["gemini"]
+
+        vault_dir = self.cloud_keys._vault.vault_dir if self.cloud_keys else None
+        parsed, used_lbl, _err = query_cloud_json(
+            self._build_planner_system_prompt(),
+            f"<USER_REQUEST>{text[:1600]}</USER_REQUEST>",
+            provider=prov,
+            model=eff_model,
+            vault_dir=vault_dir,
+            timeout_sec=15.0,
+            temperature=0.15,
+            max_tokens=1200,
         )
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                body = json.loads(resp.read(131072).decode("utf-8"))
-            candidates = body.get("candidates") or []
-            if not candidates:
-                return None
-            parts = ((candidates[0].get("content") or {}).get("parts")) or []
-            raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "chat"):
-                return parsed
-        except Exception:
-            return None
-        return None
+        if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "chat"):
+            return parsed, used_lbl
+        return None, "deterministic_router"
+
+    def _try_cloud_gemini_plan(self, text: str) -> Optional[Dict[str, Any]]:
+        """Backwards-compatible Gemini BYOK planner wrapper."""
+        parsed, _ = self._try_cloud_plan(text, provider_mode="cloud_gemini")
+        return parsed

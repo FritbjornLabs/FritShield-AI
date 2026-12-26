@@ -1391,7 +1391,7 @@ class UnityCLIEngine:
 
         if cmd == "ai":
             sub = args[0].lower() if args else "status"
-            if sub == "status":
+            if sub in ("status", "providers", "cloud"):
                 eng = self.rt.ai_router.engine_status()
                 return {"ok": True, "reply": f"AI Engine: {eng['provider']}", "output": json.dumps(eng, indent=2)}
             if sub == "engine" and len(args) >= 2:
@@ -1634,6 +1634,32 @@ class UnityCLIEngine:
                     "intent": "sniper_alerts",
                     "reply": f"{len(al)} Sniper-analyzed fleet correlation incident(s).",
                     "output": json.dumps(al[:15], indent=2),
+                }
+            if sub in ("comms", "dialogue", "receipts"):
+                snap = self.rt.hive_bus.get_fleet_snapshot()
+                comms = snap.get("sniper_comms") or []
+                pending_apr = snap.get("pending_sniper_approvals") or []
+                return {
+                    "ok": True,
+                    "intent": "sniper_comms",
+                    "reply": f"{len(comms)} Node <-> Host Sniper dialogue receipt(s), {len(pending_apr)} operator-queued.",
+                    "output": json.dumps({"sniper_comms": comms[:20], "pending_sniper_approvals": pending_apr}, indent=2),
+                }
+            if sub in ("authority", "policy"):
+                from sentinel_modules.bashcraft import AUTHORITY_TIERS, OPERATOR_ONLY_ACTIONS, list_bashcraft_tools
+
+                return {
+                    "ok": True,
+                    "intent": "sniper_authority",
+                    "reply": "Host AI Extended Tactical Autonomy & BashCraft self-approval matrix.",
+                    "output": json.dumps(
+                        {
+                            "authority_tiers": list(AUTHORITY_TIERS),
+                            "operator_only_actions": sorted(OPERATOR_ONLY_ACTIONS),
+                            "bashcraft_tools": list_bashcraft_tools(),
+                        },
+                        indent=2,
+                    ),
                 }
             if sub == "confirm" and len(args) >= 2:
                 return self.rt.sniper.execute("confirm", target_node="*", confirm_id=args[1], use_llm=bool(self.rt.ai_router.use_ollama))

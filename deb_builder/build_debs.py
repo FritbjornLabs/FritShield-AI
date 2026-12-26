@@ -339,7 +339,7 @@ if [ -n "$HOST_ARG" ]; then
     cat > /etc/systemd/system/fritnet-client-ai.service.d/host.conf <<EOF
 [Service]
 ExecStart=
-ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --host ${HOST_ARG} --interval 60 --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
+ExecStart=/usr/bin/python3 /opt/sentinel-healer/fritnet_hive.py client --host ${HOST_ARG} --interval 90 --token-path ${TOKEN_FILE} --outbox-db /var/lib/fritshield/outbox.db --quarantine-dir /var/lib/fritshield/quarantine --host-pubkey /etc/fritshield/host_pubkey.ed25519 --nonce-db /var/lib/fritshield/nonce_ledger.db --posture-state /var/lib/fritshield/posture_state.json
 EOF
     chmod 644 /etc/systemd/system/fritnet-client-ai.service.d/host.conf
 fi

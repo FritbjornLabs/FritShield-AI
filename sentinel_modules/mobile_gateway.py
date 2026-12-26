@@ -49,7 +49,7 @@ DEFAULT_MOBILE_TLS_PORT = 8791
 SIG_SKEW_MS = 120_000
 NONCE_TTL_SEC = 300
 CONFIRM_TTL_SEC = 60
-ONLINE_WINDOW_SEC = 180
+ONLINE_WINDOW_SEC = 300
 PHONE_SILENT_SEC = 900
 MAX_BODY = 64 * 1024
 ROLE_RANK = {"mobile_viewer": 1, "mobile_operator": 2}
@@ -69,6 +69,7 @@ NODE_TASK_ACTIONS = {
     "endpoint_check": "endpoint_check",
     "hash_lookup": "hash_lookup",
     "sniper_probe": "sniper_probe",
+    "bashcraft_tool": "bashcraft_tool",
     "clam_scan": "clam_scan",
     "suite_update": "suite_update",
     "suite_rollback": "suite_rollback",
@@ -417,6 +418,7 @@ class MobileGateway:
         hive.event_sink = self._on_ledger
         hive.on_mobile_revoked = self._on_mobile_revoked
         hive.mobile_devices_provider = self._mobile_registered_nodes
+        hive.sniper_chat_sink = self._on_sniper_dialogue
         self._last_proactive_chat: float = 0.0
 
     # ------------------------------------------------------------- wiring
@@ -494,6 +496,20 @@ class MobileGateway:
 
     def _on_mobile_revoked(self, device_id: str) -> None:
         self.devices.forget_live(device_id)
+
+    def _on_sniper_dialogue(self, sender: str, sender_type: str, text: str) -> None:
+        """Bridges proactive Node <-> Host Sniper AI dialogue and receipts into the Fleet Chat mesh."""
+        try:
+            self.chat.post(
+                room="fleet",
+                sender=sender,
+                sender_type=sender_type if sender_type in ("ai", "system") else "ai",
+                text=str(text or "")[:1800],
+                auth="sniper-comm-bridge",
+                quiet=True,
+            )
+        except Exception:
+            pass
 
     def _on_chat_message(self, msg: Dict[str, Any]) -> None:
         pass
@@ -1367,6 +1383,15 @@ class MobileGateway:
                     }
                 elif ttype == "hash_lookup":
                     payload = {"hashes": [str(x) for x in (extra_params.get("hashes") or [])[:32]]}
+                elif ttype == "bashcraft_tool":
+                    from .bashcraft import list_node_bashcraft_tool_ids
+
+                    allowed_bc = list_node_bashcraft_tool_ids(include_logical=True)
+                    raw_tid = str(extra_params.get("tool_id") or data.get("cmd") or "df_health").strip()
+                    if raw_tid not in allowed_bc:
+                        self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unallowlisted node bashcraft tool '{raw_tid}'"})
+                        return
+                    payload = {"tool_id": raw_tid, "reason": f"operator:{did}"}
                 else:
                     payload = {}
                 max_rt = 300 if ttype == "suite_update" else 120

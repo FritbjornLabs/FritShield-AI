@@ -702,9 +702,11 @@ def create_unity_server(
                 return
             path = urlparse(self.path).path
             if path == "/api/v1/ai/cloud-key":
-                status = rt.cloud_keys.clear_key()
-                rt.audit.append("cloud_key_cleared", {"role": rt.executor.role})
-                self._send_json(HTTPStatus.OK, {"ok": True, "cloud_key": status})
+                qs = parse_qs(urlparse(self.path).query)
+                prov = ((qs.get("provider") or ["gemini"])[0] or "gemini").strip().lower()
+                status = rt.cloud_keys.clear_key(provider=prov)
+                rt.audit.append("cloud_key_cleared", {"role": rt.executor.role, "provider": prov})
+                self._send_json(HTTPStatus.OK, {"ok": True, "cloud_key": status, "cloud_providers": rt.cloud_keys.all_status()})
                 return
             if path.startswith("/api/v1/genui/workspaces/"):
                 wid = path.split("/api/v1/genui/workspaces/", 1)[1].strip("/")
@@ -934,9 +936,10 @@ def create_unity_server(
                     return
 
                 if path == "/api/v1/ai/cloud-key":
-                    status = rt.cloud_keys.save_key(str(body.get("api_key") or ""))
-                    rt.audit.append("cloud_key_saved", {"source": status["source"], "fingerprint": status["fingerprint"]})
-                    self._send_json(HTTPStatus.OK, {"ok": True, "cloud_key": status})
+                    prov = str(body.get("provider") or "gemini").strip().lower()
+                    status = rt.cloud_keys.save_key(str(body.get("api_key") or ""), provider=prov)
+                    rt.audit.append("cloud_key_saved", {"provider": prov, "source": status["source"], "fingerprint": status["fingerprint"]})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "cloud_key": status, "cloud_providers": rt.cloud_keys.all_status()})
                     return
 
                 if path == "/api/v1/stage/clear":

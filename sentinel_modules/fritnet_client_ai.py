@@ -48,6 +48,7 @@ from .hive_protocol import (
     build_client_telemetry_digest,
     build_cloud_escalation_request,
     build_hive_task_delegation,
+    build_sniper_comm_request,
     ensure_node_token,
     normalize_ai_report,
     normalize_host_skill_delta_item,
@@ -57,11 +58,18 @@ from .hive_protocol import (
     validate_host_skill_delta_item,
     verify_hive_payload,
     verify_host_ai_advisory,
+    verify_sniper_comm_receipt,
+)
+from .bashcraft import (
+    BASHCRAFT_TOOLS,
+    execute_bashcraft_tool,
+    list_node_bashcraft_tool_ids,
 )
 from .security_utils import (
     is_loopback_ollama_url,
     parse_strict_json_object,
     redact_secrets,
+    redact_secrets_in_obj,
     resolve_ollama_chat_url,
     scan_and_sanitize_prompt_injection,
     wrap_untrusted_logs,
@@ -374,13 +382,22 @@ class FritnetClientAI:
         self._known_usb_ids: Optional[Set[str]] = None
         self._last_clam_status: str = "idle"
 
-        # Active host-broadcasted rules
+        # Active host-broadcasted rules & proactive Sniper dialogue state
         self.rule_version: int = 0
         self.suspicious_hashes: Set[str] = set()
         self.blocked_indicators: Set[str] = set()
         self.heuristic_patterns: Set[str] = set()
         self.skill_deltas: Dict[str, Dict[str, Any]] = {}
         self.latest_host_advisory: Optional[Dict[str, Any]] = None
+        self.latest_sniper_receipt: Optional[Dict[str, Any]] = None
+        self.next_follow_up_sec: Optional[int] = None
+        self.benign_cycles_ignored: int = 0
+        self.sniper_comms_sent: int = 0
+        self._known_lan_macs: Optional[Set[str]] = None
+        self._baseline_exposed_ports: Optional[Set[str]] = None
+        self._acknowledged_comm_fingerprints: Dict[str, float] = {}
+        self._pending_sniper_requests: Dict[str, Dict[str, Any]] = {}
+        self.self_awareness_state: Dict[str, Any] = {}
 
         if self.state_machine is not None:
             prev_cb = getattr(self.state_machine, "ai_lock_callback", None)
@@ -2298,6 +2315,459 @@ class FritnetClientAI:
         return True, msg
 
     @staticmethod
+    def read_lan_arp_neighbors(arp_path: str = "/proc/net/arp") -> List[Dict[str, str]]:
+        """Reads known LAN ARP neighbors without netlink or root privileges."""
+        neighbors: List[Dict[str, str]] = []
+        try:
+            if not os.path.isfile(arp_path):
+                return neighbors
+            with open(arp_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()[1:]
+            for ln in lines[:64]:
+                parts = ln.split()
+                if len(parts) >= 6 and parts[3] != "00:00:00:00:00:00" and parts[2] != "0x0":
+                    neighbors.append({"ip": parts[0], "mac": parts[3].lower(), "dev": parts[5]})
+        except OSError:
+            pass
+        return neighbors
+
+    def evaluate_self_awareness(
+        self,
+        digest: Dict[str, Any],
+        *,
+        arp_neighbors: Optional[List[Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Builds the node Sniper AI's security & network self-awareness snapshot and
+        classifies the current cycle into a 4-band communication need:
+          - `benign`          : Ignore silently (zero chat/Host LLM noise)
+          - `slightly_raised` : Escalate to Host AI or Knowledge Gap Repository
+          - `elevated_help`   : Request Host analytical help & BashCraft diagnostics
+          - `permission_needed`: Request Host permission for BashCraft / cyber-defense action
+        """
+        sec = digest.get("security_telemetry") if isinstance(digest.get("security_telemetry"), dict) else {}
+        svcs = digest.get("service_health") if isinstance(digest.get("service_health"), dict) else {}
+        dns = digest.get("dns_integrity") if isinstance(digest.get("dns_integrity"), dict) else {}
+        socks = digest.get("active_sockets_summary") if isinstance(digest.get("active_sockets_summary"), dict) else {}
+        res = digest.get("resource_metrics") if isinstance(digest.get("resource_metrics"), dict) else {}
+        ai_rep = digest.get("ai_report") if isinstance(digest.get("ai_report"), dict) else {}
+        events = list(digest.get("filtered_events") or [])
+        gap_report = list(ai_rep.get("gap_report") or [])
+        score = float(digest.get("attestation_score", 100.0))
+        risk = str(ai_rep.get("risk_level") or "low").lower()
+
+        # Network neighborhood & exposed port delta tracking
+        cur_ports = set(str(p) for p in (sec.get("exposed_ports") or []) if p)
+        new_exposed_ports: List[str] = []
+        if self._baseline_exposed_ports is not None:
+            new_exposed_ports = sorted(cur_ports - self._baseline_exposed_ports)
+        self._baseline_exposed_ports = set(cur_ports)
+
+        neighbors = arp_neighbors if arp_neighbors is not None else self.read_lan_arp_neighbors()
+        cur_macs = {str(n.get("mac") or "").lower() for n in neighbors if n.get("mac")}
+        new_lan_macs: List[str] = []
+        if self._known_lan_macs is not None:
+            new_lan_macs = sorted(cur_macs - self._known_lan_macs)
+        if cur_macs:
+            self._known_lan_macs = set(cur_macs)
+
+        degraded_core_services: List[str] = []
+        degraded_other_services: List[str] = []
+        for unit, st in svcs.items():
+            st_low = str(st or "").strip().lower()
+            if st_low in ("active", "running", "unknown"):
+                continue
+            if unit == "ollama.service" and (self.hardware_tier == 0 or self.ai_mode == "deterministic_only"):
+                continue
+            if unit in CORE_SECURITY_SERVICES:
+                degraded_core_services.append(f"{unit}={st_low}")
+            else:
+                degraded_other_services.append(f"{unit}={st_low}")
+
+        auth_fails = int(sec.get("auth_failures_5m") or 0)
+        new_usb = list(sec.get("new_usb_devices") or [])
+        ld_preload = bool(sec.get("ld_preload_present", False))
+        clam_infected = str(sec.get("last_clam_status") or "").lower() == "infected"
+        critical_ev_types = {
+            "exploit_payload",
+            "temp_executable",
+            "fileless_memfd_exec",
+            "deleted_temp_binary_exec",
+            "reverse_shell_process",
+            "rootkit_preload",
+        }
+        has_critical_event = ld_preload or clam_infected or any(
+            str(e.get("type") or "").lower() in critical_ev_types or str(e.get("severity") or "").lower() == "critical"
+            for e in events
+        )
+        has_high_event = any(str(e.get("severity") or "").lower() == "high" for e in events)
+
+        if has_critical_event or risk == "critical":
+            band = "permission_needed"
+        elif degraded_core_services or has_high_event or auth_fails >= 5 or risk == "high":
+            band = "permission_needed"
+        elif (
+            not dns.get("has_resolver", True)
+            or bool(dns.get("suspicious_dns", False))
+            or bool(res.get("throttled", False))
+            or risk == "medium"
+            or (events and not gap_report)
+        ):
+            band = "elevated_help"
+        elif (
+            gap_report
+            or degraded_other_services
+            or (1 <= auth_fails < 5)
+            or bool(new_usb)
+            or bool(new_exposed_ports)
+            or bool(new_lan_macs)
+            or score < 95.0
+        ):
+            band = "slightly_raised"
+        else:
+            band = "benign"
+
+        snapshot = {
+            "node_id": self.node_id,
+            "triage_band": band,
+            "node_security": {
+                "posture": self.current_posture(),
+                "attestation_score": score,
+                "risk_level": risk,
+                "degraded_core_services": degraded_core_services,
+                "degraded_other_services": degraded_other_services,
+                "auth_failures_5m": auth_fails,
+                "new_usb_devices": new_usb[:4],
+                "ld_preload_present": ld_preload,
+                "last_clam_status": sec.get("last_clam_status", "idle"),
+                "escalated_event_count": len(events),
+                "gap_count": len(gap_report),
+            },
+            "network_awareness": {
+                "exposed_ports": sorted(cur_ports)[:16],
+                "new_exposed_ports": new_exposed_ports[:8],
+                "lan_neighbors_count": len(cur_macs),
+                "new_lan_neighbors": new_lan_macs[:8],
+                "dns_healthy": bool(dns.get("has_resolver", True)) and not bool(dns.get("suspicious_dns", False)),
+                "external_established_sockets": int(socks.get("external_established") or 0),
+            },
+            "fleet_sync": {
+                "rule_version": self.rule_version,
+                "known_suspicious_hashes": len(self.suspicious_hashes),
+                "skill_deltas_loaded": len(self.skill_deltas),
+                "last_receipt_id": (self.latest_sniper_receipt or {}).get("receipt_id"),
+                "last_receipt_status": (self.latest_sniper_receipt or {}).get("status"),
+                "benign_cycles_ignored": self.benign_cycles_ignored,
+                "sniper_comms_sent": self.sniper_comms_sent,
+            },
+        }
+        self.self_awareness_state = snapshot
+        return snapshot
+
+    def synthesize_proactive_sniper_comm(
+        self,
+        digest: Dict[str, Any],
+        *,
+        arp_neighbors: Optional[List[Dict[str, str]]] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Evaluates self-awareness and decides whether the Node Sniper AI needs to communicate
+        with the Host. Benign items are silently ignored (`None` returned). Slightly raised
+        items are escalated to Host AI or placed into the Knowledge Gap Repository; elevated
+        or actionable items request help or permission from the Host.
+        """
+        now = time.time() if now_epoch is None else float(now_epoch)
+        awareness = self.evaluate_self_awareness(digest, arp_neighbors=arp_neighbors)
+        band = awareness["triage_band"]
+        if band == "benign":
+            self.benign_cycles_ignored += 1
+            awareness["fleet_sync"]["benign_cycles_ignored"] = self.benign_cycles_ignored
+            return None
+
+        node_sec = awareness["node_security"]
+        net_aw = awareness["network_awareness"]
+        ai_rep = digest.get("ai_report") if isinstance(digest.get("ai_report"), dict) else {}
+        events = list(digest.get("filtered_events") or [])
+        gap_report = list(ai_rep.get("gap_report") or [])
+
+        intent = "escalate_observation"
+        severity = "slightly_raised"
+        req_bc: Optional[str] = None
+        req_def: Optional[str] = None
+        req_pos: Optional[str] = None
+        question: Optional[str] = None
+        kg_payload: Optional[Dict[str, Any]] = None
+        conf = float(ai_rep.get("confidence", 0.82)) if isinstance(ai_rep.get("confidence"), (int, float)) else 0.82
+        summary_parts: List[str] = []
+
+        if band == "permission_needed":
+            intent = "request_permission"
+            critical_ev_types = {
+                "exploit_payload",
+                "temp_executable",
+                "fileless_memfd_exec",
+                "deleted_temp_binary_exec",
+                "reverse_shell_process",
+                "rootkit_preload",
+            }
+            is_crit = (
+                node_sec["ld_preload_present"]
+                or node_sec["last_clam_status"] == "infected"
+                or node_sec["risk_level"] == "critical"
+                or any(
+                    str(e.get("type") or "").lower() in critical_ev_types
+                    or str(e.get("severity") or "").lower() == "critical"
+                    for e in events
+                )
+            )
+            if is_crit:
+                severity = "critical"
+                req_def = "ENFORCE_POSTURE"
+                req_pos = "CONTAINMENT"
+                ev_labels = [str(e.get("type") or e.get("path") or "critical_indicator") for e in events[:3]]
+                if node_sec["ld_preload_present"]:
+                    ev_labels.insert(0, "ld.so.preload_rootkit")
+                if node_sec["last_clam_status"] == "infected":
+                    ev_labels.insert(0, "clamav_infected")
+                summary_parts.append(f"Critical security threat on {self.node_id}: {', '.join(ev_labels) or 'critical posture'}")
+                question = "Requesting immediate Host tactical authorization for CONTAINMENT posture and ClamAV quarantine."
+                conf = max(conf, 0.92)
+            elif node_sec["degraded_core_services"]:
+                severity = "high"
+                bad_svcs = ", ".join(node_sec["degraded_core_services"][:4])
+                summary_parts.append(f"Core defensive service degradation on {self.node_id}: {bad_svcs}")
+                req_bc = "systemd_failed"
+                req_def = "reapply_tier" if any("ollama" in s for s in node_sec["degraded_core_services"]) else "ATTEST_INTEGRITY"
+                question = f"Core unit(s) [{bad_svcs}] degraded; requesting Host diagnostic & recovery permission."
+            elif node_sec["auth_failures_5m"] >= 5:
+                severity = "high"
+                summary_parts.append(f"Authentication failure spike ({node_sec['auth_failures_5m']} in 5m) on {self.node_id}")
+                req_bc = "auth_summary"
+                req_def = "ENFORCE_POSTURE"
+                req_pos = "ELEVATED"
+                question = "Are peer nodes seeing coordinated SSH/sudo brute-force attempts? Requesting ELEVATED posture & auth_summary."
+            else:
+                severity = "high"
+                ev_desc = ", ".join(str(e.get("path") or e.get("type") or "anomaly") for e in events[:3])
+                summary_parts.append(f"High-severity workstation anomaly on {self.node_id}: {ev_desc or ai_rep.get('summary', 'anomaly')}")
+                req_def = "clam_scan"
+                req_pos = "ELEVATED"
+                question = "Requesting Host permission for targeted ClamAV scan and cross-peer indicator correlation."
+
+        elif band == "elevated_help":
+            intent = "request_help"
+            severity = "medium"
+            if not net_aw["dns_healthy"]:
+                summary_parts.append(f"DNS resolver integrity degraded on {self.node_id}")
+                req_bc = "net_routes"
+                question = "Local DNS resolver check flagged an anomaly; requesting Host verification and network guidance."
+            elif (digest.get("resource_metrics") or {}).get("throttled"):
+                summary_parts.append(f"Resource throttle active on {self.node_id}")
+                req_bc = "mem_top"
+                question = "Workstation CPU/RAM exceeded local threshold; requesting mem_top diagnostic review from Host."
+            else:
+                summary_parts.append(str(ai_rep.get("summary") or f"Elevated medium-risk observation on {self.node_id}"))
+                req_bc = "temp_exec_audit" if any(str(e.get("path") or "").startswith(SUSPICIOUS_TEMP_PREFIXES) for e in events) else "journal_errors"
+                question = (ai_rep.get("peer_questions") or [None])[0] or "Requesting Host AI correlation & diagnostic guidance."
+
+        else:
+            # Band 1: slightly_raised -> escalate to Host AI or Knowledge Gap Repository
+            severity = "slightly_raised"
+            if gap_report:
+                g0 = gap_report[0]
+                intent = "report_knowledge_gap"
+                conf = float(g0.get("confidence", 0.45))
+                kg_payload = {
+                    "gap_type": str(g0.get("gap_type") or "slightly_raised_anomaly"),
+                    "topic": str(g0.get("unit_or_event") or "workstation_observation")[:160],
+                    "what_was_unknown": str(g0.get("detail") or "Unclassified slightly raised node observation")[:320],
+                    "skill_hint": g0.get("skill_hint") or "telemetry_triage",
+                    "suggested_classification": g0.get("suggested_classification") or "monitor",
+                }
+                summary_parts.append(f"Unclassified observation [{kg_payload['gap_type']}] on {self.node_id}: {kg_payload['topic']}")
+                question = f"Please classify '{kg_payload['topic']}' via Host AI or record in the Knowledge Gap Repository."
+            elif net_aw["new_exposed_ports"]:
+                intent = "escalate_observation"
+                ports_s = ", ".join(net_aw["new_exposed_ports"])
+                summary_parts.append(f"Slightly raised network delta on {self.node_id}: new listening port(s) {ports_s}")
+                req_bc = "net_sockets"
+                question = f"New non-loopback listener(s) [{ports_s}] detected; requesting Host AI review & net_sockets check."
+            elif net_aw["new_lan_neighbors"]:
+                intent = "escalate_observation"
+                macs_s = ", ".join(net_aw["new_lan_neighbors"][:3])
+                summary_parts.append(f"Network neighborhood awareness on {self.node_id}: {len(net_aw['new_lan_neighbors'])} new LAN MAC(s) ({macs_s})")
+                question = f"Observed new LAN neighbor MAC(s) [{macs_s}] in ARP table; does Host LanWatch recognize them?"
+                kg_payload = {
+                    "gap_type": "network_neighborhood_drift",
+                    "topic": f"lan_neighbor:{net_aw['new_lan_neighbors'][0]}",
+                    "what_was_unknown": f"Unrecognized LAN ARP neighbor(s) {macs_s} observed by workstation {self.node_id}",
+                    "skill_hint": "telemetry_triage",
+                    "suggested_classification": "monitor",
+                }
+            elif node_sec["new_usb_devices"]:
+                intent = "escalate_observation"
+                usb_s = ", ".join(node_sec["new_usb_devices"][:2])
+                summary_parts.append(f"Slightly raised hardware delta on {self.node_id}: new USB peripheral {usb_s}")
+                req_bc = "usb_inventory"
+                question = f"New USB device [{usb_s}] attached; escalating to Host AI for peripheral policy check."
+            elif 1 <= node_sec["auth_failures_5m"] < 5:
+                intent = "escalate_observation"
+                summary_parts.append(f"Slightly raised auth activity on {self.node_id}: {node_sec['auth_failures_5m']} failed login(s) in 5m")
+                req_bc = "auth_summary"
+                question = "Minor authentication failures observed; escalating to Host AI to check for slow fleet-wide spraying."
+            else:
+                intent = "report_knowledge_gap"
+                other_s = ", ".join(node_sec["degraded_other_services"][:2]) or f"score={node_sec['attestation_score']}"
+                summary_parts.append(f"Slightly raised posture drift on {self.node_id} ({other_s})")
+                kg_payload = {
+                    "gap_type": "slightly_raised_anomaly",
+                    "topic": other_s[:160],
+                    "what_was_unknown": f"Slightly raised drift ({other_s}) on {self.node_id} not covered by deterministic baseline",
+                    "skill_hint": "service_health",
+                    "suggested_classification": "monitor",
+                }
+
+        # Optional local Sniper Ollama refinement on non-benign cycles (never downgrades severity or intent)
+        allowed_node_bc = list_node_bashcraft_tool_ids(include_logical=True)
+        if (
+            not self._is_containment_active()
+            and self.ai_mode == "ollama"
+            and self.ollama_model
+            and not (digest.get("resource_metrics") or {}).get("throttled", False)
+            and self._ollama_requester is not None
+        ):
+            sniper_prompt = wrap_untrusted_logs(
+                json.dumps(
+                    {
+                        "triage_band": band,
+                        "intent": intent,
+                        "severity": severity,
+                        "summary": " ".join(summary_parts),
+                        "allowed_bashcraft_tools": allowed_node_bc,
+                    },
+                    sort_keys=True,
+                ),
+                max_chars=1200,
+            )
+            llm_comm = self._query_ollama_json(
+                (
+                    f"You are self-aware Node Sniper AI on '{self.node_id}'. "
+                    "Refine the concise question or pick one optional tool from allowed_bashcraft_tools. "
+                    'Respond ONLY with JSON: {"question": "...", "requested_bashcraft_tool": null}'
+                ),
+                sniper_prompt,
+            )
+            if isinstance(llm_comm, dict):
+                q_cand = str(llm_comm.get("question") or "").strip()
+                if len(q_cand) >= 12:
+                    question = q_cand[:320]
+                bc_cand = str(llm_comm.get("requested_bashcraft_tool") or "").strip()
+                if bc_cand in allowed_node_bc and req_bc is None:
+                    req_bc = bc_cand
+
+        summary_text = " ".join(summary_parts).strip()[:512] or f"Sniper observation ({band}) on {self.node_id}"
+        dedup_fp = hashlib.sha256(
+            f"{intent}|{severity}|{req_bc}|{req_def}|{req_pos}|{summary_text[:160]}".encode("utf-8")
+        ).hexdigest()[:20]
+
+        cooldown_sec = 600.0 if severity == "slightly_raised" else 180.0
+        ack_ts = self._acknowledged_comm_fingerprints.get(dedup_fp)
+        if ack_ts is not None and (now - ack_ts) < cooldown_sec:
+            return None
+
+        comm_req = build_sniper_comm_request(
+            node_id=self.node_id,
+            intent=intent,
+            severity=severity,
+            summary=summary_text,
+            awareness_snapshot=awareness,
+            requested_bashcraft_tool=req_bc,
+            requested_defense_action=req_def,
+            requested_posture=req_pos,
+            question=question,
+            knowledge_gap=kg_payload,
+            confidence=conf,
+            epoch=now,
+            token=self.token or None,
+        )
+        self._pending_sniper_requests[comm_req["request_id"]] = {
+            "fingerprint": dedup_fp,
+            "sent_epoch": now,
+            "intent": intent,
+            "severity": severity,
+        }
+        if len(self._pending_sniper_requests) > 64:
+            oldest_rid = sorted(
+                self._pending_sniper_requests.keys(),
+                key=lambda k: float(self._pending_sniper_requests[k].get("sent_epoch", 0.0)),
+            )[0]
+            self._pending_sniper_requests.pop(oldest_rid, None)
+        self.sniper_comms_sent += 1
+        awareness["fleet_sync"]["sniper_comms_sent"] = self.sniper_comms_sent
+        return comm_req
+
+    def apply_sniper_comm_receipt(
+        self,
+        receipt: Dict[str, Any],
+        *,
+        expected_request_id: Optional[str] = None,
+        now_epoch: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Verifies a signed Host `sniper_comm_receipt` fail-closed (HMAC + Ed25519),
+        marks the originating request acknowledged so unchanged items do not re-fire,
+        and arms adaptive fast-follow polling when Host commands were dispatched.
+        """
+        now = time.time() if now_epoch is None else float(now_epoch)
+        cands = self.get_candidate_tokens(now=now)
+        c2_verifier = getattr(self.c2_dispatcher, "verifier", None) if self.c2_dispatcher is not None else None
+        ok, msg = verify_sniper_comm_receipt(
+            receipt,
+            candidate_tokens=cands or None,
+            c2_verifier=c2_verifier,
+            expected_node_id=self.node_id,
+            expected_request_id=expected_request_id,
+            now_epoch=now,
+        )
+        if not ok:
+            if self.outbox_store is not None and hasattr(self.outbox_store, "record_forensic_event"):
+                try:
+                    self.outbox_store.record_forensic_event(
+                        "INVALID_SNIPER_COMM_RECEIPT",
+                        {
+                            "node_id": self.node_id,
+                            "expected_request_id": expected_request_id,
+                            "reason": msg,
+                            "receipt_id": receipt.get("receipt_id") if isinstance(receipt, dict) else None,
+                        },
+                        severity="high",
+                        priority=1,
+                    )
+                except Exception:
+                    pass
+            return False, msg
+
+        self.latest_sniper_receipt = dict(receipt)
+        req_id = str(receipt.get("in_reply_to_request_id") or "")
+        pending_meta = self._pending_sniper_requests.pop(req_id, None)
+        if pending_meta and pending_meta.get("fingerprint"):
+            self._acknowledged_comm_fingerprints[str(pending_meta["fingerprint"])] = now
+            if len(self._acknowledged_comm_fingerprints) > 256:
+                oldest_fp = sorted(
+                    self._acknowledged_comm_fingerprints.keys(),
+                    key=lambda k: self._acknowledged_comm_fingerprints[k],
+                )[0]
+                self._acknowledged_comm_fingerprints.pop(oldest_fp, None)
+
+        fu = receipt.get("follow_up_in_sec")
+        if isinstance(fu, int) and not isinstance(fu, bool) and 5 <= fu <= 300:
+            self.next_follow_up_sec = fu
+        else:
+            self.next_follow_up_sec = None
+        return True, "ok"
+
+    @staticmethod
     def detect_software_version() -> str:
         """Detects running FritShield/sentinel-stack short commit SHA without requiring root."""
         for ver_path in ("/opt/sentinel-healer/VERSION", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")):
@@ -2401,6 +2871,21 @@ class FritnetClientAI:
                     },
                     token=self.token or None,
                 )
+            if ttype == "bashcraft_tool":
+                bc_spec = BASHCRAFT_TOOLS.get(str(payload.get("tool_id") or "").strip())
+                if bc_spec and bc_spec.get("risk") != "read_only":
+                    return build_hive_task_delegation(
+                        task_id=task["task_id"],
+                        task_type=ttype,
+                        payload=payload,
+                        assigned_to=self.node_id,
+                        status="rejected",
+                        result={
+                            "error": "containment_audit_lock",
+                            "reason": f"Privileged BashCraft tool '{payload.get('tool_id')}' rejected while CONTAINMENT audit_lock is active",
+                        },
+                        token=self.token or None,
+                    )
 
         resources = self.collect_resource_metrics()
         is_high_priority_cmd = int(task.get("priority", 5)) <= 2 and ttype in (
@@ -2408,6 +2893,7 @@ class FritnetClientAI:
             "suite_rollback",
             "reapply_tier",
             "sniper_probe",
+            "bashcraft_tool",
         )
         if resources.get("throttled", False) and not is_high_priority_cmd:
             return build_hive_task_delegation(
@@ -2561,7 +3047,21 @@ class FritnetClientAI:
                 "services": self.collect_service_health(),
                 "security": self.collect_security_telemetry(),
                 "rollback": self._read_rollback_status(),
+                "self_awareness": self.self_awareness_state,
             }
+        elif ttype == "bashcraft_tool":
+            bc_id = str(payload.get("tool_id") or "").strip()
+            bc_reason = str(payload.get("reason") or "Host Sniper BashCraft response")[:200]
+            bc_out = execute_bashcraft_tool(
+                bc_id,
+                reason=bc_reason,
+                allow_host_ai_logical=True,
+                on_node=True,
+                timeout=min(25, max(5, int(task.get("max_runtime_sec", 15)))),
+            )
+            result = redact_secrets_in_obj(bc_out)
+            if not bc_out.get("ok"):
+                status = "failed"
         elif ttype == "reapply_tier":
             try:
                 if self.runtime_tier_path and os.path.isfile(self.runtime_tier_path) and not os.path.islink(self.runtime_tier_path):

@@ -53,12 +53,43 @@ ALLOWED_TASK_TYPES = frozenset(
         "suite_rollback",
         "reapply_tier",
         "sniper_probe",
+        "bashcraft_tool",
     }
 )
 ALLOWED_TASK_STATUSES = frozenset({"queued", "dispatched", "completed", "failed", "rejected"})
-ALLOWED_GAP_TYPES = frozenset({"unclassified_unit", "unclassified_audit_event", "low_confidence_ollama", "model_contradiction"})
+ALLOWED_GAP_TYPES = frozenset(
+    {
+        "unclassified_unit",
+        "unclassified_audit_event",
+        "low_confidence_ollama",
+        "model_contradiction",
+        "slightly_raised_anomaly",
+        "network_neighborhood_drift",
+    }
+)
 ALLOWED_GAP_SUGGESTED_CLASSIFICATIONS = frozenset({"benign_noise", "monitor", "suspicious"})
 ALLOWED_SKILL_DELTA_CLASSIFICATIONS = frozenset({"benign_noise", "monitor", "suspicious"})
+ALLOWED_SNIPER_COMM_INTENTS = frozenset(
+    {
+        "escalate_observation",
+        "report_knowledge_gap",
+        "request_help",
+        "request_permission",
+        "execution_report",
+    }
+)
+ALLOWED_SNIPER_SEVERITY_BANDS = frozenset({"benign", "slightly_raised", "medium", "high", "critical"})
+ALLOWED_SNIPER_RECEIPT_STATUSES = frozenset(
+    {
+        "acknowledged",
+        "ignored_benign",
+        "gap_recorded",
+        "ai_escalated",
+        "auto_approved",
+        "operator_queued",
+        "denied",
+    }
+)
 
 _DELTA_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _UNTRUSTED_FENCE_RE = re.compile(r"</?\s*UNTRUSTED_", re.IGNORECASE)
@@ -83,7 +114,7 @@ def _canonical_json(payload: Dict[str, Any]) -> bytes:
     """Deterministic canonical JSON serialization for HMAC signing/verification."""
     if _has_non_finite_float(payload):
         raise ValueError("Non-finite float (NaN/Infinity) not allowed in canonical Hive payload")
-    if payload.get("schema_type") == "host_ai_advisory":
+    if payload.get("schema_type") in ("host_ai_advisory", "sniper_comm_receipt"):
         unsigned = {k: v for k, v in payload.items() if k not in ("signature", "ed25519_signature")}
         return json.dumps(
             unsigned,
@@ -1032,6 +1063,254 @@ def verify_host_ai_advisory(
         if c2_verifier is None:
             return False, "Missing c2_verifier for Ed25519 verification"
         ver_res = c2_verifier.verify_ai_advisory_signature(payload)
+        if not getattr(ver_res, "ok", False):
+            return False, str(getattr(ver_res, "reason", "INVALID_ED25519_SIGNATURE"))
+
+    return True, "ok"
+
+
+def build_sniper_comm_request(
+    *,
+    node_id: str,
+    intent: str,
+    severity: str,
+    summary: str,
+    awareness_snapshot: Optional[Dict[str, Any]] = None,
+    requested_bashcraft_tool: Optional[str] = None,
+    requested_defense_action: Optional[str] = None,
+    requested_posture: Optional[str] = None,
+    question: Optional[str] = None,
+    knowledge_gap: Optional[Dict[str, Any]] = None,
+    confidence: float = 0.75,
+    request_id: Optional[str] = None,
+    epoch: Optional[float] = None,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds (and optionally HMAC-signs) a proactive Node -> Host `sniper_comm_request` envelope."""
+    norm_intent = str(intent or "").strip().lower()
+    if norm_intent not in ALLOWED_SNIPER_COMM_INTENTS:
+        raise ValueError(f"Unsupported sniper_comm_request intent: {intent!r}")
+    norm_sev = str(severity or "slightly_raised").strip().lower()
+    if norm_sev not in ALLOWED_SNIPER_SEVERITY_BANDS:
+        raise ValueError(f"Unsupported sniper_comm_request severity: {severity!r}")
+    now = float(epoch) if epoch is not None else time.time()
+    if not math.isfinite(now):
+        raise ValueError("sniper_comm_request epoch must be finite")
+    conf_val = float(confidence)
+    if not math.isfinite(conf_val):
+        conf_val = 0.5
+    conf_val = max(0.0, min(1.0, round(conf_val, 3)))
+
+    clean_summary, _ = scan_and_sanitize_prompt_injection(str(summary or "").strip()[:512])
+    clean_question: Optional[str] = None
+    if question is not None and str(question).strip():
+        q_san, _ = scan_and_sanitize_prompt_injection(str(question).strip()[:320])
+        clean_question = q_san
+
+    payload: Dict[str, Any] = {
+        "schema_type": "sniper_comm_request",
+        "schema_version": HIVE_SCHEMA_VERSION,
+        "request_id": str(request_id or uuid.uuid4()),
+        "node_id": sanitize_node_id(node_id),
+        "timestamp": _utc_iso(now),
+        "epoch": round(now, 3),
+        "intent": norm_intent,
+        "severity": norm_sev,
+        "summary": clean_summary,
+        "confidence": conf_val,
+        "requested_bashcraft_tool": (
+            str(requested_bashcraft_tool).strip()[:64] if requested_bashcraft_tool else None
+        ),
+        "requested_defense_action": (
+            str(requested_defense_action).strip()[:64] if requested_defense_action else None
+        ),
+        "requested_posture": (
+            str(requested_posture).strip().upper()[:24] if requested_posture else None
+        ),
+        "question": clean_question,
+        "awareness_snapshot": dict(awareness_snapshot or {}),
+        "knowledge_gap": dict(knowledge_gap) if isinstance(knowledge_gap, dict) else None,
+    }
+    payload = redact_secrets_in_obj(payload)
+    if token:
+        return sign_hive_payload(payload, token)
+    return payload
+
+
+def validate_sniper_comm_request(payload: Any) -> Tuple[bool, str]:
+    """Validates structural integrity of `sniper_comm_request`."""
+    if not isinstance(payload, dict):
+        return False, "sniper_comm_request must be a JSON object"
+    if _has_non_finite_float(payload):
+        return False, "sniper_comm_request contains non-finite float"
+    if payload.get("schema_type") != "sniper_comm_request":
+        return False, "Invalid schema_type"
+    if payload.get("schema_version") != HIVE_SCHEMA_VERSION:
+        return False, f"Unsupported schema_version: {payload.get('schema_version')!r}"
+    for key in ("request_id", "node_id", "timestamp", "epoch", "intent", "severity", "summary", "confidence"):
+        if key not in payload:
+            return False, f"Missing required field: {key}"
+    if payload.get("intent") not in ALLOWED_SNIPER_COMM_INTENTS:
+        return False, f"Invalid intent: {payload.get('intent')!r}"
+    if payload.get("severity") not in ALLOWED_SNIPER_SEVERITY_BANDS:
+        return False, f"Invalid severity: {payload.get('severity')!r}"
+    if not isinstance(payload.get("summary"), str) or len(payload["summary"]) > 512:
+        return False, "summary must be a string <= 512 chars"
+    conf = payload.get("confidence")
+    if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not (0.0 <= float(conf) <= 1.0):
+        return False, "confidence must be in [0.0, 1.0]"
+    pos = payload.get("requested_posture")
+    if pos is not None and pos not in ALLOWED_POSTURE_RECOMMENDATIONS:
+        return False, f"Invalid requested_posture: {pos!r}"
+    return True, "ok"
+
+
+def build_sniper_comm_receipt(
+    *,
+    node_id: str,
+    in_reply_to_request_id: str,
+    status: str,
+    authority_tier: str,
+    host_rationale: str,
+    provider: str = "host_sniper_coordinator",
+    dispatched_task_ids: Optional[List[str]] = None,
+    dispatched_c2_ids: Optional[List[str]] = None,
+    bashcraft_tool_id: Optional[str] = None,
+    approval_id: Optional[str] = None,
+    gap_recorded: bool = False,
+    follow_up_in_sec: Optional[int] = None,
+    receipt_id: Optional[str] = None,
+    epoch: Optional[float] = None,
+    token: Optional[str] = None,
+    c2_signer: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Builds (and dual HMAC + Ed25519 signs) a Host -> Node `sniper_comm_receipt` envelope."""
+    norm_status = str(status or "acknowledged").strip().lower()
+    if norm_status not in ALLOWED_SNIPER_RECEIPT_STATUSES:
+        raise ValueError(f"Unsupported sniper_comm_receipt status: {status!r}")
+    now = float(epoch) if epoch is not None else time.time()
+    if not math.isfinite(now):
+        raise ValueError("sniper_comm_receipt epoch must be finite")
+
+    fu_sec: Optional[int] = None
+    if follow_up_in_sec is not None:
+        fu_sec = max(5, min(300, int(follow_up_in_sec)))
+
+    receipt: Dict[str, Any] = {
+        "schema_type": "sniper_comm_receipt",
+        "schema_version": HIVE_SCHEMA_VERSION,
+        "receipt_id": str(receipt_id or uuid.uuid4()),
+        "in_reply_to_request_id": str(in_reply_to_request_id or "").strip()[:64],
+        "node_id": sanitize_node_id(node_id),
+        "timestamp": _utc_iso(now),
+        "epoch": round(now, 3),
+        "status": norm_status,
+        "authority_tier": str(authority_tier or "host_ai_auto").strip()[:32],
+        "provider": str(provider or "host_sniper_coordinator").strip()[:64],
+        "host_rationale": str(host_rationale or "").strip()[:512],
+        "dispatched_task_ids": [str(x).strip()[:64] for x in (dispatched_task_ids or []) if str(x).strip()][:16],
+        "dispatched_c2_ids": [str(x).strip()[:64] for x in (dispatched_c2_ids or []) if str(x).strip()][:16],
+        "bashcraft_tool_id": str(bashcraft_tool_id).strip()[:64] if bashcraft_tool_id else None,
+        "approval_id": str(approval_id).strip()[:64] if approval_id else None,
+        "gap_recorded": bool(gap_recorded),
+        "follow_up_in_sec": fu_sec,
+    }
+    receipt = redact_secrets_in_obj(receipt)
+    if token:
+        receipt = sign_hive_payload(receipt, token)
+    if c2_signer is not None:
+        receipt = c2_signer.sign_sniper_receipt(receipt)
+    return receipt
+
+
+def validate_sniper_comm_receipt(payload: Any) -> Tuple[bool, str]:
+    """Validates structural integrity of `sniper_comm_receipt`."""
+    if not isinstance(payload, dict):
+        return False, "sniper_comm_receipt must be a JSON object"
+    if _has_non_finite_float(payload):
+        return False, "sniper_comm_receipt contains non-finite float"
+    if payload.get("schema_type") != "sniper_comm_receipt":
+        return False, "Invalid schema_type"
+    if payload.get("schema_version") != HIVE_SCHEMA_VERSION:
+        return False, f"Unsupported schema_version: {payload.get('schema_version')!r}"
+    for key in (
+        "receipt_id",
+        "in_reply_to_request_id",
+        "node_id",
+        "timestamp",
+        "epoch",
+        "status",
+        "authority_tier",
+        "provider",
+        "host_rationale",
+        "dispatched_task_ids",
+        "dispatched_c2_ids",
+    ):
+        if key not in payload:
+            return False, f"Missing required field: {key}"
+    if payload.get("status") not in ALLOWED_SNIPER_RECEIPT_STATUSES:
+        return False, f"Invalid receipt status: {payload.get('status')!r}"
+    if not isinstance(payload.get("in_reply_to_request_id"), str) or not payload["in_reply_to_request_id"].strip():
+        return False, "Invalid in_reply_to_request_id"
+    if not isinstance(payload.get("host_rationale"), str) or len(payload["host_rationale"]) > 512:
+        return False, "host_rationale must be <= 512 chars"
+    return True, "ok"
+
+
+def verify_sniper_comm_receipt(
+    payload: Any,
+    *,
+    token: Optional[str] = None,
+    candidate_tokens: Optional[List[str]] = None,
+    c2_verifier: Optional[Any] = None,
+    require_ed25519: Optional[bool] = None,
+    expected_node_id: Optional[str] = None,
+    expected_request_id: Optional[str] = None,
+    max_age_sec: float = 300.0,
+    max_clock_skew_sec: float = 30.0,
+    now_epoch: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """Fail-closed dual HMAC + Ed25519 verification for `sniper_comm_receipt`."""
+    ok, msg = validate_sniper_comm_receipt(payload)
+    if not ok:
+        return False, msg
+
+    if expected_node_id is not None:
+        try:
+            exp_nid = sanitize_node_id(expected_node_id)
+        except ValueError:
+            return False, "Invalid expected_node_id"
+        if payload["node_id"] != exp_nid:
+            return False, f"Target node_id mismatch: {payload['node_id']!r} != {exp_nid!r}"
+
+    if expected_request_id is not None and payload["in_reply_to_request_id"] != expected_request_id:
+        return False, f"Request binding mismatch: {payload['in_reply_to_request_id']!r} != {expected_request_id!r}"
+
+    now = time.time() if now_epoch is None else float(now_epoch)
+    ep = float(payload["epoch"])
+    if ep > now + float(max_clock_skew_sec):
+        return False, "CLOCK_SKEW_FUTURE"
+    if (now - ep) > float(max_age_sec):
+        return False, "EXPIRED_TTL"
+
+    tokens: List[str] = []
+    if isinstance(token, str) and token:
+        tokens.append(token)
+    if candidate_tokens:
+        for tok in candidate_tokens:
+            if isinstance(tok, str) and tok and tok not in tokens:
+                tokens.append(tok)
+    if tokens:
+        if not any(verify_hive_payload(payload, tok) for tok in tokens):
+            return False, "INVALID_HMAC_SIGNATURE"
+
+    eff_require_ed25519 = (c2_verifier is not None) if require_ed25519 is None else bool(require_ed25519)
+    has_ed25519_sig = bool(payload.get("ed25519_signature"))
+    has_dispatched = bool(payload.get("dispatched_c2_ids") or payload.get("dispatched_task_ids"))
+    if eff_require_ed25519 or has_ed25519_sig or has_dispatched:
+        if c2_verifier is None:
+            return False, "Missing c2_verifier for Ed25519 receipt verification"
+        ver_res = c2_verifier.verify_sniper_receipt_signature(payload)
         if not getattr(ver_res, "ok", False):
             return False, str(getattr(ver_res, "reason", "INVALID_ED25519_SIGNATURE"))
 

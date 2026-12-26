@@ -214,7 +214,7 @@ def main() -> int:
     p_client.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
     p_client.add_argument("--ollama-model", default="gemma4-fast")
     p_client.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
-    p_client.add_argument("--interval", type=int, default=60)
+    p_client.add_argument("--interval", type=int, default=90, help="Heartbeat interval in seconds (default: 90s; fast-follows at 15s when Host commands are in-flight)")
     p_client.add_argument("--deadman-contain", action="store_true", help="Escalate missed Host heartbeats to nftables drop-all CONTAINMENT (stationary servers only; laptops default to ELEVATED audit_lock)")
     p_client.add_argument("--host-cache-path", default="", help="Optional path to persist last discovered Host URL")
 
@@ -246,7 +246,7 @@ def main() -> int:
     p_push.add_argument(
         "--cmd",
         required=True,
-        choices=["suite_update", "suite_rollback", "sniper_probe", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup"],
+        choices=["suite_update", "suite_rollback", "sniper_probe", "reapply_tier", "clam_scan", "endpoint_check", "hash_lookup", "bashcraft_tool"],
     )
     p_push.add_argument("--command-db", default="/var/lib/sentinel-healer/hive_commands.db")
 
@@ -643,6 +643,7 @@ def _run_client_mode(args: argparse.Namespace) -> int:
                 outbox=outbox,
                 verifier=verifier,
                 deadman_contain_on_missed_heartbeat=bool(args.deadman_contain),
+                heartbeat_interval_sec=max(30.0, float(args.interval)),
                 default_ssh_port=args.ssh_port,
                 default_hive_port=args.hive_port,
             )
@@ -817,10 +818,14 @@ def _run_client_mode(args: argparse.Namespace) -> int:
                         next_discovery_at = now_t + discovery_backoff
                         discovery_backoff = min(300, discovery_backoff * 2)
 
+            sleep_sec = max(5, int(args.interval))
             live_events = client.collect_live_events()
             if host_url and client.token:
                 res = run_client_sync_cycle(client, host_url, raw_events=live_events, outbox=outbox)
                 print(json.dumps(res), flush=True)
+                fu = res.get("follow_up_in_sec")
+                if isinstance(fu, int) and not isinstance(fu, bool) and 5 <= fu < sleep_sec:
+                    sleep_sec = fu
             else:
                 # Offline or unpaired: still run local triage & queue digest in SQLite outbox
                 digest = client.prepare_connection_handshake(raw_events=live_events)
@@ -837,7 +842,7 @@ def _run_client_mode(args: argparse.Namespace) -> int:
                 )
             if args.once:
                 break
-            time.sleep(max(5, args.interval))
+            time.sleep(sleep_sec)
         return 0
 
 

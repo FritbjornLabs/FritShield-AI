@@ -67,6 +67,7 @@ ALLOWED_NODE_C2_ACTIONS = (
     "suite_rollback",
     "sniper_probe",
     "reapply_tier",
+    "bashcraft_tool",
 )
 ALLOWED_POSTURES = ("NORMAL", "ELEVATED", "CONTAINMENT")
 
@@ -1087,7 +1088,11 @@ class SkillExecutor:
         elif spec.id == "run_gemma_drills":
             argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/run_gemma_drills.py"), "--model", "gemma4-fast"]
         elif spec.id == "escalate_gaps_cloud":
-            argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/train_gemma_from_gaps.py"), "--escalate", "cloud"]
+            prov = str(params.get("provider") or "auto").strip().lower()
+            if prov not in ("gemini", "claude", "openai", "auto"):
+                prov = "auto"
+            clean["provider"] = prov
+            argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/train_gemma_from_gaps.py"), "--escalate", "cloud", "--cloud-provider", prov]
         elif spec.id == "rebuild_gemma_models":
             argv = ["pkexec", _resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/train_gemma_from_gaps.py"), "--rebuild-ollama"]
         elif spec.id == "usbguard_allow_device":

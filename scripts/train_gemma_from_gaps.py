@@ -115,8 +115,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Scoop Gemma knowledge gaps and self-heal Sentinel Knowledgebank")
     ap.add_argument("--gaps-file", action="append", default=None, help="Explicit knowledge_gaps.jsonl path (repeatable)")
     ap.add_argument("--include-benchmark-gaps", action="store_true", help="Include intentional ZFS/eBPF no-hallucination benchmark gaps")
-    ap.add_argument("--escalate", choices=("none", "agent", "cloud"), default="none", help="Escalate unresolved gaps to 'agent' (handoff packet) or 'cloud' (Gemini)")
-    ap.add_argument("--cloud-model", default="gemini-flash-lite-latest", help="Cloud Gemini model for --escalate cloud (default: gemini-flash-lite-latest)")
+    ap.add_argument("--escalate", choices=("none", "agent", "cloud"), default="none", help="Escalate unresolved gaps to 'agent' (handoff packet) or 'cloud' (Gemini/Claude/OpenAI)")
+    ap.add_argument("--cloud-provider", choices=("gemini", "claude", "openai", "auto"), default="gemini", help="Cloud provider for --escalate cloud (default: gemini; 'auto' cascades across configured Gemini/Claude/OpenAI keys)")
+    ap.add_argument("--cloud-model", default="gemini-flash-lite-latest", help="Cloud model for --escalate cloud (default: gemini-flash-lite-latest)")
     ap.add_argument("--apply", action="store_true", help="Apply validated cloud patches into knowledgebank/skills/*.json")
     ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles and rebuild local Ollama gemma4-fast / gemma4-smart")
     ap.add_argument("--run-drills", action="store_true", help="Run scripts/run_gemma_drills.py after training/rebuild")
@@ -187,7 +188,12 @@ def main() -> int:
             print(f"\n[OK] Wrote Agent escalation handoff packet:\n  - {md_out}\n  - {json_out}")
 
     elif args.escalate == "cloud":
-        cloud_res = synthesize_cloud_skill_patches(gaps, kb_dir, model=args.cloud_model)
+        cloud_res = synthesize_cloud_skill_patches(
+            gaps,
+            kb_dir,
+            model=args.cloud_model,
+            provider=args.cloud_provider,
+        )
         proposal_path = out_dir / "cloud_skill_patch_proposal.json"
         proposal_path.write_text(json.dumps(cloud_res, indent=2) + "\n", encoding="utf-8")
         summary["cloud_synthesis"] = {

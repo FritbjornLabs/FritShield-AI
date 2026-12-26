@@ -57,6 +57,13 @@ from .c2_protocol import (
     verify_c2_poll_request,
     verify_quorum_check_request,
 )
+from .bashcraft import (
+    BASHCRAFT_TOOLS,
+    evaluate_host_self_approval,
+    has_confirmed_critical_exploit,
+    list_node_bashcraft_tool_ids,
+)
+from .cloud_providers import query_cloud_json
 from .fritnet_client_ai import FritnetClientAI
 from .hive_protocol import (
     ALLOWED_ADVISORY_VERDICTS,
@@ -73,6 +80,7 @@ from .hive_protocol import (
     build_host_ai_advisory,
     build_host_rule_broadcast,
     build_host_skill_delta_id,
+    build_sniper_comm_receipt,
     ensure_node_token,
     normalize_ai_report,
     normalize_host_skill_delta_item,
@@ -81,6 +89,7 @@ from .hive_protocol import (
     validate_cloud_escalation_request,
     validate_hive_task_delegation,
     validate_host_skill_delta_item,
+    validate_sniper_comm_request,
     verify_hive_payload,
 )
 from .knowledge_gap import record_knowledge_gap
@@ -154,6 +163,7 @@ class FritnetHostHive:
         quorum_window_sec: float = 120.0,
         host_posture: str = "NORMAL",
         ai_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        sniper_comm_evaluator: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         host_ai_timeout_sec: float = 15.0,
         knowledge_gaps_path: Optional[str] = None,
         gap_dedup_cooldown_sec: float = 300.0,
@@ -174,6 +184,7 @@ class FritnetHostHive:
             raise ValueError(f"Invalid host_posture: {host_posture!r}")
         self.host_posture: str = host_posture
         self.ai_evaluator = ai_evaluator
+        self.sniper_comm_evaluator = sniper_comm_evaluator
         self.host_ai_timeout_sec: float = max(1.0, min(60.0, float(host_ai_timeout_sec)))
         self._host_ollama_backoff_until: float = 0.0
         self._host_ollama_lock = threading.Lock()
@@ -238,6 +249,16 @@ class FritnetHostHive:
         self.auto_clam_on_redflag: bool = False
         self._last_node_clam_epoch: Dict[str, float] = {}
         self._last_node_redflag_clam_epoch: Dict[str, float] = {}
+        self.sniper_comm_log: List[Dict[str, Any]] = []
+        self.last_sniper_receipts_by_node: Dict[str, Dict[str, Any]] = {}
+        self.pending_operator_sniper_requests: Dict[str, Dict[str, Any]] = {}
+        self.sniper_chat_sink: Optional[Callable[[str, str, str], None]] = None
+        self.cloud_escalation_provider: str = (
+            os.environ.get("FRITSHIELD_CLOUD_PROVIDER", "auto").strip().lower() or "auto"
+        )
+        self.cloud_escalation_model: Optional[str] = (
+            os.environ.get("FRITSHIELD_CLOUD_MODEL", "").strip() or None
+        )
 
     def _get_c2_signer(self, *, required: bool = False) -> Optional[HostC2Signer]:
         if self._c2_signer is not None:
@@ -635,6 +656,9 @@ class FritnetHostHive:
                 "last_ai_report_epoch": round(now, 3) if ai_report is not None else prev_node.get("last_ai_report_epoch"),
                 "host_ai_advisory": prev_node.get("host_ai_advisory"),
                 "last_clam_result": prev_node.get("last_clam_result"),
+                "self_awareness": prev_node.get("self_awareness"),
+                "last_sniper_receipt": prev_node.get("last_sniper_receipt"),
+                "last_bashcraft_result": prev_node.get("last_bashcraft_result"),
                 "ollama_vs_deterministic_agreement": prev_node.get("ollama_vs_deterministic_agreement"),
                 "model_quality": prev_node.get("model_quality"),
             }
@@ -2388,6 +2412,39 @@ class FritnetHostHive:
                         f"Peer {nid} ClamAV scan detected {len(clam_record.get('infected', []))} infected file(s)",
                         clam_record,
                     )
+            elif task_envelope.get("task_type") == "bashcraft_tool":
+                res = dict(task_envelope.get("result") or {})
+                bc_record = redact_secrets_in_obj({
+                    "node_id": nid or "unknown",
+                    "task_id": tid,
+                    "tool_id": str(res.get("tool_id") or (task_envelope.get("payload") or {}).get("tool_id") or "unknown"),
+                    "ok": bool(res.get("ok", task_envelope.get("status") == "completed")),
+                    "returncode": res.get("returncode"),
+                    "authority_tier": res.get("authority_tier"),
+                    "output_preview": str(res.get("output") or res.get("error") or "")[:400],
+                    "timestamp": task_envelope.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "epoch": round(time.time(), 3),
+                })
+                if nid and nid in self.nodes:
+                    self.nodes[nid]["last_bashcraft_result"] = bc_record
+                self._record_ledger(
+                    "hive_peer_bashcraft_result",
+                    "info" if bc_record.get("ok") else "warning",
+                    "PEER_BASHCRAFT_RESULT",
+                    f"Peer {nid} completed BashCraft '{bc_record.get('tool_id')}' (ok={bc_record.get('ok')})",
+                    bc_record,
+                )
+                chat_sink = self.sniper_chat_sink
+                if callable(chat_sink) and nid:
+                    first_ln = str(bc_record.get("output_preview") or "completed").splitlines()[0][:180]
+                    try:
+                        chat_sink(
+                            nid,
+                            "ai",
+                            f"[BashCraft `{bc_record.get('tool_id')}` report -> @host] ok={bc_record.get('ok')}: {first_ln}",
+                        )
+                    except Exception:
+                        pass
         return True, f"Task {tid} recorded with status={task_envelope['status']}"
 
     def run_host_drive_scan(self, network_sentinel: Any) -> Dict[str, Any]:
@@ -2523,22 +2580,58 @@ class FritnetHostHive:
             verdict = dict(advisor_fn(request_payload))
         else:
             now_ts = time.time()
-            if now_ts < self._host_ollama_backoff_until or not self._host_ollama_lock.acquire(blocking=False):
-                verdict = {
-                    "verdict": "suspicious" if request_payload.get("severity") in ("high", "critical") else "review",
-                    "recommended_action": "quarantine_or_review_on_host",
-                    "confidence": 0.6,
-                    "provider": "host_deterministic_fallback",
-                }
-            else:
+            prefer_cloud = bool(request_payload.get("prefer_cloud", False))
+            if not prefer_cloud and now_ts >= self._host_ollama_backoff_until and self._host_ollama_lock.acquire(blocking=False):
                 try:
                     verdict = self._query_host_ollama_escalation(request_payload)
                     if verdict.get("provider") == "host_deterministic_fallback":
-                        self._host_ollama_backoff_until = time.monotonic() + self._host_ollama_backoff_sec
+                        self._host_ollama_backoff_until = time.time() + 60.0
                     else:
                         self._host_ollama_backoff_until = 0.0
                 finally:
                     self._host_ollama_lock.release()
+            else:
+                verdict = {"provider": "host_deterministic_fallback"}
+
+            # Multi-provider BYOK Cloud Escalation (Google Gemini / Anthropic Claude / OpenAI GPT)
+            if prefer_cloud or verdict.get("provider") == "host_deterministic_fallback":
+                framed_cloud = wrap_untrusted_logs(
+                    json.dumps(
+                        {
+                            "node_id": request_payload.get("node_id"),
+                            "severity": request_payload.get("severity"),
+                            "summary": request_payload.get("anomaly_summary"),
+                            "context": request_payload.get("context_payload"),
+                        },
+                        sort_keys=True,
+                    ),
+                    max_chars=2400,
+                )
+                cloud_parsed, cloud_label, _cloud_err = query_cloud_json(
+                    (
+                        "You are FritShield Host Hive Multi-Model Cloud Escalation Analyst. "
+                        "Triage the untrusted workstation anomaly strictly and respond ONLY with JSON: "
+                        '{"verdict": "benign|suspicious|malicious", "recommended_action": "...", "confidence": 0.9}'
+                    ),
+                    framed_cloud,
+                    provider=str(request_payload.get("cloud_provider") or self.cloud_escalation_provider or "auto"),
+                    model=str(request_payload.get("cloud_model") or self.cloud_escalation_model or "") or None,
+                    timeout_sec=18.0,
+                )
+                if isinstance(cloud_parsed, dict) and cloud_parsed.get("verdict") in ("benign", "suspicious", "malicious", "review"):
+                    verdict = {
+                        "verdict": cloud_parsed.get("verdict"),
+                        "recommended_action": str(cloud_parsed.get("recommended_action") or "review_on_host")[:200],
+                        "confidence": float(cloud_parsed.get("confidence", 0.85)),
+                        "provider": cloud_label,
+                    }
+                elif verdict.get("provider") == "host_deterministic_fallback":
+                    verdict = {
+                        "verdict": "suspicious" if request_payload.get("severity") in ("high", "critical") else "review",
+                        "recommended_action": "quarantine_or_review_on_host",
+                        "confidence": 0.6,
+                        "provider": "host_deterministic_fallback",
+                    }
 
         record = redact_secrets_in_obj({
             "request_id": request_payload["request_id"],
@@ -2560,6 +2653,550 @@ class FritnetHostHive:
             record,
         )
         return True, "ok", record
+
+    def _query_host_sniper_coordinator(
+        self,
+        comm_req: Dict[str, Any],
+        *,
+        peer_context: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """
+        Consults Host Sniper AI (injected `ai_evaluator` -> local Ollama `fritshield-sniper` /
+        `gemma4-smart` -> optional BYOK Claude/GPT/Gemini cloud cascade) to respond to a
+        Node Sniper AI's proactive help/permission/observation request.
+        """
+        allowed_node_bc = list_node_bashcraft_tool_ids(include_logical=True)
+        eval_ctx = {
+            "mode": "sniper_comm",
+            "node_id": comm_req["node_id"],
+            "intent": comm_req["intent"],
+            "severity": comm_req["severity"],
+            "summary": comm_req["summary"],
+            "question": comm_req.get("question"),
+            "requested_bashcraft_tool": comm_req.get("requested_bashcraft_tool"),
+            "requested_defense_action": comm_req.get("requested_defense_action"),
+            "requested_posture": comm_req.get("requested_posture"),
+            "awareness_snapshot": comm_req.get("awareness_snapshot"),
+            "knowledge_gap": comm_req.get("knowledge_gap"),
+            "peer_context": peer_context,
+            "allowed_node_bashcraft_tools": allowed_node_bc,
+        }
+        if self.sniper_comm_evaluator is not None:
+            try:
+                out = self.sniper_comm_evaluator(eval_ctx)
+                if isinstance(out, dict):
+                    return out, str(out.get("provider") or "host_sniper_evaluator")
+            except Exception:
+                pass
+
+        sys_prompt = (
+            "You are FritShield Host Sniper AI Coordinator. A paired workstation Sniper AI contacted you. "
+            f"Allowed workstation BashCraft tools: {', '.join(allowed_node_bc)}. "
+            "Allowed defense actions: sniper_probe, endpoint_check, hash_lookup, clam_scan, reapply_tier, "
+            "ATTEST_INTEGRITY, PURGE_LOCAL_CONTEXT, ENFORCE_POSTURE (ELEVATED or CONTAINMENT), QUARANTINE_NODE. "
+            "Respond ONLY with JSON: "
+            '{"rationale": "<=280 chars clear guidance & receipt confirmation", '
+            '"recommended_bashcraft_tool": null, '
+            '"recommended_defense_action": null, '
+            '"recommended_posture": null, '
+            '"record_knowledge_gap": false, '
+            '"learned_skill_rule": null}'
+        )
+        framed = wrap_untrusted_logs(json.dumps(eval_ctx, sort_keys=True), max_chars=3200)
+
+        if time.time() >= self._host_ollama_backoff_until and self._host_ollama_lock.acquire(blocking=False):
+            try:
+                for model_tag in ("fritshield-sniper", "gemma4-smart"):
+                    body = {
+                        "model": model_tag,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": framed},
+                        ],
+                        "stream": False,
+                        "format": "json",
+                        "options": {"temperature": 0.05, "num_predict": 320},
+                    }
+                    try:
+                        req = urllib.request.Request(
+                            "http://127.0.0.1:11434/api/chat",
+                            data=json.dumps(body).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(req, timeout=min(10.0, self.host_ai_timeout_sec)) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                        content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
+                        parsed = content if isinstance(content, dict) else parse_strict_json_object(str(content or ""))
+                        if isinstance(parsed, dict):
+                            return parsed, f"host_ollama:{model_tag}"
+                    except Exception:
+                        continue
+                self._host_ollama_backoff_until = time.time() + 60.0
+            finally:
+                self._host_ollama_lock.release()
+
+        # Optional multi-provider BYOK Cloud fallback (Gemini / Claude / OpenAI) when configured
+        cloud_out, cloud_lbl, _ = query_cloud_json(
+            sys_prompt,
+            framed,
+            provider=self.cloud_escalation_provider,
+            model=self.cloud_escalation_model,
+            timeout_sec=14.0,
+            temperature=0.05,
+            max_tokens=450,
+        )
+        if isinstance(cloud_out, dict):
+            return cloud_out, cloud_lbl
+        return None, "host_deterministic_sniper"
+
+    def handle_sniper_comm(
+        self,
+        request_payload: Dict[str, Any],
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Processes a proactive Node -> Host `sniper_comm_request`:
+        1. Authenticates node HMAC & updates node `self_awareness` telemetry.
+        2. Logs dialogue into Fleet Chat (`sniper_chat_sink`) and Forensic Ledger.
+        3. Routes slightly-raised unknowns into the Knowledge Gap Repository (`knowledge_gaps.jsonl`)
+           or Host AI / Multi-Model Cloud Escalation.
+        4. Evaluates BashCraft & cyber-defense permission/help requests under Extended Tactical
+           Autonomy (`evaluate_host_self_approval`), dispatching signed tasks/C2 directives or
+           queuing `operator_only` approvals.
+        5. Returns a dual HMAC + Ed25519 signed `sniper_comm_receipt` confirming receipt (`follow_up_in_sec=15`
+           when commands are dispatched).
+        """
+        ok, msg = validate_sniper_comm_request(request_payload)
+        if not ok:
+            return False, msg, None
+        nid = sanitize_node_id(request_payload["node_id"])
+        if not self._get_candidate_node_tokens(nid):
+            return False, f"Unregistered node_id: {nid}", None
+        if not self._verify_node_token_or_pending(nid, request_payload):
+            self._record_ledger(
+                "hive_auth_failure",
+                "high",
+                "INVALID_SNIPER_COMM_SIGNATURE",
+                f"Rejected sniper_comm_request with invalid HMAC from {nid}",
+                {"node_id": nid, "request_id": request_payload.get("request_id")},
+            )
+            return False, f"Invalid HMAC signature for node {nid}", None
+
+        now = time.time()
+        req_id = str(request_payload["request_id"])
+        intent = str(request_payload["intent"])
+        severity = str(request_payload["severity"])
+        summary = str(request_payload["summary"])
+        question = request_payload.get("question")
+        awareness = request_payload.get("awareness_snapshot") if isinstance(request_payload.get("awareness_snapshot"), dict) else {}
+        kg_item = request_payload.get("knowledge_gap") if isinstance(request_payload.get("knowledge_gap"), dict) else None
+
+        with self._state_lock:
+            node_rec = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
+            node_rec["last_seen_epoch"] = round(now, 3)
+            node_rec["self_awareness"] = dict(awareness)
+            peer_ctx = self._snapshot_peer_context_locked(nid)
+            node_model = str(node_rec.get("active_model") or "")
+            node_inf_mode = str(node_rec.get("inference_mode") or "ollama")
+            node_tier = node_rec.get("hardware_tier")
+            # Check recent correlation alerts on Host for corroborated critical tampering/exploitation on nid
+            has_unverified_tamper = any(
+                a.get("alert_type") == "node_integrity_fingerprint_drift" and nid in (a.get("nodes") or [])
+                for a in self.correlation_alerts[-15:]
+            )
+            has_host_exploit_alert = any(
+                a.get("alert_type") in ("node_exploit_activity_detected", "cross_node_shared_hash")
+                and nid in (a.get("nodes") or [])
+                for a in self.correlation_alerts[-15:]
+            )
+
+        # 0. Benign items are ignored immediately with a quiet acknowledgement receipt
+        if severity == "benign":
+            with self._state_lock:
+                tok = self._get_node_token(nid)
+                signer = self._get_c2_signer(required=False)
+            receipt = build_sniper_comm_receipt(
+                node_id=nid,
+                in_reply_to_request_id=req_id,
+                status="ignored_benign",
+                authority_tier="host_ai_auto",
+                host_rationale="Benign baseline observation ignored; no action needed.",
+                provider="host_deterministic_sniper",
+                token=tok,
+                c2_signer=signer,
+            )
+            return True, "ignored_benign", receipt
+
+        # Post Node Sniper's proactive message into Fleet Chat mesh
+        chat_sink = self.sniper_chat_sink
+        if callable(chat_sink):
+            req_tag = request_payload.get("requested_bashcraft_tool") or request_payload.get("requested_defense_action")
+            ask_bit = f" | Requesting: `{req_tag}`" if req_tag else ""
+            q_bit = f" — {question}" if question else ""
+            try:
+                chat_sink(
+                    nid,
+                    "ai",
+                    f"[Sniper `{intent}` | `{severity}`] @host {summary}{ask_bit}{q_bit}"[:1800],
+                )
+            except Exception:
+                pass
+
+        # 1. Knowledge Gap recording for slightly-raised / unclassified items
+        gap_was_recorded = False
+        if intent == "report_knowledge_gap" or kg_item is not None:
+            g_topic = str((kg_item or {}).get("topic") or summary[:120])
+            g_unknown = str((kg_item or {}).get("what_was_unknown") or summary)
+            g_hint = str((kg_item or {}).get("skill_hint") or "telemetry_triage")
+            gap_was_recorded = self._record_fleet_knowledge_gap(
+                nid=nid,
+                source="sniper_slightly_raised_gap",
+                anomaly_code="SNIPER_SLIGHTLY_RAISED_GAP",
+                topic=f"sniper_gap:{self._short_topic_slug(g_topic)}",
+                what_was_unknown=g_unknown,
+                active_model=node_model,
+                inference_mode=node_inf_mode,
+                skill_refs=[g_hint],
+                hardware_tier=node_tier if isinstance(node_tier, int) else None,
+                recommended_skill_update=f"Classify workstation observation '{g_topic[:120]}' in {g_hint}.",
+                extra={"request_id": req_id, "intent": intent, "severity": severity},
+            )
+
+        # 2. Consult Host Sniper Coordinator (Local Ollama / Multi-Model Cloud / Deterministic)
+        ai_decision, provider_used = self._query_host_sniper_coordinator(request_payload, peer_context=peer_ctx)
+
+        eff_bc_tool = request_payload.get("requested_bashcraft_tool")
+        eff_def_act = request_payload.get("requested_defense_action")
+        eff_posture = request_payload.get("requested_posture")
+        host_rationale = ""
+
+        if isinstance(ai_decision, dict):
+            host_rationale = str(ai_decision.get("rationale") or "").strip()[:420]
+            rec_bc = str(ai_decision.get("recommended_bashcraft_tool") or "").strip()
+            if rec_bc and not eff_bc_tool:
+                eff_bc_tool = rec_bc
+            rec_def = str(ai_decision.get("recommended_defense_action") or "").strip()
+            if rec_def and not eff_def_act:
+                eff_def_act = rec_def
+            rec_pos = str(ai_decision.get("recommended_posture") or "").strip().upper()
+            if rec_pos in ("NORMAL", "ELEVATED", "CONTAINMENT") and not eff_posture:
+                eff_posture = rec_pos
+            if bool(ai_decision.get("record_knowledge_gap")) and not gap_was_recorded:
+                gap_was_recorded = self._record_fleet_knowledge_gap(
+                    nid=nid,
+                    source="host_sniper_flagged_gap",
+                    anomaly_code="HOST_SNIPER_KNOWLEDGE_GAP",
+                    topic=f"sniper_ai_gap:{self._short_topic_slug(summary)}",
+                    what_was_unknown=summary,
+                    active_model=node_model,
+                    inference_mode=node_inf_mode,
+                    skill_refs=["telemetry_triage"],
+                    hardware_tier=node_tier if isinstance(node_tier, int) else None,
+                    recommended_skill_update=host_rationale or "Add Knowledgebank classification rule.",
+                    extra={"request_id": req_id, "provider": provider_used},
+                )
+            lr = ai_decision.get("learned_skill_rule")
+            if isinstance(lr, dict) and lr.get("skill_id") and lr.get("pattern") and lr.get("classification") and lr.get("guidance"):
+                try:
+                    self.register_learned_skill_observation(
+                        node_id=nid,
+                        skill_id=str(lr["skill_id"]),
+                        pattern=str(lr["pattern"]),
+                        classification=str(lr["classification"]),
+                        guidance=str(lr["guidance"]),
+                        confidence=float(lr.get("confidence", 0.85)),
+                        publish_broadcast=True,
+                    )
+                except Exception:
+                    pass
+
+        # 3. Evaluate Host AI Self-Approval under Extended Tactical Autonomy
+        node_sec = awareness.get("node_security") if isinstance(awareness.get("node_security"), dict) else {}
+        ev_types_present: List[str] = []
+        if has_host_exploit_alert:
+            ev_types_present.append("node_exploit_activity_detected")
+        if severity == "critical" and ("memfd" in summary.lower() or "reverse_shell" in summary.lower() or "exploit" in summary.lower() or "rootkit" in summary.lower()):
+            ev_types_present.append("exploit_payload")
+
+        confirmed_crit = has_confirmed_critical_exploit(
+            severity=severity,
+            event_types=ev_types_present,
+            ld_preload_present=bool(node_sec.get("ld_preload_present", False)),
+            clam_infected=str(node_sec.get("last_clam_status") or "").lower() == "infected",
+            unverified_integrity_drift=has_unverified_tamper,
+            confidence=float(request_payload.get("confidence", 0.0)),
+        )
+
+        dispatched_task_ids: List[str] = []
+        dispatched_c2_ids: List[str] = []
+        staged_approval_id: Optional[str] = None
+        authority_tier = "host_ai_auto"
+        receipt_status = "gap_recorded" if gap_was_recorded else ("ai_escalated" if provider_used != "host_deterministic_sniper" else "acknowledged")
+        dispatched_bc_id: Optional[str] = None
+
+        # Evaluate BashCraft tool (if requested/recommended)
+        if eff_bc_tool:
+            bc_gate = evaluate_host_self_approval(
+                requested_bashcraft_tool=eff_bc_tool,
+                severity=severity,
+                confirmed_critical_exploit=confirmed_crit,
+                on_node=True,
+            )
+            authority_tier = bc_gate["authority_tier"]
+            if bc_gate["approved"] and bc_gate["bashcraft_tool_id"]:
+                dispatched_bc_id = bc_gate["bashcraft_tool_id"]
+                t_obj = self.enqueue_task(
+                    "bashcraft_tool",
+                    {"tool_id": dispatched_bc_id, "reason": f"Host Sniper response to {req_id[:8]}"},
+                    priority=1 if severity in ("high", "critical") else 2,
+                    max_runtime_sec=30,
+                    assigned_to=nid,
+                )
+                dispatched_task_ids.append(t_obj["task_id"])
+                receipt_status = "auto_approved"
+                if not host_rationale:
+                    host_rationale = bc_gate["rationale"]
+            elif bc_gate["status"] == "denied":
+                receipt_status = "denied"
+                host_rationale = host_rationale or bc_gate["rationale"]
+
+        # Evaluate Cyber-Defense / C2 action (if requested/recommended)
+        if eff_def_act:
+            def_gate = evaluate_host_self_approval(
+                requested_defense_action=eff_def_act,
+                requested_posture=eff_posture,
+                severity=severity,
+                confirmed_critical_exploit=confirmed_crit,
+                on_node=True,
+            )
+            authority_tier = def_gate["authority_tier"]
+            if def_gate["approved"]:
+                receipt_status = "auto_approved"
+                if def_gate["normalized_task"]:
+                    t_type = def_gate["normalized_task"]
+                    t_payload: Dict[str, Any] = (
+                        {"paths": ["/tmp", "/var/tmp", "/dev/shm"], "trigger": "host_sniper_auto", "auto_quarantine": True}
+                        if t_type == "clam_scan"
+                        else {}
+                    )
+                    t_obj = self.enqueue_task(
+                        t_type,
+                        t_payload,
+                        priority=1,
+                        max_runtime_sec=180 if t_type == "clam_scan" else 60,
+                        assigned_to=nid,
+                    )
+                    dispatched_task_ids.append(t_obj["task_id"])
+                if def_gate["normalized_c2_action"] and self._get_c2_signer(required=False) is not None:
+                    c2_act = def_gate["normalized_c2_action"]
+                    c2_params: Dict[str, Any] = {}
+                    if c2_act == "ENFORCE_POSTURE":
+                        c2_params = {
+                            "posture": def_gate["normalized_posture"] or "ELEVATED",
+                            "reason": f"Host Sniper tactical response ({req_id[:8]})",
+                        }
+                        if c2_params["posture"] == "CONTAINMENT":
+                            c2_params["arm_rollback"] = True
+                    elif c2_act == "QUARANTINE_NODE":
+                        c2_params = {
+                            "reason": f"Host Sniper tactical quarantine ({req_id[:8]})",
+                            "arm_rollback": True,
+                        }
+                    elif c2_act == "PURGE_LOCAL_CONTEXT":
+                        c2_params = {
+                            "targets": ["ollama_sessions", "agent_hands_cache", "tmp_triage_cache"],
+                            "preserve_forensics": True,
+                        }
+                    c2_env = self.issue_c2_directive(nid, c2_act, c2_params)
+                    dispatched_c2_ids.append(str(c2_env["command_id"]))
+                    # On critical containment/quarantine, also dispatch an immediate ClamAV quarantine scan
+                    if severity == "critical" and c2_act in ("ENFORCE_POSTURE", "QUARANTINE_NODE"):
+                        t_clam = self.enqueue_task(
+                            "clam_scan",
+                            {"paths": ["/tmp", "/var/tmp", "/dev/shm"], "trigger": "tactical_containment", "auto_quarantine": True},
+                            priority=1,
+                            max_runtime_sec=180,
+                            assigned_to=nid,
+                        )
+                        dispatched_task_ids.append(t_clam["task_id"])
+                if not host_rationale:
+                    host_rationale = def_gate["rationale"]
+            elif def_gate["status"] == "operator_queued":
+                staged_approval_id = f"snp-apr-{secrets.token_hex(6)}"
+                receipt_status = "operator_queued"
+                with self._state_lock:
+                    self.pending_operator_sniper_requests[staged_approval_id] = {
+                        "approval_id": staged_approval_id,
+                        "request_id": req_id,
+                        "node_id": nid,
+                        "requested_defense_action": eff_def_act,
+                        "requested_posture": eff_posture,
+                        "requested_bashcraft_tool": eff_bc_tool,
+                        "severity": severity,
+                        "summary": summary,
+                        "rationale": def_gate["rationale"],
+                        "created_epoch": round(now, 3),
+                        "status": "pending",
+                    }
+                # If CONTAINMENT was requested without confirmed critical exploit, apply interim ELEVATED posture safely
+                if def_gate["normalized_c2_action"] == "ENFORCE_POSTURE" and def_gate["normalized_posture"] == "ELEVATED":
+                    if self._get_c2_signer(required=False) is not None:
+                        c2_env = self.issue_c2_directive(
+                            nid,
+                            "ENFORCE_POSTURE",
+                            {"posture": "ELEVATED", "reason": f"Interim ELEVATED pending operator review ({staged_approval_id})"},
+                        )
+                        dispatched_c2_ids.append(str(c2_env["command_id"]))
+                host_rationale = host_rationale or def_gate["rationale"]
+            elif def_gate["status"] == "denied" and not dispatched_task_ids:
+                receipt_status = "denied"
+                host_rationale = host_rationale or def_gate["rationale"]
+
+        if not host_rationale:
+            if gap_was_recorded:
+                host_rationale = f"Receipt confirmed for {nid}; unclassified item recorded in Knowledge Gap Repository."
+            else:
+                host_rationale = f"Receipt confirmed for {nid} ({intent}, severity={severity}). Cross-peer correlation checked."
+
+        follow_up = 15 if (dispatched_task_ids or dispatched_c2_ids) else None
+        with self._state_lock:
+            tok = self._get_node_token(nid)
+            c2_signer = self._get_c2_signer(required=False)
+
+        receipt = build_sniper_comm_receipt(
+            node_id=nid,
+            in_reply_to_request_id=req_id,
+            status=receipt_status,
+            authority_tier=authority_tier,
+            host_rationale=host_rationale,
+            provider=provider_used,
+            dispatched_task_ids=dispatched_task_ids,
+            dispatched_c2_ids=dispatched_c2_ids,
+            bashcraft_tool_id=dispatched_bc_id,
+            approval_id=staged_approval_id,
+            gap_recorded=gap_was_recorded,
+            follow_up_in_sec=follow_up,
+            token=tok,
+            c2_signer=c2_signer,
+        )
+
+        comm_entry = redact_secrets_in_obj({
+            "request_id": req_id,
+            "receipt_id": receipt["receipt_id"],
+            "node_id": nid,
+            "timestamp": receipt["timestamp"],
+            "epoch": receipt["epoch"],
+            "intent": intent,
+            "severity": severity,
+            "summary": summary,
+            "question": question,
+            "requested_bashcraft_tool": eff_bc_tool,
+            "requested_defense_action": eff_def_act,
+            "requested_posture": eff_posture,
+            "receipt_status": receipt_status,
+            "authority_tier": authority_tier,
+            "provider": provider_used,
+            "host_rationale": host_rationale,
+            "dispatched_task_ids": dispatched_task_ids,
+            "dispatched_c2_ids": dispatched_c2_ids,
+            "approval_id": staged_approval_id,
+            "gap_recorded": gap_was_recorded,
+            "follow_up_in_sec": follow_up,
+        })
+        with self._state_lock:
+            self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})["last_sniper_receipt"] = receipt
+            self.last_sniper_receipts_by_node[nid] = receipt
+            self.sniper_comm_log.append(comm_entry)
+            if len(self.sniper_comm_log) > MAX_RING_ITEMS:
+                self.sniper_comm_log = self.sniper_comm_log[-MAX_RING_ITEMS:]
+
+        self._record_ledger(
+            "hive_sniper_comm",
+            "critical" if severity == "critical" else ("high" if severity == "high" else "info"),
+            f"SNIPER_RECEIPT_{receipt_status.upper()}",
+            f"Host Sniper processed {intent} from {nid}: status={receipt_status} ({host_rationale[:140]})",
+            comm_entry,
+        )
+
+        if callable(chat_sink):
+            cmd_bits: List[str] = []
+            if dispatched_bc_id:
+                cmd_bits.append(f"BashCraft `{dispatched_bc_id}`")
+            if dispatched_c2_ids and eff_def_act:
+                cmd_bits.append(f"C2 `{eff_def_act}{':' + eff_posture if eff_posture else ''}`")
+            elif dispatched_task_ids and eff_def_act:
+                cmd_bits.append(f"Task `{eff_def_act}`")
+            if staged_approval_id:
+                cmd_bits.append(f"Operator Approval `{staged_approval_id}`")
+            cmd_note = f" | Dispatched: {', '.join(cmd_bits)}" if cmd_bits else ""
+            try:
+                chat_sink(
+                    "host",
+                    "ai",
+                    f"[Receipt `{receipt['receipt_id'][:8]}` -> @{nid} | `{receipt_status}`] {host_rationale}{cmd_note}"[:1800],
+                )
+            except Exception:
+                pass
+
+        return True, receipt_status, receipt
+
+    def resolve_pending_sniper_request(
+        self,
+        approval_id: str,
+        *,
+        approved: bool = True,
+        operator: str = "operator",
+    ) -> Dict[str, Any]:
+        """Approves or denies an `operator_queued` Node Sniper permission request."""
+        aid = str(approval_id or "").strip()
+        with self._state_lock:
+            entry = self.pending_operator_sniper_requests.get(aid)
+            if entry is None:
+                return {"ok": False, "error": f"Unknown Sniper approval_id: {aid}"}
+            if entry.get("status") != "pending":
+                return {"ok": False, "error": f"Sniper approval {aid} already {entry.get('status')}"}
+            entry["status"] = "approved" if approved else "denied"
+            entry["resolved_by"] = str(operator)[:64]
+            entry["resolved_epoch"] = round(time.time(), 3)
+            nid = entry["node_id"]
+            act = str(entry.get("requested_defense_action") or "").strip()
+            pos = str(entry.get("requested_posture") or "").strip().upper()
+
+        if not approved:
+            self._record_ledger(
+                "hive_sniper_approval_denied",
+                "warning",
+                "SNIPER_OPERATOR_DENIED",
+                f"Operator '{operator}' denied Node Sniper request {aid} ({act} on {nid})",
+                entry,
+            )
+            return {"ok": True, "approval_id": aid, "status": "denied", "node_id": nid}
+
+        dispatched: Dict[str, Any] = {}
+        low_act = act.lower()
+        if low_act in ("suite_update", "node_update", "update_node"):
+            t = self.enqueue_task("suite_update", {}, priority=1, max_runtime_sec=300, assigned_to=nid)
+            dispatched["task_id"] = t["task_id"]
+        elif low_act in ("suite_rollback", "node_rollback", "rollback_node"):
+            rb_payload = self.build_signed_rollback_task_payload(nid, reason=f"sniper_approved:{operator}")
+            t = self.enqueue_task("suite_rollback", rb_payload, priority=1, max_runtime_sec=300, assigned_to=nid)
+            dispatched["task_id"] = t["task_id"]
+        elif act == "QUARANTINE_NODE" or low_act == "quarantine_node":
+            c2 = self.issue_c2_directive(nid, "QUARANTINE_NODE", {"reason": f"Operator {operator} approved {aid}", "arm_rollback": True})
+            dispatched["command_id"] = c2["command_id"]
+        elif act == "ENFORCE_POSTURE" or "posture" in low_act:
+            c2 = self.issue_c2_directive(nid, "ENFORCE_POSTURE", {"posture": pos or "CONTAINMENT", "reason": f"Operator {operator} approved {aid}"})
+            dispatched["command_id"] = c2["command_id"]
+
+        self._record_ledger(
+            "hive_sniper_approval_approved",
+            "warning",
+            "SNIPER_OPERATOR_APPROVED",
+            f"Operator '{operator}' approved Node Sniper request {aid} ({act} on {nid})",
+            {**entry, "dispatched": dispatched},
+        )
+        self.export_hud_snapshot()
+        return {"ok": True, "approval_id": aid, "status": "approved", "node_id": nid, "dispatched": dispatched}
 
     @staticmethod
     def _query_host_ollama_escalation(
@@ -3426,6 +4063,10 @@ class FritnetHostHive:
                 "host_drives": self.host_drives_summary,
                 "clam_scan": self.clam_scan_summary,
                 "cloud_escalations": self.cloud_escalations[-10:],
+                "sniper_comms": [dict(c) for c in self.sniper_comm_log[-25:]],
+                "pending_sniper_approvals": [
+                    dict(v) for v in self.pending_operator_sniper_requests.values() if v.get("status") == "pending"
+                ],
                 "remote_targets": self.remote_targets_feed,
                 "ledger_tip": None,
             }

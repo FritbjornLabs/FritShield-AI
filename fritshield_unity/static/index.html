@@ -30,6 +30,8 @@
           <option value="deterministic">Deterministic ($0 / 0MB &mdash; No AI)</option>
           <option value="local_ollama">Local Ollama (Private $0)</option>
           <option value="cloud_gemini">Cloud AI (BYOK Gemini)</option>
+          <option value="cloud_claude">Cloud AI (BYOK Claude)</option>
+          <option value="cloud_openai">Cloud AI (BYOK OpenAI GPT)</option>
           <option value="hybrid_auto">Hybrid Auto (Local &rarr; Cloud)</option>
         </select>
       </label>
@@ -284,7 +286,9 @@
             <option value="deterministic">Deterministic ($0 / 0 MB RAM &mdash; No Third-Party AI)</option>
             <option value="local_ollama">Local Ollama (100% Local Loopback 127.0.0.1:11434)</option>
             <option value="cloud_gemini">Cloud AI (Bring-Your-Own-Key Google Gemini)</option>
-            <option value="hybrid_auto">Hybrid Auto (Local Ollama &rarr; BYOK Cloud &rarr; Deterministic)</option>
+            <option value="cloud_claude">Cloud AI (Bring-Your-Own-Key Anthropic Claude)</option>
+            <option value="cloud_openai">Cloud AI (Bring-Your-Own-Key OpenAI GPT)</option>
+            <option value="hybrid_auto">Hybrid Auto (Local Ollama &rarr; BYOK Cloud Cascade &rarr; Deterministic)</option>
           </select>
         </label>
 
@@ -306,13 +310,18 @@
         </label>
 
         <label style="display:grid;gap:0.25rem;">
-          <strong>4. Optional BYOK Cloud Model &amp; API Key (0600 Write-Only Local Vault)</strong>
+          <strong>4. Optional BYOK Cloud Model &amp; API Key (0600 Write-Only Local Vault: Gemini / Claude / GPT)</strong>
           <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-            <input id="modal-cloud-model" class="compact-input" style="flex:1;min-width:180px;" type="text" placeholder="gemini-flash-lite-latest" autocomplete="off">
-            <input id="modal-cloud-key" class="compact-input" style="flex:2;min-width:220px;" type="password" placeholder="Optional: paste Google AI Studio API key (leave blank to keep existing)" autocomplete="off">
+            <select id="modal-cloud-vendor" class="compact-select" style="min-width:135px;">
+              <option value="gemini">Google Gemini</option>
+              <option value="claude">Anthropic Claude</option>
+              <option value="openai">OpenAI GPT</option>
+            </select>
+            <input id="modal-cloud-model" class="compact-input" style="flex:1;min-width:170px;" type="text" placeholder="gemini-flash-lite-latest / claude-sonnet-4-5 / gpt-4.1-mini" autocomplete="off">
+            <input id="modal-cloud-key" class="compact-input" style="flex:2;min-width:210px;" type="password" placeholder="Optional: paste BYOK API key for selected vendor (leave blank to keep)" autocomplete="off">
             <button id="btn-clear-cloud-key" class="btn btn-ghost btn-sm" type="button">Clear Key</button>
           </div>
-          <span class="muted" id="modal-cloud-key-status">Cloud key: not configured</span>
+          <span class="muted" id="modal-cloud-key-status">Cloud keys: not configured</span>
         </label>
 
         <div style="padding:0.75rem 0.9rem;border-radius:8px;border:1px solid rgba(245,158,11,0.4);background:rgba(245,158,11,0.08);font-size:0.82rem;line-height:1.45;">
