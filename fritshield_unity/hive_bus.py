@@ -110,11 +110,30 @@ class HubAndSpokeHiveBus:
             host_name = socket.gethostname()
             host_posture = "NORMAL"
             recent_tasks: List[Dict[str, Any]] = []
+            correlation_alerts: List[Dict[str, Any]] = []
 
             if isinstance(live, dict):
                 host_name = str(live.get("host") or host_name)
                 host_posture = str((live.get("posture") or {}).get("host_posture") or "NORMAL")
                 recent_tasks = [dict(t) for t in (live.get("recent_tasks") or []) if isinstance(t, dict)]
+                for a in (live.get("correlation_alerts") or [])[-20:]:
+                    if not isinstance(a, dict):
+                        continue
+                    ai_info = a.get("ai_analysis") if isinstance(a.get("ai_analysis"), dict) else {}
+                    correlation_alerts.append(
+                        {
+                            "alert_id": a.get("alert_id"),
+                            "timestamp": a.get("timestamp"),
+                            "alert_type": a.get("alert_type"),
+                            "severity": a.get("severity"),
+                            "nodes": ", ".join(a.get("nodes") or []),
+                            "verdict": ai_info.get("verdict") or ("benign" if a.get("severity") == "info" else "suspicious"),
+                            "classification": ai_info.get("classification") or a.get("alert_type"),
+                            "summary": a.get("summary") or "",
+                            "explanation": a.get("explanation") or ai_info.get("explanation") or a.get("summary") or "",
+                            "recommended_actions": list(ai_info.get("recommended_actions") or []),
+                        }
+                    )
                 for n in live.get("connected_nodes") or []:
                     if not isinstance(n, dict) or not n.get("node_id"):
                         continue
@@ -236,6 +255,7 @@ class HubAndSpokeHiveBus:
                     if n.get("kind", "node") == "node"
                 ],
                 "recent_tasks": recent_tasks,
+                "correlation_alerts": list(reversed(correlation_alerts)),
                 "recent_messages": list(reversed(self._messages[-20:])),
                 "active_pair_codes": sum(
                     1 for c in self._pair_codes.values() if not c["redeemed"] and now < c["expires_at"]

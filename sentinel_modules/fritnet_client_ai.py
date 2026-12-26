@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .c2_protocol import (
@@ -176,6 +177,62 @@ _CONTRADICTORY_THREAT_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_RUNTIME_TIER_PATH = "/var/lib/fritshield/runtime_tier.json"
+
+
+def compute_canonical_runtime_fingerprints(install_root: str = "/opt/sentinel-healer") -> Dict[str, Any]:
+    """
+    Computes deterministic, platform-neutral SHA-256 fingerprints over canonical
+    FritShield Python files shared identically between Host and Workstation packages:
+      - `hive_script_fingerprint`: 16-char SHA-256 of `fritnet_hive.py`
+      - `code_tree_fingerprint`  : 16-char SHA-256 of `fritnet_hive.py` +
+        sorted `sentinel_modules/*.py` + `updater/suite_updater.py`
+    Uses canonical relative path tags so `/opt/sentinel-healer` and repo checkouts
+    at the exact same commit yield byte-identical digests.
+    """
+    base = install_root if (install_root and os.path.isdir(install_root)) else str(Path(__file__).resolve().parent.parent)
+    hive_py = os.path.join(base, "fritnet_hive.py")
+    hive_fp: Optional[str] = None
+    if os.path.isfile(hive_py) and not os.path.islink(hive_py):
+        try:
+            hh = hashlib.sha256()
+            hh.update(b"/opt/sentinel-healer/fritnet_hive.py")
+            with open(hive_py, "rb") as fh:
+                hh.update(fh.read())
+            hive_fp = hh.hexdigest()[:16]
+        except OSError:
+            hive_fp = None
+
+    rel_targets: List[str] = ["fritnet_hive.py"]
+    smod_dir = os.path.join(base, "sentinel_modules")
+    if os.path.isdir(smod_dir) and not os.path.islink(smod_dir):
+        try:
+            for fn in sorted(os.listdir(smod_dir)):
+                if fn.endswith(".py") and not fn.startswith("."):
+                    rel_targets.append(f"sentinel_modules/{fn}")
+        except OSError:
+            pass
+    upd_py = os.path.join(base, "updater", "suite_updater.py")
+    if os.path.isfile(upd_py) and not os.path.islink(upd_py):
+        rel_targets.append("updater/suite_updater.py")
+
+    tree_h = hashlib.sha256()
+    hashed_count = 0
+    for rel in rel_targets:
+        fp = os.path.join(base, *rel.split("/"))
+        if os.path.isfile(fp) and not os.path.islink(fp):
+            try:
+                tree_h.update(rel.encode("utf-8") + b"\x00")
+                with open(fp, "rb") as fh:
+                    tree_h.update(fh.read())
+                hashed_count += 1
+            except OSError:
+                continue
+
+    return {
+        "hive_script_fingerprint": hive_fp,
+        "code_tree_fingerprint": tree_h.hexdigest()[:16] if hashed_count > 0 else None,
+        "code_files_hashed": hashed_count,
+    }
 
 
 def compute_tier_base_signature(profile: Dict[str, Any]) -> str:
@@ -704,7 +761,10 @@ class FritnetClientAI:
         except Exception:
             pass
 
-        # Continuous integrity fingerprint of core runtime files
+        # Continuous integrity fingerprints:
+        # 1) Backwards-compatible `integrity_fingerprint`
+        # 2) Canonical `hive_script_fingerprint` & `code_tree_fingerprint` (identical across Host & Node at same version)
+        # 3) Node-local `config_fingerprint` (systemd unit, sudoers, pinned host Ed25519 pubkey, sshd_config)
         integrity_hasher = hashlib.sha256()
         files_hashed = 0
         for core_path in (
@@ -721,6 +781,39 @@ class FritnetClientAI:
             except OSError:
                 pass
         integrity_fp = integrity_hasher.hexdigest()[:16] if files_hashed > 0 else None
+
+        canon_fps = compute_canonical_runtime_fingerprints(
+            getattr(self, "install_root", "/opt/sentinel-healer")
+        )
+        cfg_hasher = hashlib.sha256()
+        cfg_hashed = 0
+        for cfg_path in (
+            "/etc/systemd/system/fritnet-client-ai.service",
+            "/usr/lib/systemd/system/fritnet-client-ai.service",
+            "/etc/sudoers.d/fritshield-c2",
+            self.host_pubkey_path or "/etc/fritshield/host_pubkey.ed25519",
+            "/etc/ssh/sshd_config",
+        ):
+            try:
+                if cfg_path and os.path.isfile(cfg_path) and not os.path.islink(cfg_path):
+                    with open(cfg_path, "rb") as cf:
+                        cfg_hasher.update(cfg_path.encode("utf-8"))
+                        cfg_hasher.update(cf.read())
+                    cfg_hashed += 1
+            except OSError:
+                pass
+        config_fp = cfg_hasher.hexdigest()[:16] if cfg_hashed > 0 else None
+
+        ld_preload_present = False
+        try:
+            if os.path.islink("/etc/ld.so.preload"):
+                ld_preload_present = True
+            elif os.path.isfile("/etc/ld.so.preload") and os.path.getsize("/etc/ld.so.preload") > 0:
+                with open("/etc/ld.so.preload", "rb") as ldf:
+                    if ldf.read(512).strip():
+                        ld_preload_present = True
+        except OSError:
+            pass
 
         # Quarantine & ClamAV posture
         quarantine_count = 0
@@ -798,12 +891,21 @@ class FritnetClientAI:
 
         rollback_info = self._read_rollback_status()
 
+        exposed_port_list = sorted(
+            {
+                f"{p.get('proto', 'tcp')}:{p.get('port')}"
+                for p in (ports_info.get("listening_ports") or [])
+                if isinstance(p, dict) and not p.get("loopback_only", True) and p.get("port") is not None
+            }
+        )[:24]
+
         return {
             "posture_state": posture_state,
             "containment_active": self._is_containment_active(),
             "host_pubkey_fingerprint": pubkey_fp,
             "ssh_user": ssh_login_user,
             "listening_ports": ports_info["listening_ports"],
+            "exposed_ports": exposed_port_list,
             "exposed_ports_count": ports_info["exposed_count"],
             "loopback_ports_count": ports_info["loopback_count"],
             "active_sessions": active_sessions,
@@ -811,6 +913,11 @@ class FritnetClientAI:
             "sudo_events_5m": sudo_count,
             "integrity_fingerprint": integrity_fp,
             "integrity_files_hashed": files_hashed,
+            "hive_script_fingerprint": canon_fps.get("hive_script_fingerprint"),
+            "code_tree_fingerprint": canon_fps.get("code_tree_fingerprint"),
+            "code_files_hashed": canon_fps.get("code_files_hashed", 0),
+            "config_fingerprint": config_fp,
+            "ld_preload_present": ld_preload_present,
             "quarantine_count": quarantine_count,
             "clamscan_installed": shutil.which("clamscan") is not None,
             "last_clam_status": self._last_clam_status,
@@ -844,44 +951,172 @@ class FritnetClientAI:
             "last_action": "none",
         }
 
-    def collect_live_events(self, temp_dirs: Tuple[str, ...] = SUSPICIOUS_TEMP_PREFIXES) -> List[Dict[str, Any]]:
+    def collect_live_events(
+        self,
+        temp_dirs: Tuple[str, ...] = SUSPICIOUS_TEMP_PREFIXES,
+        *,
+        scan_proc: bool = True,
+        ld_preload_path: str = "/etc/ld.so.preload",
+    ) -> List[Dict[str, Any]]:
         """
-        Collects real workstation events (temp-dir scripts/binaries, external sockets,
-        and recent warning/error journal entries) for local noise filtering & triage.
+        Collects real workstation security & exploitation events:
+        1. Temp-dir & 1-level subdir scripts, ELF/+x executables, and reverse-shell/C2 cradles
+        2. Live `/proc` fileless `memfd:` execution, `(deleted)` temp binaries, and reverse-shell processes
+        3. Userland rootkit `/etc/ld.so.preload` hooks
+        4. Recent warning/error journald security signals
         """
         events: List[Dict[str, Any]] = []
+        benign_temp_prefixes = ("qb-", ".X11-unix", ".XIM-unix", ".ICE-unix", ".font-unix", "systemd-private-")
+        exploit_cradle_tokens = (
+            b"/dev/tcp/",
+            b"nc -e ",
+            b"ncat -e ",
+            b"socat ",
+            b"pty.spawn",
+            b"fsockopen(",
+            b"bash -i",
+            b"/bin/sh -i",
+            b"LD_PRELOAD=",
+        )
 
-        # 1. Inspect temp directories for unsigned scripts or high-entropy binaries
+        def _inspect_temp_file(fpath: str, st: os.stat_result) -> None:
+            if st.st_size == 0 or st.st_size > 4 * 1024 * 1024:
+                return
+            if any(pat in fpath for pat in ROUTINE_NOISE_PATTERNS):
+                return
+            with open(fpath, "rb") as fh:
+                data = fh.read(65536)
+            sha = hashlib.sha256(data).hexdigest() if st.st_size <= 65536 else hashlib.sha256(data).hexdigest()
+            ent = calculate_shannon_entropy(data)
+            is_elf = data[:4] == b"\x7fELF"
+            is_exec_mode = bool(st.st_mode & 0o111)
+            low_bytes = data[:8192]
+            has_cradle = any(tok in low_bytes for tok in exploit_cradle_tokens)
+            if has_cradle:
+                events.append({
+                    "type": "exploit_payload",
+                    "path": fpath,
+                    "sha256": sha,
+                    "entropy": ent,
+                    "signed": False,
+                    "severity": "critical",
+                    "force_escalate": True,
+                    "reason": "reverse_shell_or_c2_payload_in_temp",
+                })
+            elif is_elf or is_exec_mode:
+                events.append({
+                    "type": "temp_executable",
+                    "path": fpath,
+                    "sha256": sha,
+                    "entropy": ent,
+                    "signed": False,
+                    "severity": "high",
+                    "force_escalate": True,
+                    "reason": "elf_binary_in_temp" if is_elf else "executable_file_in_temp",
+                })
+            else:
+                events.append({
+                    "type": "file",
+                    "path": fpath,
+                    "sha256": sha,
+                    "entropy": ent,
+                    "signed": False if fpath.endswith(UNSIGNED_SCRIPT_EXTS) else None,
+                    "severity": "low",
+                })
+
+        # 1. Inspect temp directories (+ 1-level subdirectories) for staged payloads
         for d in temp_dirs:
             if not os.path.isdir(d):
                 continue
             try:
                 for entry in os.scandir(d):
-                    if not entry.is_file(follow_symlinks=False):
+                    if entry.name.startswith(benign_temp_prefixes):
                         continue
-                    fpath = entry.path
                     try:
-                        st = entry.stat(follow_symlinks=False)
-                        if st.st_size == 0 or st.st_size > 2 * 1024 * 1024:
-                            continue
-                        with open(fpath, "rb") as fh:
-                            data = fh.read(65536)
-                        sha = hashlib.sha256(data).hexdigest() if st.st_size <= 65536 else ""
-                        ent = calculate_shannon_entropy(data)
-                        events.append({
-                            "type": "file",
-                            "path": fpath,
-                            "sha256": sha,
-                            "entropy": ent,
-                            "signed": False if fpath.endswith(UNSIGNED_SCRIPT_EXTS) else None,
-                            "severity": "low",
-                        })
+                        if entry.is_file(follow_symlinks=False):
+                            _inspect_temp_file(entry.path, entry.stat(follow_symlinks=False))
+                        elif entry.is_dir(follow_symlinks=False):
+                            sub_count = 0
+                            for sub_entry in os.scandir(entry.path):
+                                sub_count += 1
+                                if sub_count > 32:
+                                    break
+                                if sub_entry.is_file(follow_symlinks=False):
+                                    _inspect_temp_file(sub_entry.path, sub_entry.stat(follow_symlinks=False))
                     except OSError:
                         continue
             except OSError:
                 continue
 
-        # 2. Check recent warning+ journal entries for OS/security signals
+        # 2. Live /proc fileless memfd:, deleted temp binaries & reverse-shell cmdlines
+        if scan_proc and os.path.isdir("/proc"):
+            my_pid = os.getpid()
+            checked_pids = 0
+            try:
+                for p_entry in os.listdir("/proc"):
+                    if not p_entry.isdigit():
+                        continue
+                    pid_num = int(p_entry)
+                    if pid_num == my_pid:
+                        continue
+                    checked_pids += 1
+                    if checked_pids > 512:
+                        break
+                    pdir = f"/proc/{p_entry}"
+                    try:
+                        exe_target = os.readlink(f"{pdir}/exe")
+                        if "memfd:" in exe_target:
+                            events.append({
+                                "type": "fileless_memfd_exec",
+                                "path": exe_target,
+                                "severity": "critical",
+                                "force_escalate": True,
+                                "reason": f"fileless_memfd_process:pid={pid_num}",
+                            })
+                        elif exe_target.endswith(" (deleted)") and exe_target.startswith(SUSPICIOUS_TEMP_PREFIXES):
+                            events.append({
+                                "type": "deleted_temp_binary_exec",
+                                "path": exe_target,
+                                "severity": "critical",
+                                "force_escalate": True,
+                                "reason": f"deleted_temp_executable_running:pid={pid_num}",
+                            })
+                    except OSError:
+                        pass
+                    try:
+                        with open(f"{pdir}/cmdline", "rb") as cf:
+                            raw_cmd = cf.read(2048).replace(b"\x00", b" ").strip()
+                        if raw_cmd and not raw_cmd.startswith((b"grep ", b"rg ", b"/usr/bin/python3 -m unittest")):
+                            if any(tok in raw_cmd for tok in (b"/dev/tcp/", b"nc -e ", b"ncat -e ", b"socat exec:", b"pty.spawn(")):
+                                events.append({
+                                    "type": "reverse_shell_process",
+                                    "path": f"/proc/{pid_num}/cmdline",
+                                    "severity": "critical",
+                                    "force_escalate": True,
+                                    "reason": f"reverse_shell_cmdline:pid={pid_num}:{redact_secrets(raw_cmd.decode('utf-8', 'replace')[:140])}",
+                                })
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+        # 3. Check /etc/ld.so.preload rootkit hook
+        try:
+            if ld_preload_path and (
+                os.path.islink(ld_preload_path)
+                or (os.path.isfile(ld_preload_path) and os.path.getsize(ld_preload_path) > 0)
+            ):
+                events.append({
+                    "type": "rootkit_preload",
+                    "path": ld_preload_path,
+                    "severity": "critical",
+                    "force_escalate": True,
+                    "reason": "non_empty_ld_so_preload_rootkit_hook",
+                })
+        except OSError:
+            pass
+
+        # 4. Check recent warning+ journal entries for OS/security signals
         try:
             out = subprocess.check_output(
                 ["journalctl", "-p", "warning..emerg", "-n", "15", "--no-pager", "-o", "cat"],

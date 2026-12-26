@@ -887,11 +887,27 @@ class MobileGateway:
         adv = snap.get("ai_advisories") or []
         if len(alerts) > self._prev_alerts:
             for a in alerts[self._prev_alerts:][-5:]:
-                self.events.emit("correlation_alert", "critical", "Cross-node correlation alert", json.dumps(a, default=str)[:400])
+                if not isinstance(a, dict):
+                    continue
+                ai_info = a.get("ai_analysis") if isinstance(a.get("ai_analysis"), dict) else {}
+                sev_raw = str(a.get("severity") or "high").lower()
+                verdict = str(ai_info.get("verdict") or ("benign" if sev_raw == "info" else "suspicious")).lower()
+                ev_sev = "info" if (sev_raw == "info" or verdict == "benign") else ("critical" if sev_raw == "critical" else "warning")
+                explanation = str(a.get("explanation") or ai_info.get("explanation") or a.get("summary") or "Fleet correlation event recorded.")
+                rec_acts = ai_info.get("recommended_actions") if isinstance(ai_info.get("recommended_actions"), list) else []
+                title_lbl = "Verified Suite Lifecycle Update" if verdict == "benign" else f"Fleet Incident Analysis ({a.get('alert_type', 'correlation')})"
+                self.events.emit("correlation_alert", ev_sev, title_lbl, explanation[:480])
+                icon = "ℹ️" if verdict == "benign" else "🚨"
+                act_suffix = f" Recommended: `{'` | `'.join(str(x) for x in rec_acts[:2])}`." if rec_acts else ""
                 try:
-                    self.chat.post(room="fleet", sender="host", sender_type="ai",
-                                   text=f"🚨 Host AI Alert: Cross-node correlation threat detected on fleet.",
-                                   auth="host-relay", quiet=True)
+                    self.chat.post(
+                        room="fleet",
+                        sender="host",
+                        sender_type="ai",
+                        text=f"{icon} **Host Sniper Incident Analysis** (`{verdict.upper()}`): {explanation}{act_suffix}",
+                        auth="host-relay",
+                        quiet=True,
+                    )
                 except Exception:
                     pass
         if len(adv) > self._prev_adv:

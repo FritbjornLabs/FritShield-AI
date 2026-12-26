@@ -1412,6 +1412,20 @@ class UnityCLIEngine:
             sub = args[0].lower() if args else "status"
             if sub == "status":
                 return self._run_skill_for_cli("hive_fleet_status", {}, raw_line=raw_line)
+            if sub in ("alerts", "incidents", "correlations"):
+                al = self.rt.hive_bus.get_fleet_snapshot().get("correlation_alerts") or []
+                lines = [f"Analyzed Fleet Correlation Incidents ({len(al)}):"]
+                for a in al[:15]:
+                    lines.append(
+                        f"  [{str(a.get('verdict') or a.get('severity') or 'info').upper()}] {a.get('timestamp') or ''} "
+                        f"({a.get('nodes') or 'fleet'}) {a.get('classification') or a.get('alert_type')}\n"
+                        f"    Explanation: {a.get('explanation') or a.get('summary')}"
+                    )
+                    if a.get("recommended_actions"):
+                        lines.append(f"    Recommended: {' | '.join(a['recommended_actions'])}")
+                if not al:
+                    lines.append("  (no correlation alerts recorded)")
+                return {"ok": True, "intent": "fleet_alerts", "reply": f"{len(al)} analyzed correlation incident(s).", "output": "\n".join(lines)}
             if sub == "query" and len(args) >= 2:
                 return self._run_skill_for_cli("node_query_status", {"node_id": args[1]}, raw_line=raw_line)
             if sub == "message" and len(args) >= 3:
@@ -1612,6 +1626,14 @@ class UnityCLIEngine:
                     "intent": "sniper_history",
                     "reply": f"Showing {len(execs)} recent Sniper execution(s).",
                     "output": json.dumps(execs, indent=2),
+                }
+            if sub in ("alerts", "incidents"):
+                al = self.rt.hive_bus.get_fleet_snapshot().get("correlation_alerts") or []
+                return {
+                    "ok": True,
+                    "intent": "sniper_alerts",
+                    "reply": f"{len(al)} Sniper-analyzed fleet correlation incident(s).",
+                    "output": json.dumps(al[:15], indent=2),
                 }
             if sub == "confirm" and len(args) >= 2:
                 return self.rt.sniper.execute("confirm", target_node="*", confirm_id=args[1], use_llm=bool(self.rt.ai_router.use_ollama))

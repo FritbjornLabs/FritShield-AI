@@ -30,6 +30,7 @@ import threading
 import time
 import urllib.request
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from .c2_protocol import (
@@ -210,11 +211,15 @@ class FritnetHostHive:
         self.blocked_indicators: Set[str] = set()
         self.heuristic_patterns: Set[str] = set()
 
-        # Cross-node correlation tracking
+        # Cross-node correlation & canonical Host integrity baseline tracking
         self._hash_to_nodes: Dict[str, Set[str]] = {}
         self._ip_to_nodes: Dict[str, Set[str]] = {}
         self._indicator_to_nodes: Dict[str, Set[str]] = {}
         self.correlation_alerts: List[Dict[str, Any]] = []
+        self._known_host_hive_fps: Set[str] = set()
+        self._known_host_code_fps: Set[str] = set()
+        self._alerted_tamper_fps: Set[Tuple[str, str]] = set()
+        self.host_install_root: str = "/opt/sentinel-healer"
         self.rule_broadcasts: List[Dict[str, Any]] = []
         self.tasks: Dict[str, Dict[str, Any]] = {}
         self.ai_advisories: List[Dict[str, Any]] = []
@@ -639,16 +644,151 @@ class FritnetHostHive:
                 node_record["last_c2_poll_utc"] = prev_node["last_c2_poll_utc"]
             self.nodes[nid] = node_record
 
+            prev_ver = str(prev_node.get("software_version") or "").strip()
+            new_ver = str(digest.get("software_version") or "").strip()
             prev_fp = prev_sec.get("integrity_fingerprint")
             new_fp = sec_tel.get("integrity_fingerprint")
-            if prev_fp and new_fp and prev_fp != new_fp:
+            prev_code_fp = prev_sec.get("code_tree_fingerprint")
+            new_code_fp = sec_tel.get("code_tree_fingerprint")
+            new_hive_fp = sec_tel.get("hive_script_fingerprint")
+            prev_cfg_fp = prev_sec.get("config_fingerprint")
+            new_cfg_fp = sec_tel.get("config_fingerprint")
+            ld_preload = bool(sec_tel.get("ld_preload_present", False))
+
+            host_fps = self.get_host_canonical_fingerprints()
+            host_code_fp = host_fps.get("code_tree_fingerprint")
+            host_hive_fp = host_fps.get("hive_script_fingerprint")
+
+            exploit_event_types = {
+                "exploit_payload",
+                "temp_executable",
+                "fileless_memfd_exec",
+                "deleted_temp_binary_exec",
+                "reverse_shell_process",
+                "rootkit_preload",
+            }
+            exploit_events = [
+                ev for ev in events
+                if str(ev.get("type", "")).lower() in exploit_event_types
+                or str(ev.get("severity", "")).lower() == "critical"
+            ]
+
+            fp_changed = bool(
+                (prev_fp and new_fp and prev_fp != new_fp)
+                or (prev_code_fp and new_code_fp and prev_code_fp != new_code_fp)
+            )
+            cfg_only_changed = bool(prev_cfg_fp and new_cfg_fp and prev_cfg_fp != new_cfg_fp and not fp_changed)
+
+            # Check cryptographic parity against Host canonical release (HI-01 Wisdom)
+            matches_host_release = False
+            if new_code_fp and new_code_fp in self._known_host_code_fps:
+                matches_host_release = True
+            elif not new_code_fp and new_hive_fp and new_hive_fp in self._known_host_hive_fps:
+                matches_host_release = True
+            elif not new_code_fp and not new_hive_fp and new_fp and new_fp in self._known_host_hive_fps:
+                matches_host_release = True
+
+            # Detect version-spoofed tampering even when prev_fp wasn't seen yet (node claims same git commit as Host but code tree differs!)
+            host_ver_short = host_fps.get("host_git_short_commit") or ""
+            spoofed_version_tamper = bool(
+                new_code_fp
+                and host_code_fp
+                and new_ver
+                and host_ver_short
+                and new_ver == host_ver_short
+                and new_code_fp not in self._known_host_code_fps
+                and (nid, new_code_fp) not in self._alerted_tamper_fps
+            )
+
+            cycle_triggered_alert = False
+            if fp_changed or cfg_only_changed or spoofed_version_tamper:
+                eff_prev = prev_code_fp or prev_fp or prev_cfg_fp or "baseline"
+                eff_new = new_code_fp or new_fp or new_cfg_fp or "unknown"
+                rb_gate = str(sec_tel.get("health_gate_status") or "healthy")
+                rb_action = str(sec_tel.get("last_update_action") or "update")
+                if matches_host_release and not cfg_only_changed and not ld_preload and not exploit_events:
+                    self._add_correlation_alert(
+                        "node_verified_suite_update",
+                        "info",
+                        f"Verified FritShield suite update on {nid} ({prev_ver or 'prev'} -> {new_ver or 'current'}, fp {eff_prev} -> {eff_new})",
+                        [nid],
+                        {
+                            "prev_fingerprint": prev_fp or eff_prev,
+                            "new_fingerprint": new_fp or eff_new,
+                            "code_tree_fingerprint": new_code_fp,
+                            "host_expected_fingerprint": host_code_fp or host_hive_fp,
+                            "prev_version": prev_ver,
+                            "new_version": new_ver,
+                            "health_gate_status": rb_gate,
+                            "last_update_action": rb_action,
+                            "verified_against_host": True,
+                        },
+                    )
+                    cycle_triggered_alert = True
+                else:
+                    if new_code_fp:
+                        self._alerted_tamper_fps.add((nid, new_code_fp))
+                    tamper_kind = (
+                        "security_config_tampering"
+                        if cfg_only_changed
+                        else ("version_spoofed_code_tampering" if spoofed_version_tamper else "unverified_core_file_tampering")
+                    )
+                    self._add_correlation_alert(
+                        "node_integrity_fingerprint_drift",
+                        "critical" if (spoofed_version_tamper or ld_preload or exploit_events) else "high",
+                        f"Unverified core file/config integrity drift on {nid} ({eff_prev} -> {eff_new}; expected Host {host_code_fp or host_hive_fp or 'canonical'})",
+                        [nid],
+                        {
+                            "prev_fingerprint": prev_fp or eff_prev,
+                            "new_fingerprint": new_fp or eff_new,
+                            "code_tree_fingerprint": new_code_fp,
+                            "config_fingerprint": new_cfg_fp,
+                            "host_expected_fingerprint": host_code_fp or host_hive_fp,
+                            "prev_version": prev_ver,
+                            "new_version": new_ver,
+                            "tamper_kind": tamper_kind,
+                            "verified_against_host": False,
+                        },
+                    )
+                    cycle_triggered_alert = True
+                    # Auto-dispatch cryptographic integrity attestation when C2 signer is active
+                    if self._get_c2_signer(required=False) is not None:
+                        try:
+                            self.issue_c2_directive(nid, "ATTEST_INTEGRITY", {})
+                        except Exception:
+                            pass
+
+            # Detect newly exposed rogue listening ports on the node
+            prev_ports = set(prev_sec.get("exposed_ports") or [])
+            cur_ports = set(sec_tel.get("exposed_ports") or [])
+            if prev_node and cur_ports - prev_ports:
+                rogue_ports = sorted(cur_ports - prev_ports)
                 self._add_correlation_alert(
-                    "node_integrity_fingerprint_drift",
+                    "node_rogue_port_exposed",
                     "high",
-                    f"Core file integrity fingerprint changed on {nid} ({prev_fp} -> {new_fp})",
+                    f"Newly exposed non-loopback listening port(s) on {nid}: {', '.join(rogue_ports)}",
                     [nid],
-                    {"prev_fingerprint": prev_fp, "new_fingerprint": new_fp},
+                    {"new_exposed_ports": rogue_ports, "all_exposed_ports": sorted(cur_ports)},
                 )
+                cycle_triggered_alert = True
+
+            # Detect active single-node exploitation indicators (/proc memfd, reverse shell, temp ELF, ld.so.preload)
+            if ld_preload or exploit_events:
+                indicators = [
+                    f"{ev.get('type')}:{ev.get('path') or (ev.get('reasons') or [''])[0]}"
+                    for ev in exploit_events[:5]
+                ]
+                if ld_preload and "rootkit_preload:/etc/ld.so.preload" not in indicators:
+                    indicators.insert(0, "rootkit_preload:/etc/ld.so.preload")
+                self._add_correlation_alert(
+                    "node_exploit_activity_detected",
+                    "critical",
+                    f"Active exploitation indicator(s) detected on {nid}: {', '.join(indicators[:3])}",
+                    [nid],
+                    {"indicators": indicators, "ld_preload_present": ld_preload, "event_count": len(exploit_events)},
+                )
+                cycle_triggered_alert = True
+
             if _safe_nonneg_int(sec_tel.get("auth_failures_5m", 0)) >= 5:
                 self._add_correlation_alert(
                     "node_auth_failure_spike",
@@ -657,6 +797,7 @@ class FritnetHostHive:
                     [nid],
                     {"auth_failures_5m": sec_tel.get("auth_failures_5m")},
                 )
+                cycle_triggered_alert = True
 
             new_hashes: List[str] = []
             new_ips: List[str] = []
@@ -751,12 +892,17 @@ class FritnetHostHive:
                 sev = str(ev.get("severity", "low")).lower()
                 ev_type = str(ev.get("type", "")).lower()
                 ev_path = str(ev.get("path", "")).strip()
-                if sev in ("high", "critical") or ev_type in ("file_anomaly", "high_entropy_binary", "unsigned_script"):
+                if sev in ("high", "critical") or ev_type in (
+                    "file_anomaly",
+                    "high_entropy_binary",
+                    "unsigned_script",
+                    "temp_executable",
+                    "exploit_payload",
+                ):
                     has_redflag = True
-                    if ev_path:
-                        parent_dir = os.path.dirname(ev_path) or ev_path
-                        if parent_dir not in redflag_paths:
-                            redflag_paths.append(parent_dir)
+                    safe_dir = self._sanitize_remote_scan_dir(ev_path)
+                    if safe_dir and safe_dir not in redflag_paths:
+                        redflag_paths.append(safe_dir)
 
             if self.auto_clam_on_redflag and has_redflag and (now - self._last_node_redflag_clam_epoch.get(nid, 0.0) >= 120.0):
                 self._last_node_redflag_clam_epoch[nid] = now
@@ -780,7 +926,16 @@ class FritnetHostHive:
             if ai_report is not None:
                 peer_context = self._snapshot_peer_context_locked(nid)
 
-        if ai_report is not None:
+        if ai_report is not None or cycle_triggered_alert:
+            if ai_report is None:
+                ai_report = {
+                    "risk_level": "critical" if (ld_preload or exploit_events) else "low",
+                    "summary": f"Host correlation telemetry evaluated for {nid}.",
+                    "skill_refs": ["HI-01", "SH-03"],
+                    "findings": [],
+                    "peer_questions": [],
+                }
+                digest = {**digest, "ai_report": ai_report}
             pre_eval_version = int(broadcast.get("rule_version", pre_ingest_rule_version)) if isinstance(broadcast, dict) else pre_ingest_rule_version
             self.evaluate_peer_ai_report(
                 nid,
@@ -1591,16 +1746,14 @@ class FritnetHostHive:
                 if not has_active_clam and (now - self._last_node_clam_epoch.get(nid, 0.0) >= 120.0):
                     scan_paths: List[str] = []
                     for ev in filtered_events:
-                        p = str(ev.get("path", "")).strip()
-                        if p:
-                            pdir = os.path.dirname(p) or p
-                            if pdir not in scan_paths:
-                                scan_paths.append(pdir)
+                        safe_p = self._sanitize_remote_scan_dir(str(ev.get("path", "")).strip())
+                        if safe_p and safe_p not in scan_paths:
+                            scan_paths.append(safe_p)
                     for f in findings:
-                        if f.get("category") == "file" and f.get("indicator", "").startswith("/"):
-                            pdir = os.path.dirname(f["indicator"]) or f["indicator"]
-                            if pdir not in scan_paths:
-                                scan_paths.append(pdir)
+                        if f.get("category") == "file" and str(f.get("indicator", "")).startswith("/"):
+                            safe_p = self._sanitize_remote_scan_dir(str(f["indicator"]))
+                            if safe_p and safe_p not in scan_paths:
+                                scan_paths.append(safe_p)
                     if not scan_paths:
                         scan_paths = ["/tmp", "/var/tmp", "/dev/shm"]
                     self.enqueue_task(
@@ -1667,6 +1820,222 @@ class FritnetHostHive:
         )
         return advisory
 
+    @staticmethod
+    def _sanitize_remote_scan_dir(raw_path: str) -> Optional[str]:
+        """Restricts auto-enqueued remote ClamAV scan directories to safe, non-option filesystem roots."""
+        if not raw_path or raw_path.startswith("-") or "\x00" in raw_path or "\n" in raw_path:
+            return None
+        norm = os.path.normpath(raw_path)
+        if not norm.startswith("/") or ".." in Path(norm).parts:
+            return None
+        pdir = norm if norm in ("/tmp", "/var/tmp", "/dev/shm") else (os.path.dirname(norm) or norm)
+        allowed_prefixes = ("/tmp", "/var/tmp", "/dev/shm", "/home", "/opt", "/var/www")
+        if any(pdir == pref or pdir.startswith(pref + "/") for pref in allowed_prefixes):
+            return pdir
+        return None
+
+    def get_host_canonical_fingerprints(self) -> Dict[str, Any]:
+        """Computes (and remembers across upgrades) the Host's own canonical FritShield runtime SHA-256 fingerprints."""
+        from .fritnet_client_ai import compute_canonical_runtime_fingerprints
+
+        root = self.host_install_root if os.path.isdir(self.host_install_root) else str(Path(__file__).resolve().parent.parent)
+        fps = compute_canonical_runtime_fingerprints(root)
+        hive_fp = fps.get("hive_script_fingerprint")
+        code_fp = fps.get("code_tree_fingerprint")
+        if hive_fp:
+            self._known_host_hive_fps.add(str(hive_fp))
+        if code_fp:
+            self._known_host_code_fps.add(str(code_fp))
+        git_short = ""
+        for cand_git in (str(Path(__file__).resolve().parent.parent), "/opt/sentinel-healer"):
+            if os.path.isdir(os.path.join(cand_git, ".git")):
+                try:
+                    out = subprocess.check_output(
+                        ["git", "-C", cand_git, "rev-parse", "--short", "HEAD"],
+                        text=True,
+                        timeout=3,
+                        stderr=subprocess.DEVNULL,
+                    ).strip()
+                    if out:
+                        git_short = out
+                        break
+                except Exception:
+                    pass
+        fps["host_git_short_commit"] = git_short
+        return fps
+
+    def _build_correlation_ai_analysis(
+        self,
+        alert_type: str,
+        severity: str,
+        summary: str,
+        nodes: List[str],
+        metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Synthesizes an authoritative, Knowledgebank HI-01..HI-03 forensic incident discussion
+        for every correlation alert (optionally enriched by local `fritshield-sniper` LLM,
+        with deterministic anti-downgrade guardrails against prompt injection).
+        """
+        node_str = ", ".join(nodes) if nodes else "fleet"
+        prev_fp = metadata.get("prev_fingerprint")
+        new_fp = metadata.get("new_fingerprint")
+        host_fp = metadata.get("host_expected_fingerprint")
+        prev_ver = metadata.get("prev_version") or "previous"
+        new_ver = metadata.get("new_version") or "current"
+
+        if alert_type == "node_verified_suite_update":
+            classification = "verified_suite_lifecycle"
+            verdict = "benign"
+            risk_level = "low"
+            skill_refs = ["HI-01", "SH-03"]
+            gate = metadata.get("health_gate_status") or "healthy"
+            explanation = (
+                f"Verified FritShield suite update on {node_str} (version {prev_ver} -> {new_ver}): "
+                f"core runtime SHA-256 fingerprint transitioned {prev_fp} -> {new_fp}, cryptographically matching "
+                f"the Host's canonical release ({host_fp}). Post-update health gate is '{gate}' with zero exploit "
+                f"or tampering indicators. No operator intervention is required."
+            )
+            rec_actions: List[str] = []
+        elif alert_type == "node_integrity_fingerprint_drift":
+            classification = str(metadata.get("tamper_kind") or "unverified_core_file_tampering")
+            verdict = "malicious"
+            risk_level = "critical" if severity == "critical" else "high"
+            skill_refs = ["HI-01", "TI-06", "CC-04"]
+            explanation = (
+                f"Unverified core file/config modification detected on {node_str}: runtime SHA-256 fingerprint "
+                f"changed {prev_fp} -> {new_fp}, which DOES NOT match the Host's canonical release fingerprint "
+                f"({host_fp or 'unmatched'}) despite reporting version '{new_ver}' (type={classification}). "
+                f"This indicates unauthorized file editing or binary tampering rather than a legitimate FritShield update. "
+                f"Ed25519 ATTEST_INTEGRITY verification, Sniper telemetry probe, and ELEVATED/CONTAINMENT posture are recommended."
+            )
+            rec_actions = [
+                f"sniper exec {nodes[0] if len(nodes) == 1 else '*'} attest",
+                f"sniper exec {nodes[0] if len(nodes) == 1 else '*'} probe",
+                f"node rollback {nodes[0] if len(nodes) == 1 else '*'}",
+            ]
+        elif alert_type == "node_exploit_activity_detected":
+            classification = "active_node_exploitation"
+            verdict = "malicious"
+            risk_level = "critical"
+            skill_refs = ["HI-02", "TI-01", "TI-02", "TI-06", "CC-04"]
+            inds = ", ".join(str(x) for x in (metadata.get("indicators") or [])[:4])
+            explanation = (
+                f"Active workstation exploitation indicators detected on {node_str}: [{inds}]. "
+                f"Matches Knowledgebank HI-02 high-confidence post-exploitation telemetry (temp executable/cradle, "
+                f"fileless memfd/deleted binary execution, reverse shell, or ld.so.preload hook). "
+                f"Immediate ClamAV quarantine scan and CONTAINMENT posture isolation are recommended."
+            )
+            target_tok = nodes[0] if len(nodes) == 1 else "*"
+            rec_actions = [
+                f"sniper exec {target_tok} scan /tmp",
+                f"sniper exec {target_tok} enforce CONTAINMENT posture",
+                f"sniper exec {target_tok} quarantine node",
+            ]
+        elif alert_type == "node_rogue_port_exposed":
+            classification = "rogue_network_listener"
+            verdict = "suspicious"
+            risk_level = "high"
+            skill_refs = ["HI-02", "TI-04"]
+            ports = ", ".join(str(p) for p in (metadata.get("new_exposed_ports") or []))
+            explanation = (
+                f"Node {node_str} opened new non-loopback network listener(s) [{ports}] that were not present in its "
+                f"previous baseline. Inspect listening processes via Sniper Probe or BashCraft Tunnel and enforce ELEVATED posture if unauthorized."
+            )
+            target_tok = nodes[0] if len(nodes) == 1 else "*"
+            rec_actions = [f"sniper exec {target_tok} probe", f"c2 posture ELEVATED {target_tok}"]
+        elif alert_type == "node_auth_failure_spike":
+            classification = "authentication_brute_force"
+            verdict = "suspicious"
+            risk_level = "high"
+            skill_refs = ["HI-02", "TI-05"]
+            cnt = metadata.get("auth_failures_5m", 0)
+            explanation = (
+                f"Authentication brute-force or privilege-escalation burst on {node_str}: {cnt} failed login/sudo attempts "
+                f"recorded within 5 minutes. Verify SSH key-only enforcement and elevate node posture if attack persists."
+            )
+            target_tok = nodes[0] if len(nodes) == 1 else "*"
+            rec_actions = [f"sniper exec {target_tok} probe", f"c2 posture ELEVATED {target_tok}"]
+        elif alert_type in ("cross_node_shared_hash", "cross_node_lateral_or_c2_ip", "cross_node_ai_indicator_correlation"):
+            classification = "cross_node_lateral_correlation"
+            verdict = "malicious" if severity == "critical" else "suspicious"
+            risk_level = "critical" if severity == "critical" else "high"
+            skill_refs = ["HI-02", "TI-03", "TI-04", "CC-04"]
+            ind_val = metadata.get("sha256") or metadata.get("remote_ip") or metadata.get("indicator") or summary
+            explanation = (
+                f"Cross-node fleet correlation triggered across {len(nodes)} workstations ({node_str}) sharing indicator "
+                f"'{str(ind_val)[:48]}'. Synchronized appearance across multiple peers indicates coordinated lateral movement "
+                f"or shared C2/dropper activity. Signed Host rule broadcast published; run fleet-wide ClamAV scan and attest nodes."
+            )
+            rec_actions = ["sniper exec * scan /tmp", "c2 posture ELEVATED *"]
+        else:
+            classification = alert_type
+            verdict = "suspicious" if severity in ("high", "critical") else "monitor"
+            risk_level = severity if severity in ("low", "medium", "high", "critical") else "medium"
+            skill_refs = ["HI-03"]
+            explanation = f"Fleet correlation event ({alert_type}) on {node_str}: {summary}"
+            rec_actions = [f"sniper exec {nodes[0] if len(nodes) == 1 else '*'} probe"]
+
+        provider = "deterministic_wisdom_hi01"
+        # Optional local Sniper LLM narrative enrichment on live high/critical alerts when Ollama is idle & online
+        if (
+            risk_level in ("high", "critical")
+            and self.ai_evaluator is None
+            and os.path.isfile("/run/sentinel-healer/hive_snapshot.json")
+            and time.time() >= self._host_ollama_backoff_until
+            and self._host_ollama_lock.acquire(blocking=False)
+        ):
+            try:
+                framed = wrap_untrusted_logs(
+                    json.dumps({"alert_type": alert_type, "nodes": nodes, "metadata": metadata, "baseline_explanation": explanation}, sort_keys=True),
+                    max_chars=1600,
+                )
+                body = {
+                    "model": "fritshield-sniper",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are FritShield Sniper Incident Analyst (Wisdom HI-01..HI-03). "
+                                "Refine the forensic incident explanation in 2-3 crisp sentences citing exact hashes/indicators and actions. "
+                                'Respond ONLY with JSON: {"explanation": "..."}'
+                            ),
+                        },
+                        {"role": "user", "content": framed},
+                    ],
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0.05, "num_predict": 220},
+                }
+                req = urllib.request.Request(
+                    "http://127.0.0.1:11434/api/chat",
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=min(6.0, float(self.host_ai_timeout_sec))) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
+                parsed = content if isinstance(content, dict) else parse_strict_json_object(str(content or ""))
+                if isinstance(parsed, dict) and isinstance(parsed.get("explanation"), str) and len(parsed["explanation"].strip()) >= 32:
+                    # Anti-downgrade guardrail: keep deterministic verdict & risk_level immutable
+                    explanation = parsed["explanation"].strip()[:600]
+                    provider = "fritshield-sniper"
+            except Exception:
+                pass
+            finally:
+                self._host_ollama_lock.release()
+
+        return {
+            "classification": classification,
+            "verdict": verdict,
+            "risk_level": risk_level,
+            "provider": provider,
+            "skill_refs": skill_refs,
+            "explanation": explanation,
+            "recommended_actions": rec_actions,
+        }
+
     def _add_correlation_alert(
         self,
         alert_type: str,
@@ -1675,6 +2044,14 @@ class FritnetHostHive:
         nodes: List[str],
         metadata: Dict[str, Any],
     ) -> None:
+        clean_meta = redact_secrets_in_obj(metadata)
+        ai_analysis = self._build_correlation_ai_analysis(
+            alert_type,
+            severity,
+            summary,
+            nodes,
+            clean_meta,
+        )
         alert = {
             "alert_id": str(uuid.uuid4()),
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1683,12 +2060,14 @@ class FritnetHostHive:
             "severity": severity,
             "summary": summary,
             "nodes": nodes,
-            "metadata": redact_secrets_in_obj(metadata),
+            "metadata": clean_meta,
+            "ai_analysis": ai_analysis,
+            "explanation": ai_analysis["explanation"],
         }
         self.correlation_alerts.append(alert)
         if len(self.correlation_alerts) > MAX_RING_ITEMS:
             self.correlation_alerts = self.correlation_alerts[-MAX_RING_ITEMS:]
-        self._record_ledger("hive_correlation", severity, alert_type.upper(), summary, alert)
+        self._record_ledger("hive_correlation", severity, alert_type.upper(), ai_analysis["explanation"], alert)
 
     def publish_rule_broadcast(
         self,
@@ -1934,9 +2313,34 @@ class FritnetHostHive:
             existing = self.tasks.get(tid)
             if existing is None:
                 return False, f"Unknown task_id: {tid}"
-            nid = task_envelope.get("assigned_to", "")
-            if nid and self._get_candidate_node_tokens(nid) and task_envelope.get("signature") and not self._verify_node_token_or_pending(nid, task_envelope):
-                return False, "Invalid task result signature"
+            raw_nid = str(task_envelope.get("assigned_to") or "").strip()
+            nid = sanitize_node_id(raw_nid) if raw_nid else ""
+            expected_nid = str(existing.get("assigned_to") or "").strip()
+            if expected_nid and nid != expected_nid:
+                self._record_ledger(
+                    "hive_auth_failure",
+                    "high",
+                    "TASK_RESULT_NODE_MISMATCH",
+                    f"Rejected task result for {tid}: assigned_to='{nid}' does not match expected '{expected_nid}'",
+                    {"task_id": tid, "claimed_node": nid, "expected_node": expected_nid},
+                )
+                return False, f"Task assigned_to mismatch: expected {expected_nid}"
+
+            has_registered_tokens = bool(self._node_tokens) or bool(self._pending_node_tokens) or (
+                bool(self.token_dir)
+                and os.path.isdir(self.token_dir)
+                and any(fn.endswith(".token") for fn in os.listdir(self.token_dir))
+            )
+            if has_registered_tokens:
+                if not nid or not self._get_candidate_node_tokens(nid) or not self._verify_node_token_or_pending(nid, task_envelope):
+                    self._record_ledger(
+                        "hive_auth_failure",
+                        "high",
+                        "INVALID_TASK_RESULT_SIGNATURE",
+                        f"Rejected task result for {tid} from '{nid or 'anonymous'}': missing or invalid HMAC signature",
+                        {"task_id": tid, "node_id": nid},
+                    )
+                    return False, "Invalid task result signature"
 
             if task_envelope["status"] == "rejected":
                 res_obj = task_envelope.get("result")
@@ -2118,8 +2522,8 @@ class FritnetHostHive:
         if advisor_fn is not None:
             verdict = dict(advisor_fn(request_payload))
         else:
-            now_mono = time.monotonic()
-            if now_mono < self._host_ollama_backoff_until or not self._host_ollama_lock.acquire(blocking=False):
+            now_ts = time.time()
+            if now_ts < self._host_ollama_backoff_until or not self._host_ollama_lock.acquire(blocking=False):
                 verdict = {
                     "verdict": "suspicious" if request_payload.get("severity") in ("high", "critical") else "review",
                     "recommended_action": "quarantine_or_review_on_host",

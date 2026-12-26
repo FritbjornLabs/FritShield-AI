@@ -104,6 +104,7 @@ ALLOWED_TABLE_SOURCES: Set[str] = {
     "fleet.nodes",
     "fleet.rollbacks",
     "fleet.recent_tasks",
+    "fleet.correlation_alerts",
     "sniper.executions",
     "remote_sessions",
     "skills",
@@ -121,6 +122,7 @@ ALLOWED_LOG_SOURCES: Set[str] = {
     "audit_recent",
     "fleet.recent_messages",
     "fleet.recent_tasks",
+    "fleet.correlation_alerts",
     "sniper.executions",
     "stage_transcript",
     "cli_history",
@@ -177,6 +179,7 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
             {"id": "w7", "type": "skill_audit_log", "title": "SHA-256 Skill Audit Trail", "col_span": 6},
             {"id": "w8", "type": "composed", "title": "System Reporting Log", "col_span": 6, "components": [{"kind": "log_stream", "source": "telemetry.journal_events", "limit": 8}]},
             {"id": "w9", "type": "composed", "title": "AI Advisory Log", "col_span": 6, "components": [{"kind": "data_table", "source": "telemetry.live_advice", "searchable": True, "columns": [{"key": "timestamp", "label": "Time"}, {"key": "component", "label": "Target"}, {"key": "risk_level", "label": "Risk", "badge": True}, {"key": "status", "label": "Status", "badge": True}]}]},
+            {"id": "w10", "type": "composed", "title": "Fleet Correlation & Sniper Incident Explanations", "col_span": 12, "components": [{"kind": "exec_timeline", "title": "Analyzed Cross-Node & Integrity Correlation Incidents", "source": "fleet.correlation_alerts", "limit": 6}]},
         ],
     },
     "incident_response": {
@@ -917,7 +920,7 @@ def _validate_component(
 
     if kind == "exec_timeline":
         src = _safe_str(raw.get("source") or "sniper.executions", 48)
-        if src not in ("sniper.executions", "fleet.recent_tasks", "static"):
+        if src not in ("sniper.executions", "fleet.recent_tasks", "fleet.correlation_alerts", "static"):
             src = "sniper.executions"
         items = []
         for it in (raw.get("items") or [])[:12]:

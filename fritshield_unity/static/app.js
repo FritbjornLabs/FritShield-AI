@@ -564,6 +564,7 @@
     if (comp.source === "fleet.nodes") rows = state.fleet?.nodes || [];
     else if (comp.source === "fleet.rollbacks") rows = state.fleet?.rollbacks || [];
     else if (comp.source === "fleet.recent_tasks") rows = state.fleet?.recent_tasks || [];
+    else if (comp.source === "fleet.correlation_alerts") rows = state.fleet?.correlation_alerts || [];
     else if (comp.source === "sniper.executions") rows = state.sniper?.executions || [];
     else if (comp.source === "remote_sessions") rows = state.remote_sessions || [];
     else if (comp.source === "skills") rows = state.skills || [];
@@ -889,6 +890,11 @@
           left: `[${t.assigned_to || "*"}] ${t.task_type}`,
           right: String(t.status || "queued").toUpperCase(),
         }));
+      } else if (comp.source === "fleet.correlation_alerts") {
+        entries = (state.fleet?.correlation_alerts || []).slice(0, comp.limit || 8).map((a) => ({
+          left: `[${a.nodes || "fleet"}] ${a.explanation || a.summary}`,
+          right: String(a.verdict || a.severity || "info").toUpperCase(),
+        }));
       } else {
         entries = (state.stage_transcript || []).slice(0, comp.limit || 8).map((t) => ({
           left: `${t.input} -> ${t.reply}`,
@@ -995,6 +1001,19 @@
           transport: "hive_task",
           preview: t.result ? JSON.stringify(t.result).slice(0, 160) : (t.timestamp || ""),
           steps: [],
+        }));
+      } else if (comp.source === "fleet.correlation_alerts") {
+        rows = (state.fleet?.correlation_alerts || []).slice(0, comp.limit || 8).map((a) => ({
+          id: String(a.alert_id || "").slice(0, 8),
+          title: `${a.classification || a.alert_type} -> ${a.nodes || "fleet"}`,
+          status: a.verdict === "benign" ? "done" : (a.severity === "critical" || a.verdict === "malicious" ? "failed" : "confirm_required"),
+          transport: a.verdict || a.severity || "analyzed",
+          preview: a.explanation || a.summary || "",
+          steps: (a.recommended_actions || []).map((act, idx) => ({
+            step: `Action ${idx + 1}`,
+            status: "queued",
+            detail: act,
+          })),
         }));
       } else {
         rows = (comp.items || []).map((it, idx) => ({

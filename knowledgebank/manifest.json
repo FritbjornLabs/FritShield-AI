@@ -1,14 +1,17 @@
 {
-  "schema_version": "2.1.0",
+  "schema_version": "2.2.0",
   "target_os": "Ubuntu 24.04 LTS (Linux)",
   "target_models": [
     "gemma4-fast",
-    "gemma4-smart"
+    "gemma4-smart",
+    "fritshield-sniper",
+    "fritshield-sniper-node"
   ],
-  "default_context_budget_tokens": 1200,
+  "default_context_budget_tokens": 1500,
   "always_include": [
     "core_guardrails",
-    "no_hallucination_gap_tracker"
+    "no_hallucination_gap_tracker",
+    "hive_integrity_and_correlation"
   ],
   "skills": [
     {
@@ -33,6 +36,41 @@
         "anomaly_codes": [],
         "component_prefixes": [],
         "keywords": []
+      }
+    },
+    {
+      "id": "hive_integrity_and_correlation",
+      "file": "skills/hive_integrity_and_correlation.json",
+      "manual": "domains/08_hive_correlation_integrity_and_exploit_wisdom.md",
+      "always_load": true,
+      "approx_tokens": 340,
+      "routes": {
+        "anomaly_codes": [
+          "NODE_INTEGRITY_FINGERPRINT_DRIFT",
+          "NODE_INTEGRITY_TAMPERING_DETECTED",
+          "NODE_VERIFIED_SUITE_UPDATE",
+          "NODE_EXPLOIT_ACTIVITY_DETECTED",
+          "CROSS_NODE_SHARED_HASH",
+          "CROSS_NODE_LATERAL_OR_C2_IP"
+        ],
+        "component_prefixes": [
+          "hive:",
+          "node:",
+          "c2:",
+          "integrity:"
+        ],
+        "keywords": [
+          "fingerprint",
+          "integrity",
+          "correlation",
+          "tampering",
+          "rollback",
+          "suite_update",
+          "ld.so.preload",
+          "reverse shell",
+          "dev/tcp",
+          "backdoor"
+        ]
       }
     },
     {
