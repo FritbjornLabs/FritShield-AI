@@ -101,14 +101,14 @@ class TestKnowledgebankWorkstationSkillsAndMirroring(unittest.TestCase):
 
         manifest_path = REPO_ROOT / "knowledgebank" / "manifest.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertEqual(len(manifest["skills"]), 7)
+        self.assertEqual(len(manifest["skills"]), 8)
         self.assertEqual(
             [item["id"] for item in manifest["workstation_skills"]],
             list(WORKSTATION_SKILL_IDS),
         )
         kb_info = get_knowledgebank_info()
         self.assertTrue(kb_info["available"])
-        self.assertEqual(len(kb_info["skills"]), 7)
+        self.assertEqual(len(kb_info["skills"]), 8)
 
         # Missing directory falls back cleanly to built-in defaults
         fallback = load_workstation_skills(kb_dir=Path("/nonexistent-kb-dir-sentinel-test"))

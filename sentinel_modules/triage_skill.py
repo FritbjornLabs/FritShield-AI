@@ -75,36 +75,37 @@ _DEFAULT_WORKSTATION_SKILLS: Dict[str, Dict[str, Any]] = {
     },
     "threat_indicators": {
         "id": "threat_indicators",
-        "version": "1.0",
+        "version": "1.1",
         "title": "Threat Indicators & Behavioral Red Flags",
         "tier1_digest": (
-            "[threat_indicators] TI-01:Flag ELF entropy>=7.2 or /tmp,/var/tmp,/dev/shm scripts. "
-            "TI-02:Flag memfd: exec. TI-03:Track suspicious hashes. TI-04:Flag C2 sockets. "
-            "TI-05:Flag auth spikes & USB deltas."
+            "[threat_indicators] TI-01:Flag ELF/+x or scripts in /tmp,/var/tmp,/dev/shm. "
+            "TI-02:Flag memfd:/deleted exe. TI-03:Track hashes. TI-04:Rogue ports/C2. "
+            "TI-05:Auth/USB deltas. TI-06:Reverse shells & ld.so.preload."
         ),
         "full_rules": (
             "# Threat Indicators & Behavioral Red Flags (TI)\n\n"
-            "- **TI-01 High-Entropy ELF & Temp Staging**: Flag ELF entropy >= 7.2 or unsigned scripts in /tmp, /var/tmp, /dev/shm.\n"
-            "- **TI-02 Fileless `memfd:` Execution**: Treat memfd: execution, injection, or shell cradles as high/critical.\n"
+            "- **TI-01 High-Entropy ELF & Temp Staging**: Flag ELF binaries (`\\x7fELF`), `+x` executables, entropy >= 7.2, or unsigned scripts in /tmp, /var/tmp, /dev/shm.\n"
+            "- **TI-02 Fileless `memfd:` & Deleted-Binary Execution**: Treat `memfd:` execution, `/proc/*/exe (deleted)` binaries in temp dirs, injection, or shell cradles as critical.\n"
             "- **TI-03 Suspicious Hashes & Shared Peer Indicators**: Surface SHA-256 hashes and ask peer_questions for cross-host check.\n"
-            "- **TI-04 Outbound C2 & Rogue Sockets**: Flag unexpected outbound C2 sockets or rogue listening ports (<32768).\n"
-            "- **TI-05 Auth Spikes & USB Peripheral Deltas**: Flag auth failure bursts and unauthorized USB attachments."
+            "- **TI-04 Outbound C2 & Rogue Listening Ports**: Flag unexpected outbound C2 sockets or newly exposed rogue listening ports.\n"
+            "- **TI-05 Auth Spikes & USB Peripheral Deltas**: Flag auth failure bursts and unauthorized USB attachments.\n"
+            "- **TI-06 Reverse Shells, Preload Rootkits & Core Tampering**: Flag `/dev/tcp/`, `nc -e`, `ncat`, `socat`, `pty.spawn`, non-empty `/etc/ld.so.preload`, or core file fingerprint mismatches against Host."
         ),
-        "rule_ids": ["TI-01", "TI-02", "TI-03", "TI-04", "TI-05"],
+        "rule_ids": ["TI-01", "TI-02", "TI-03", "TI-04", "TI-05", "TI-06"],
     },
     "service_health": {
         "id": "service_health",
-        "version": "1.0",
+        "version": "1.1",
         "title": "Core Security Service & Resolver Health",
         "tier1_digest": (
             "[service_health] SH-01:Check ufw,auditd,ollama,freshclam,updater active. "
-            "SH-02:Check DNS resolver integrity. SH-03:Flag version drift or stale ClamAV DB."
+            "SH-02:Check DNS resolver integrity. SH-03:Verify code_tree_fingerprint vs Host (benign if verified update, critical if tampered)."
         ),
         "full_rules": (
             "# Core Security Service & Resolver Health (SH)\n\n"
             "- **SH-01 Critical Daemon Continuity**: Verify ufw, auditd, ollama, clamav-freshclam, fritshield-updater active.\n"
             "- **SH-02 DNS Resolver Integrity**: Verify trusted DNS resolvers (has_resolver=true, suspicious_dns=false).\n"
-            "- **SH-03 Software Version Drift & ClamAV Readiness**: Report software_version and last_clam_status; flag stale ClamAV DB."
+            "- **SH-03 Software Version, Canonical Code Fingerprint & ClamAV Readiness**: Report software_version, code_tree_fingerprint, rollback_status, and last_clam_status; distinguish verified Host updates from unverified core file tampering."
         ),
         "rule_ids": ["SH-01", "SH-02", "SH-03"],
     },
