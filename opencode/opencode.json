@@ -4,8 +4,7 @@
   "small_model": "ollama/gemma4-fast",
   "disabled_providers": [
     "openai",
-    "anthropic",
-    "opencode"
+    "anthropic"
   ],
   "provider": {
     "ollama": {

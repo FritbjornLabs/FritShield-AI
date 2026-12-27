@@ -1,0 +1,51 @@
+name: Security & Core Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  security-and-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install core dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install cryptography pydantic pyyaml psutil
+
+      - name: Syntax check Python modules & shell scripts
+        run: |
+          python3 -m py_compile \
+            sentinel_modules/policy_service.py \
+            sentinel_modules/exec_broker.py \
+            sentinel_modules/release_manifest.py \
+            sentinel_modules/ollama_verify.py \
+            sentinel_modules/cloud_providers.py \
+            sentinel_modules/hive_protocol.py \
+            sentinel_modules/fritnet_host_hive.py \
+            sentinel_modules/fritnet_transport.py \
+            sentinel_modules/fritnet_client_ai.py \
+            fritshield_unity/hud_server.py \
+            updater/suite_updater.py
+          bash -n install.sh install-client.sh scripts/post-install-check.sh scripts/install-unity-hud.sh
+
+      - name: Run P0 & C2 security regression test suite
+        run: |
+          PYTHONPATH=.:tests python3 -m unittest \
+            tests/test_policy_service.py \
+            tests/test_exec_broker.py \
+            tests/test_p0_3_agent_tools_and_systemd.py \
+            tests/test_release_manifest.py \
+            tests/test_c2_envelope_and_nonce.py -v
