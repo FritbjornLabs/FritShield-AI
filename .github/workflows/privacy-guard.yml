@@ -11,34 +11,43 @@ jobs:
   privacy-and-secret-scan:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout full history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Check author/committer emails
+      - name: Check author/committer emails across full history
         run: |
-          BAD="$(git log --format='%h %ae %ce' -n 50 | grep -E -v 'fritbjorn@fritbjornlabs\.com|users\.noreply\.github\.com' || true)"
+          BAD="$(git log --all --format='%h %ae %ce' | grep -E -v 'fritbjorn@fritbjornlabs\.com|users\.noreply\.github\.com' || true)"
           if [ -n "$BAD" ]; then
-            echo "ERROR: Unapproved git author/committer email found:"
+            echo "ERROR: Unapproved git author/committer email found in history:"
             echo "$BAD"
             exit 1
           fi
 
-      - name: Check forbidden sensitive files
+      - name: Check commit messages across full history for personal home paths
         run: |
-          BAD_FILES="$(git ls-files | grep -E '(^|/)\.env($|\.)|\.(pem|key|ed25519|p12|pfx)$' | grep -vE '\.env\.example$' || true)"
+          BAD_MSG="$(git log --all --format='%h %s %b' | grep -E '/(home|Users)/[A-Za-z0-9._-]+' | grep -Ev '/(home|Users)/(user|alice|runner|operator|ubuntu|admin|test|example)([^A-Za-z0-9._-]|$)' || true)"
+          if [ -n "$BAD_MSG" ]; then
+            echo "ERROR: Non-placeholder home path found in commit message:"
+            echo "$BAD_MSG"
+            exit 1
+          fi
+
+      - name: Check forbidden sensitive/runtime files
+        run: |
+          BAD_FILES="$(git ls-files | grep -E '(^|/)\.env($|\.)|\.(pem|key|ed25519|p12|pfx|crt|db|sqlite|sqlite3|bak|log)$' | grep -vE '\.env\.example$' || true)"
           if [ -n "$BAD_FILES" ]; then
-            echo "ERROR: Sensitive file(s) tracked in repository:"
+            echo "ERROR: Sensitive/runtime file(s) tracked in repository:"
             echo "$BAD_FILES"
             exit 1
           fi
 
-      - name: Scan for private keys and non-placeholder home paths
+      - name: Scan for private keys, real API tokens, and non-placeholder home paths
         run: |
-          KEY_HITS="$(git grep -nI -E 'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY' -- ':!.github/workflows/privacy-guard.yml' ':!scripts/release.sh' ':!scripts/publish.sh' ':!tests/test_hardening.py' ':!tests/test_security_hardening_r5.py' || true)"
+          KEY_HITS="$(git grep -nI -E 'BEGIN (RSA |OPENSSH |EC |DSA )?[P]RIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|HOST_PASS[W]ORD=[^[:space:]"'"'"']+|TELEGRAM_BOT_[T]OKEN=[0-9]+:[A-Za-z0-9_-]+' -- ':!.github/workflows/privacy-guard.yml' ':!tests/test_hardening.py' ':!tests/test_security_hardening_r5.py' || true)"
           if [ -n "$KEY_HITS" ]; then
-            echo "ERROR: Private key material found:"
+            echo "ERROR: Private key or real token pattern found:"
             echo "$KEY_HITS"
             exit 1
           fi

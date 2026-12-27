@@ -45,6 +45,8 @@ venv/
 .screenshot*.png
 
 # Local workspace / sandbox directories
-.agents/
+.agents/*
+!.agents/rules/
+!.agents/rules/privacy.md
 <LIVE_WEB_FOLDER>/
 sentinel-stack-sandbox/

@@ -337,7 +337,7 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            # Ignores rc=255 'someone' session and retains verified 'alice'
+            # Ignores rc=255 'operator' session and retains verified 'alice'
             self.assertEqual(
                 infer_node_ssh_user(
                     "alice-workstation-01",

@@ -14,3 +14,8 @@
   - Deploy & mirror (resumable): `~/sentinel-stack/scripts/release.sh` (or `--test-only`, `--install-only`, `--mirror-only`)
   - 3-way multi-repo parity (Local == Bare Mirror == `fritbjornlabs.com` == GitHub): `~/scripts/sync-all-repos.py --status` / `--sync`
   - Never consider a Sentinel Stack code change complete until `sync-status.sh` reports `ALL IN SYNC`.
+
+## Privacy & Public Repo Hygiene
+- Never commit personal IPs, WAN IPs, LAN subnets, internal hostnames, personal usernames, `/home/<user>` paths, or unapproved emails into code, comments, tests, fixtures, docs, examples, or commit messages.
+- Use only RFC 5737 documentation addresses (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) and generic placeholders (`node-01`, `workstation-01`, `alice`, `/home/user`).
+- Use only `fritbjorn@fritbjornlabs.com` as git author/committer email.
