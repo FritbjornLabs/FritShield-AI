@@ -31,6 +31,9 @@ jobs:
             sentinel_modules/policy_service.py \
             sentinel_modules/exec_broker.py \
             sentinel_modules/release_manifest.py \
+            sentinel_modules/ledger_anchor.py \
+            sentinel_modules/egress_broker.py \
+            sentinel_modules/fleet_rbac.py \
             sentinel_modules/ollama_verify.py \
             sentinel_modules/cloud_providers.py \
             sentinel_modules/hive_protocol.py \
@@ -41,11 +44,14 @@ jobs:
             updater/suite_updater.py
           bash -n install.sh install-client.sh scripts/post-install-check.sh scripts/install-unity-hud.sh
 
-      - name: Run P0 & C2 security regression test suite
+      - name: Run P0, P1, P2 & C2 security regression test suite
         run: |
-          PYTHONPATH=.:tests pytest -v \
+          PYTHONPATH=.:tests python3 -m pytest -v \
             tests/test_policy_service.py \
             tests/test_exec_broker.py \
             tests/test_p0_3_agent_tools_and_systemd.py \
             tests/test_release_manifest.py \
+            tests/test_p1_1_policy_runtime_wiring.py \
+            tests/test_ledger_anchor_and_contracts.py \
+            tests/test_p2_1_egress_and_rbac.py \
             tests/test_c2_envelope_and_nonce.py
