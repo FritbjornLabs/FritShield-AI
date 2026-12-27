@@ -1,6 +1,6 @@
 // FritShield MobileMan service worker — cache-first app shell for /app/*, never touches the internet.
 // Bump VERSION together with version.json on every release so clients detect the new worker.
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const CACHE_PREFIX = 'mobileman-app-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const ASSETS = [

@@ -1435,6 +1435,82 @@
       const items = (state.audit_recent || []).slice(0, 6);
       return `<div>${items.map((e) => `<div class="audit-row"><span>#${esc(e.seq)} <strong>${esc(e.event_type)}</strong></span><code class="muted">${esc(String(e.entry_hash || "").slice(0, 12))}</code></div>`).join("") || '<div class="muted">No audit events yet.</div>'}</div>`;
     }
+    if (w.type === "mobileman_reach") {
+      if (!isHost) return '<div class="muted">MobileMan WAN Reach &amp; Phone Registration is Host-only and never exposed on Node packages.</div>';
+      return `
+        <div class="mobileman-reach-widget" data-mobileman-reach-root>
+          <div class="grid-2" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px;">
+            <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:rgba(15,23,42,0.45);">
+              <div class="node-row" style="margin-bottom:8px;">
+                <strong>1. Relay &amp; Reach Policy</strong>
+                <span class="pill pill-primary" data-mm-reach-badge>Loading…</span>
+              </div>
+              <div class="muted" style="font-size:12px;margin-bottom:8px;">
+                Host Ed25519 Fingerprint: <code data-mm-host-fp>—</code>
+              </div>
+              <div style="display:flex;gap:6px;margin-bottom:10px;align-items:center;">
+                <input type="text" readonly data-mm-host-pubkey class="compact-input" style="flex:1;font-family:monospace;font-size:11px;" placeholder="Host Ed25519 Public Key (Base64)">
+                <button type="button" class="btn btn-ghost btn-xs" data-mm-copy-pubkey>Copy Key</button>
+              </div>
+              <form data-mm-config-form style="display:flex;flex-direction:column;gap:8px;">
+                <label class="muted" style="font-size:11px;">Reach Mode
+                  <select name="reach_mode" class="compact-select" style="width:100%;margin-top:3px;">
+                    <option value="lan_only">LAN Only (Home Wi-Fi direct :8791)</option>
+                    <option value="lan_and_wan_readonly">LAN + WAN Read-Only (Single-Tenant HTTPS Relay)</option>
+                  </select>
+                </label>
+                <label class="muted" style="font-size:11px;">Single-Tenant VPS Relay URL (HTTPS)
+                  <input type="url" name="relay_url" class="compact-input" style="width:100%;margin-top:3px;" placeholder="https://relay.example.com">
+                </label>
+                <label class="muted" style="font-size:11px;">Relay VAPID Public Key (Optional — generic wake-up push)
+                  <input type="text" name="vapid_public_key" class="compact-input" style="width:100%;margin-top:3px;" placeholder="VAPID public key">
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                  <button type="submit" class="btn btn-emerald btn-sm">Save Reach Config</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}'>Generate LAN Pair QR</button>
+                </div>
+              </form>
+              <div class="muted" data-mm-config-msg style="font-size:11px;margin-top:6px;"></div>
+            </div>
+
+            <div style="border:1px solid var(--border);border-radius:10px;padding:12px;background:rgba(15,23,42,0.45);">
+              <div class="node-row" style="margin-bottom:8px;">
+                <strong>2. Register Phone for WAN Read-Only</strong>
+                <span class="pill pill-emerald">zone=wan</span>
+              </div>
+              <p class="muted" style="font-size:12px;margin:0 0 8px 0;">Issues a per-phone HMAC credential (saved 0600 on Host) and generates a scannable MobileMan WAN setup QR.</p>
+              <form data-mm-register-form style="display:flex;flex-direction:column;gap:8px;">
+                <input type="text" name="device_id" class="compact-input" placeholder="Device ID (e.g. phone-01)" required pattern="[A-Za-z0-9._-]{1,64}">
+                <input type="text" name="label" class="compact-input" placeholder="Friendly Label (e.g. Primary Phone)">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+                  <input type="checkbox" name="include_key_in_qr" checked>
+                  <span>Include one-time Device HMAC Key in QR fragment (1-scan phone setup)</span>
+                </label>
+                <button type="submit" class="btn btn-primary btn-sm">Register Phone &amp; Generate WAN QR</button>
+              </form>
+              <div data-mm-qr-box class="hidden" style="margin-top:10px;padding:10px;border:1px solid rgba(34,211,238,0.35);border-radius:8px;background:rgba(2,6,23,0.7);">
+                <div style="font-size:12px;font-weight:600;color:#67e8f9;margin-bottom:6px;">Scan with Phone Camera or Copy One-Time Key</div>
+                <div data-mm-qr-svg style="background:#fff;padding:10px;border-radius:8px;display:inline-block;max-width:200px;"></div>
+                <div style="margin-top:8px;font-size:11px;">
+                  <div class="muted">One-Time Device HMAC Key (shown once only):</div>
+                  <div style="display:flex;gap:6px;margin-top:3px;">
+                    <input type="text" readonly data-mm-issued-key class="compact-input" style="flex:1;font-family:monospace;font-size:11px;">
+                    <button type="button" class="btn btn-ghost btn-xs" data-mm-copy-issued>Copy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:12px;border:1px solid var(--border);border-radius:10px;padding:12px;background:rgba(15,23,42,0.45);">
+            <div class="node-row" style="margin-bottom:8px;">
+              <strong>3. Registered MobileMan WAN Devices</strong>
+              <button type="button" class="btn btn-ghost btn-xs" data-mm-reload>Refresh</button>
+            </div>
+            <div data-mm-devices-list class="muted" style="font-size:12px;">Loading registered WAN devices…</div>
+          </div>
+        </div>`;
+    }
     return '<div class="muted">Live widget ready.</div>';
   }
 
@@ -1529,6 +1605,7 @@
 
     // Bind GenUI v2 interactive events
     bindFileDropCards(grid);
+    bindMobileManReachWidgets(grid);
     grid.querySelectorAll("[data-gen-action]").forEach((btn) => {
       btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
     });
@@ -1690,6 +1767,118 @@
       const params = { node_id: nid, ttl_minutes: 15, reason: `C2 Console pop-up BashCraft tunnel to ${nid}` };
       if (nodeObj?.peer_ip) params.host_target = nodeObj.peer_ip;
       runSkill("bashcraft_remote_terminal", params);
+    });
+  }
+
+  function bindMobileManReachWidgets(root) {
+    root.querySelectorAll("[data-mobileman-reach-root]").forEach((box) => {
+      const badge = box.querySelector("[data-mm-reach-badge]");
+      const fpEl = box.querySelector("[data-mm-host-fp]");
+      const pubEl = box.querySelector("[data-mm-host-pubkey]");
+      const cfgForm = box.querySelector("[data-mm-config-form]");
+      const cfgMsg = box.querySelector("[data-mm-config-msg]");
+      const regForm = box.querySelector("[data-mm-register-form]");
+      const qrBox = box.querySelector("[data-mm-qr-box]");
+      const qrSvg = box.querySelector("[data-mm-qr-svg]");
+      const issuedKeyEl = box.querySelector("[data-mm-issued-key]");
+      const devList = box.querySelector("[data-mm-devices-list]");
+
+      const loadWanState = async () => {
+        try {
+          const st = await apiGet("/api/v1/mobileman/wan");
+          if (fpEl) fpEl.textContent = String(st.host_fingerprint || "—").slice(0, 24);
+          if (pubEl) pubEl.value = st.host_public_key_b64 || "";
+          const cfg = st.config || {};
+          if (badge) {
+            badge.textContent = cfg.reach_mode === "lan_and_wan_readonly" ? "LAN + WAN READ-ONLY" : "LAN ONLY";
+            badge.className = `pill ${cfg.reach_mode === "lan_and_wan_readonly" ? "pill-emerald" : "pill-muted"}`;
+          }
+          if (cfgForm) {
+            cfgForm.querySelector('[name="reach_mode"]').value = cfg.reach_mode || "lan_only";
+            cfgForm.querySelector('[name="relay_url"]').value = cfg.relay_url || "";
+            cfgForm.querySelector('[name="vapid_public_key"]').value = cfg.vapid_public_key || "";
+          }
+          const devs = Array.isArray(st.devices) ? st.devices : [];
+          if (devList) {
+            if (!devs.length) {
+              devList.innerHTML = '<div class="muted">No phones registered for WAN Read-Only yet.</div>';
+            } else {
+              devList.innerHTML = devs
+                .map(
+                  (d) => `
+                  <div class="node-row" style="padding:6px 0;border-bottom:1px solid var(--border);">
+                    <div>
+                      <code>${esc(d.device_id)}</code> <span class="muted">(${esc(d.label)})</span>
+                      <div class="muted" style="font-size:11px;">zone=${esc(d.zone)} · caps: ${esc((d.capabilities || []).join(", "))}</div>
+                    </div>
+                    <button type="button" class="btn btn-danger btn-xs" data-mm-revoke="${esc(d.device_id)}">Revoke</button>
+                  </div>`
+                )
+                .join("");
+              devList.querySelectorAll("[data-mm-revoke]").forEach((btn) => {
+                btn.addEventListener("click", async () => {
+                  const did = btn.dataset.mmRevoke;
+                  try {
+                    await apiMutate("POST", "/api/v1/mobileman/wan/devices/revoke", { device_id: did });
+                    await loadWanState();
+                  } catch (err) {
+                    if (cfgMsg) cfgMsg.textContent = `Revoke failed: ${err.message || err}`;
+                  }
+                });
+              });
+            }
+          }
+        } catch (err) {
+          if (devList) devList.textContent = `Failed to load WAN state: ${err.message || err}`;
+        }
+      };
+
+      box.querySelector("[data-mm-copy-pubkey]")?.addEventListener("click", () => {
+        if (pubEl && pubEl.value) navigator.clipboard?.writeText(pubEl.value).catch(() => {});
+      });
+      box.querySelector("[data-mm-copy-issued]")?.addEventListener("click", () => {
+        if (issuedKeyEl && issuedKeyEl.value) navigator.clipboard?.writeText(issuedKeyEl.value).catch(() => {});
+      });
+      box.querySelector("[data-mm-reload]")?.addEventListener("click", loadWanState);
+
+      cfgForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(cfgForm);
+        const reachMode = String(fd.get("reach_mode") || "lan_only");
+        try {
+          await apiMutate("POST", "/api/v1/mobileman/wan/config", {
+            reach_mode: reachMode,
+            relay_url: String(fd.get("relay_url") || "").trim(),
+            vapid_public_key: String(fd.get("vapid_public_key") || "").trim(),
+            enabled: reachMode === "lan_and_wan_readonly",
+          });
+          if (cfgMsg) cfgMsg.textContent = "Reach configuration saved (0600 on Host).";
+          await loadWanState();
+        } catch (err) {
+          if (cfgMsg) cfgMsg.textContent = `Error: ${err.message || err}`;
+        }
+      });
+
+      regForm?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(regForm);
+        const includeKey = !!regForm.querySelector('[name="include_key_in_qr"]')?.checked;
+        try {
+          const res = await apiMutate("POST", "/api/v1/mobileman/wan/devices/register", {
+            device_id: String(fd.get("device_id") || "").trim(),
+            label: String(fd.get("label") || "").trim(),
+            include_key_in_qr: includeKey,
+          });
+          if (qrSvg) qrSvg.innerHTML = res.qr_svg || '<div class="muted">QR unavailable</div>';
+          if (issuedKeyEl) issuedKeyEl.value = res.device_hmac_key || "";
+          qrBox?.classList.remove("hidden");
+          await loadWanState();
+        } catch (err) {
+          if (cfgMsg) cfgMsg.textContent = `Register failed: ${err.message || err}`;
+        }
+      });
+
+      loadWanState();
     });
   }
 

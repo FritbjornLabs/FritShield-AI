@@ -161,6 +161,10 @@ class UnityRuntime:
                 str(self.state_dir / "safe_mode.lock") if self.sandbox_mode else DEFAULT_SAFE_MODE_LOCK
             ),
         )
+        from sentinel_modules.wan_manager import MobileManWanManager
+        self.wan_manager = MobileManWanManager(
+            state_dir=(self.state_dir / "wan") if self.sandbox_mode else None
+        )
         self.audit = UnityAuditLedger(self.state_dir / "unity_audit.jsonl")
         self.cloud_keys = CloudKeyStore(self.state_dir / "cloud_gemini.key")
         self.workspaces = WorkspaceStore(self.state_dir / "saved_workspaces.json")
@@ -693,6 +697,20 @@ def create_unity_server(
                     },
                 )
                 return
+            if path == "/api/v1/mobileman/wan":
+                if rt.executor.role != "host":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host-only capability"})
+                    return
+                st = rt.wan_manager.get_state()
+                try:
+                    from sentinel_modules.mobile_tls import detect_lan_ipv4s
+                    lan_ips = detect_lan_ipv4s()
+                    lan_ip = lan_ips[0] if lan_ips else "192.0.2.10"
+                except Exception:
+                    lan_ip = "192.0.2.10"
+                st["lan_app_base_url"] = f"https://{lan_ip}:8791"
+                self._send_json(HTTPStatus.OK, st)
+                return
             if path == "/api/v1/telemetry":
                 self._send_json(
                     HTTPStatus.OK,
@@ -1083,6 +1101,58 @@ def create_unity_server(
                     )
                     rt.audit.append("bashcraft_remote_revoked", {"session_id": lease.session_id, "node_id": lease.node_id})
                     self._send_json(HTTPStatus.OK, {"ok": True, "session": lease.to_dict()})
+                    return
+
+                if path == "/api/v1/mobileman/wan/config":
+                    if rt.executor.role != "host":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host-only capability"})
+                        return
+                    cfg = rt.wan_manager.update_config(
+                        relay_url=body.get("relay_url") if "relay_url" in body else None,
+                        vapid_public_key=body.get("vapid_public_key") if "vapid_public_key" in body else None,
+                        reach_mode=body.get("reach_mode") if "reach_mode" in body else None,
+                        enabled=body.get("enabled") if "enabled" in body else None,
+                    )
+                    rt.audit.append(
+                        "mobileman_wan_config_updated",
+                        {"reach_mode": cfg["reach_mode"], "enabled": cfg["enabled"], "has_relay": bool(cfg["relay_url"])},
+                    )
+                    self._send_json(HTTPStatus.OK, {"ok": True, "config": cfg})
+                    return
+
+                if path == "/api/v1/mobileman/wan/devices/register":
+                    if rt.executor.role != "host":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host-only capability"})
+                        return
+                    try:
+                        from sentinel_modules.mobile_tls import detect_lan_ipv4s
+                        lan_ips = detect_lan_ipv4s()
+                        default_app_base = f"https://{lan_ips[0]}:8791" if lan_ips else "https://192.0.2.10:8791"
+                    except Exception:
+                        default_app_base = "https://192.0.2.10:8791"
+                    app_base = str(body.get("app_base_url") or default_app_base).strip()
+                    if not app_base.startswith("https://"):
+                        raise ValueError("app_base_url must start with https://")
+                    reg = rt.wan_manager.register_device(
+                        device_id=str(body.get("device_id") or ""),
+                        label=str(body.get("label") or ""),
+                        include_key_in_qr=bool(body.get("include_key_in_qr", False)),
+                        app_base_url=app_base,
+                    )
+                    rt.audit.append(
+                        "mobileman_wan_device_registered",
+                        {"device_id": reg["device_id"], "label": reg["label"], "zone": reg["zone"]},
+                    )
+                    self._send_json(HTTPStatus.OK, reg)
+                    return
+
+                if path == "/api/v1/mobileman/wan/devices/revoke":
+                    if rt.executor.role != "host":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Host-only capability"})
+                        return
+                    res = rt.wan_manager.revoke_device(str(body.get("device_id") or ""))
+                    rt.audit.append("mobileman_wan_device_revoked", {"device_id": res["device_id"], "revoked": res["revoked"]})
+                    self._send_json(HTTPStatus.OK, res)
                     return
 
                 if path == "/api/v1/genui/preset":
