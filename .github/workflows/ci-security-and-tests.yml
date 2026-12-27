@@ -23,7 +23,7 @@ jobs:
       - name: Install core dependencies
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install cryptography pydantic pyyaml psutil
+          python3 -m pip install cryptography pydantic pyyaml psutil pytest
 
       - name: Syntax check Python modules & shell scripts
         run: |
@@ -43,9 +43,9 @@ jobs:
 
       - name: Run P0 & C2 security regression test suite
         run: |
-          PYTHONPATH=.:tests python3 -m unittest \
+          PYTHONPATH=.:tests pytest -v \
             tests/test_policy_service.py \
             tests/test_exec_broker.py \
             tests/test_p0_3_agent_tools_and_systemd.py \
             tests/test_release_manifest.py \
-            tests/test_c2_envelope_and_nonce.py -v
+            tests/test_c2_envelope_and_nonce.py
