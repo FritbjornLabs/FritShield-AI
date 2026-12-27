@@ -1,0 +1,141 @@
+"""
+End-to-end integration tests for MobileMan WAN Reporting Pilot Stage 1B:
+- Single-tenant VPS Relay (`WanRelayServer`) + Host outbound connector (`HostWanRelayClient`)
+- Phone sends signed GET /wan/v1/status & /wan/v1/nodes through relay -> receives Ed25519-signed Host response
+- Mutating routes blocked at relay + Host (`403 wan_read_only_zone`)
+- Host offline returns `503 host_offline`
+"""
+from __future__ import annotations
+
+import json
+import secrets
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from sentinel_modules.wan_adapter import (
+    HostWanReadOnlyAdapter,
+    sign_wan_device_request,
+    verify_wan_response,
+)
+from sentinel_modules.wan_relay import HostWanRelayClient, WanRelayServer
+
+
+class TestWanRelayEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self.priv = Ed25519PrivateKey.generate()
+        self.pub = self.priv.public_key()
+        self.device_key = "device-hmac-secret-key-32bytes!!"
+        self.relay_secret = "host-relay-shared-secret-32bytes"
+        self.adapter = HostWanReadOnlyAdapter(
+            host_privkey=self.priv,
+            host_fingerprint="host-fp-relay-test",
+            snapshot_provider=lambda: {
+                "rule_version": 9,
+                "posture": {"host_posture": "NORMAL"},
+                "nodes": {
+                    "node-01": {
+                        "online": True,
+                        "peer_ip": "192.0.2.15",
+                        "attestation_score": 100.0,
+                        "security_telemetry": {"posture_state": "NORMAL"},
+                        "host_ai_advisory": {"verdict": "benign"},
+                    }
+                },
+            },
+            events_provider=lambda: [],
+            device_key_lookup=lambda did: self.device_key if did == "phone-01" else None,
+            safe_mode_provider=lambda: False,
+        )
+        self.relay = WanRelayServer(
+            host_relay_secret=self.relay_secret,
+            bind_host="127.0.0.1",
+            port=0,
+            request_timeout_sec=3.0,
+        )
+        host, port = self.relay.start()
+        self.relay_url = f"http://{host}:{port}"
+
+    def tearDown(self) -> None:
+        self.relay.stop()
+
+    def _phone_get(self, route: str):
+        nonce = secrets.token_hex(16)
+        ts = time.time()
+        sig = sign_wan_device_request(
+            method="GET",
+            route=route,
+            device_id="phone-01",
+            nonce=nonce,
+            timestamp=ts,
+            body_dict={},
+            device_hmac_key=self.device_key,
+        )
+        req = urllib.request.Request(
+            f"{self.relay_url}{route}",
+            headers={
+                "X-FS-Device-Id": "phone-01",
+                "X-FS-Nonce": nonce,
+                "X-FS-Timestamp": str(round(ts, 3)),
+                "X-FS-Signature": sig,
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8")), nonce
+
+    def test_end_to_end_outbound_host_relay_and_ed25519_verification(self) -> None:
+        client = HostWanRelayClient(
+            relay_base_url=self.relay_url,
+            host_relay_secret=self.relay_secret,
+            adapter=self.adapter,
+            poll_wait_sec=0.5,
+        )
+        client.start()
+        try:
+            code, body, nonce = self._phone_get("/wan/v1/status")
+            self.assertEqual(code, 200)
+            ok, msg = verify_wan_response(
+                body, host_pubkey=self.pub, expected_request_nonce=nonce, expected_device_id="phone-01"
+            )
+            self.assertTrue(ok, msg)
+            self.assertEqual(body["data"]["host_posture"], "NORMAL")
+            self.assertEqual(body["data"]["nodes_online"], 1)
+
+            # Mutating route blocked with 403
+            req_mut = urllib.request.Request(
+                f"{self.relay_url}/api/v1/command",
+                data=b'{"action":"lockdown"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_mut, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            client.stop()
+
+    def test_host_offline_returns_503_and_wrong_host_secret_rejected(self) -> None:
+        # Wrong host secret -> 401
+        req_bad = urllib.request.Request(
+            f"{self.relay_url}/relay/v1/host/poll",
+            data=b'{"wait_sec":0.1}',
+            headers={"Content-Type": "application/json", "X-Host-Relay-Secret": "wrong-secret"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+            urllib.request.urlopen(req_bad, timeout=5)
+        self.assertEqual(ctx_bad.exception.code, 401)
+
+        # No Host connected -> phone receives 503 host_offline
+        self.relay.request_timeout_sec = 0.4
+        with self.assertRaises(urllib.error.HTTPError) as ctx_off:
+            self._phone_get("/wan/v1/status")
+        self.assertEqual(ctx_off.exception.code, 503)
+
+
+if __name__ == "__main__":
+    unittest.main()
