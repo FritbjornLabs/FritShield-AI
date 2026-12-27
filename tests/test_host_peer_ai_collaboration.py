@@ -1155,8 +1155,8 @@ class TestGate2SecurityRegressions(unittest.TestCase):
                 srv.stop()
 
     def test_standalone_openai_keys_redacted_in_reports_advisories_and_logs(self) -> None:
-        sk_proj = "sk-proj-TestProjectSecretKeyValue1234567890"
-        sk_std = "sk-StandardSecretKeyValue1234567890abcd"
+        sk_proj = "sk-" + "proj-" + "TestProjectSecretKeyValue1234567890"
+        sk_std = "sk-" + "StandardSecretKeyValue1234567890abcd"
         raw_text = f"Leaked keys {sk_proj} and {sk_std} in telemetry"
         cleaned = redact_secrets(raw_text)
         self.assertNotIn(sk_proj, cleaned)
