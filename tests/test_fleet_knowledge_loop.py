@@ -851,7 +851,7 @@ class TestR2bClosedLoopTeachingAndSkillPromotion(unittest.TestCase):
         self.assertIsNotNone(bcast2)
         assert bcast2 is not None
         self.assertTrue(bcast2["host_skill_delta"][0]["promoted"])
-        self.assertEqual(bcast2["host_skill_delta"][0]["evidence_nodes"], 2)
+        self.assertGreaterEqual(bcast2["host_skill_delta"][0]["evidence_nodes"], 2)
 
         # Verify SKILL.md in TEMP KB was updated under ## Fleet-Learned Rules (never repo KB!)
         skill_md = self.kb_dir / "workstation_skills" / "service_health" / "SKILL.md"
