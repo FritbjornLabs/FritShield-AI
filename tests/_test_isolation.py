@@ -46,6 +46,11 @@ os.environ["TMPDIR"] = PRIVATE_TMP
 TEST_GAPS_FILE = os.path.join(PRIVATE_TMP, "knowledge_gaps.jsonl")
 os.environ["SENTINEL_KNOWLEDGE_GAPS_FILE"] = TEST_GAPS_FILE
 
+# Isolate temp git repos created by unit tests from the operator's global git hooks.
+os.environ.setdefault("GIT_CONFIG_COUNT", "1")
+os.environ.setdefault("GIT_CONFIG_KEY_0", "core.hooksPath")
+os.environ.setdefault("GIT_CONFIG_VALUE_0", "/dev/null")
+
 # Stand-ins for the EDR-watched temp roots, used by staging-path allowlist tests.
 FAKE_TMP = os.path.join(PRIVATE_TMP, "tmp")
 FAKE_VAR_TMP = os.path.join(PRIVATE_TMP, "var_tmp")

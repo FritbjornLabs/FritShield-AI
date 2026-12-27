@@ -102,7 +102,8 @@ class TestBashCraftExtendedTacticalAutonomy(unittest.TestCase):
         self.assertEqual(unconfirmed_cont["status"], "operator_queued")
         self.assertEqual(unconfirmed_cont["normalized_posture"], "ELEVATED")
 
-        # 4. Confirmed critical exploit (Extended Tactical Autonomy) self-approves CONTAINMENT & QUARANTINE_NODE
+        # 4. R5 hardening: CONTAINMENT & QUARANTINE_NODE always require explicit operator approval
+        # (keeping safe interim ELEVATED posture) rather than single-node auto-approval
         self.assertTrue(has_confirmed_critical_exploit(event_types=["fileless_memfd_exec"], severity="critical"))
         crit_cont = evaluate_host_self_approval(
             requested_defense_action="ENFORCE_POSTURE",
@@ -110,17 +111,17 @@ class TestBashCraftExtendedTacticalAutonomy(unittest.TestCase):
             severity="critical",
             confirmed_critical_exploit=True,
         )
-        self.assertTrue(crit_cont["approved"])
-        self.assertEqual(crit_cont["authority_tier"], "host_ai_tactical")
-        self.assertEqual(crit_cont["normalized_posture"], "CONTAINMENT")
+        self.assertFalse(crit_cont["approved"])
+        self.assertEqual(crit_cont["authority_tier"], "operator_only")
+        self.assertEqual(crit_cont["normalized_posture"], "ELEVATED")
 
         crit_quar = evaluate_host_self_approval(
             requested_defense_action="QUARANTINE_NODE",
             severity="critical",
             confirmed_critical_exploit=True,
         )
-        self.assertTrue(crit_quar["approved"])
-        self.assertEqual(crit_quar["normalized_c2_action"], "QUARANTINE_NODE")
+        self.assertFalse(crit_quar["approved"])
+        self.assertEqual(crit_quar["authority_tier"], "operator_only")
 
         # 5. Strictly operator-only items NEVER self-approve even on critical exploit
         for op_only in ("suite_rollback", "revoke_node", "bashcraft_remote_terminal", "ROTATE_NODE_KEYS"):
@@ -325,9 +326,9 @@ class TestSelfAwareSniperDialogueAndReceipts(unittest.TestCase):
 
                 self.assertTrue(res4["sniper_comm_sent"])
                 self.assertTrue(res4["sniper_receipt_verified"])
-                self.assertEqual(res4["sniper_receipt"]["status"], "auto_approved")
-                self.assertEqual(res4["sniper_receipt"]["authority_tier"], "host_ai_tactical")
-                self.assertEqual(client.current_posture(), "CONTAINMENT")
+                self.assertEqual(res4["sniper_receipt"]["status"], "operator_queued")
+                self.assertEqual(res4["sniper_receipt"]["authority_tier"], "operator_only")
+                self.assertEqual(client.current_posture(), "ELEVATED")
             finally:
                 srv.stop()
 

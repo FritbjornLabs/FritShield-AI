@@ -160,7 +160,7 @@ class TestUnityMonorepo(unittest.TestCase):
         t.start()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", "/api/v1/telemetry", headers={"Host": f"127.0.0.1:{port}"})
+            conn.request("GET", "/api/v1/telemetry", headers={"Host": f"127.0.0.1:{port}", "X-Unity-Token": rt.token})
             resp = conn.getresponse()
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(resp.status, 200)
@@ -806,7 +806,7 @@ class TestUnityMonorepo(unittest.TestCase):
         ut.start()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", u_port, timeout=5)
-            conn.request("GET", "/api/v1/ai/models", headers={"Host": f"127.0.0.1:{u_port}"})
+            conn.request("GET", "/api/v1/ai/models", headers={"Host": f"127.0.0.1:{u_port}", "X-Unity-Token": rt_reloaded.token})
             resp = conn.getresponse()
             mdata = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(resp.status, 200)

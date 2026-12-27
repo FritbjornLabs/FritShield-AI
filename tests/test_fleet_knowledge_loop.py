@@ -319,6 +319,7 @@ class TestHostKnowledgeGapTriggersAndCooldown(unittest.TestCase):
         for bad_outbox, bad_noise in (("not-an-int", "bad-noise"), (True, False)):
             bad_counts_digest = dict(digest)
             bad_counts_digest.pop("signature", None)
+            bad_counts_digest.pop("nonce", None)
             bad_counts_digest["outbox_queued"] = bad_outbox
             bad_counts_digest["noise_filtered_count"] = bad_noise
             signed_bad = sign_hive_payload(bad_counts_digest, self.token)
@@ -784,11 +785,22 @@ class TestR2bClosedLoopTeachingAndSkillPromotion(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertIsNotNone(bcast1)
         assert bcast1 is not None
-        # Broadcast returned from ingest_client_digest MUST be the latest version with host_skill_delta!
-        self.assertIn("host_skill_delta", bcast1)
-        self.assertEqual(len(bcast1["host_skill_delta"]), 1)
-        self.assertEqual(bcast1["host_skill_delta"][0]["evidence_nodes"], 1)
-        self.assertFalse(bcast1["host_skill_delta"][0]["promoted"])
+        # R5 hardening: single-node benign_noise is NOT activated until >=2 nodes corroborate + operator approves
+        self.assertNotIn("host_skill_delta", bcast1)
+        # Corroborate from second node and operator-approve
+        cand_ids = [c["delta_id"] for c in hive._learned_skill_candidates.values()]
+        self.assertEqual(len(cand_ids), 1)
+        hive.register_learned_skill_observation(
+            node_id="ws-loop-02",
+            skill_id="service_health",
+            pattern="vendor-telemetry-sync.service",
+            classification="benign_noise",
+            guidance="Expected idle vendor telemetry sync exit; benign.",
+            confidence=0.92,
+            publish_broadcast=False,
+        )
+        ok_app, _ = hive.approve_learned_skill_rule(cand_ids[0], operator="admin")
+        self.assertTrue(ok_app)
 
         # Subsequent unrelated correlation broadcast (with host_skill_delta=None) must preserve active skill deltas
         bcast_corr = hive.publish_rule_broadcast(
