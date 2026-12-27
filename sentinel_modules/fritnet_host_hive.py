@@ -253,6 +253,7 @@ class FritnetHostHive:
         self.last_sniper_receipts_by_node: Dict[str, Dict[str, Any]] = {}
         self.pending_operator_sniper_requests: Dict[str, Dict[str, Any]] = {}
         self.sniper_chat_sink: Optional[Callable[[str, str, str], None]] = None
+        self.on_digest_ingested: Optional[Callable[[str, Dict[str, Any], Optional[Dict[str, Any]]], None]] = None
         self.cloud_escalation_provider: str = (
             os.environ.get("FRITSHIELD_CLOUD_PROVIDER", "auto").strip().lower() or "auto"
         )
@@ -1115,6 +1116,15 @@ class FritnetHostHive:
                     "risk_level": "unknown",
                 },
             )
+
+        digest_cb = getattr(self, "on_digest_ingested", None)
+        if callable(digest_cb):
+            try:
+                with self._state_lock:
+                    adv_ref = self.last_advisories_by_node.get(nid)
+                digest_cb(nid, digest, adv_ref)
+            except Exception:
+                pass
 
         return True, f"Ingested digest from {nid}", broadcast
 
