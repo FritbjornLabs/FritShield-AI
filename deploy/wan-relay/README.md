@@ -23,8 +23,8 @@ sudo cp -r sentinel_modules /opt/fritshield-wan-relay/
 sudo chown -R root:fritshield-relay /opt/fritshield-wan-relay
 sudo chmod -R 0750 /opt/fritshield-wan-relay
 
-# Create 0600 environment file
-sudo cp deploy/wan-relay/wan-relay.env.example /etc/fritshield-wan-relay/wan-relay.env
+# Create 0640 environment file
+sudo cp deploy/wan-relay/wan-relay.config.example /etc/fritshield-wan-relay/wan-relay.env
 sudo chown root:fritshield-relay /etc/fritshield-wan-relay/wan-relay.env
 sudo chmod 0640 /etc/fritshield-wan-relay/wan-relay.env
 # Edit WAN_RELAY_HOST_SECRET (use: python3 -c "import secrets; print(secrets.token_urlsafe(32))")
