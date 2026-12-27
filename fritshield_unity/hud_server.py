@@ -150,6 +150,17 @@ class UnityRuntime:
         )
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.token = secrets.token_hex(32)
+        from sentinel_modules.policy_service import (
+            DEFAULT_SAFE_MODE_LOCK,
+            PolicyApprovalService,
+        )
+        self.policy_service = PolicyApprovalService(
+            str(self.state_dir / "policy_decisions.db"),
+            profile="recommend_only",
+            safe_mode_lock_path=(
+                str(self.state_dir / "safe_mode.lock") if self.sandbox_mode else DEFAULT_SAFE_MODE_LOCK
+            ),
+        )
         self.audit = UnityAuditLedger(self.state_dir / "unity_audit.jsonl")
         self.cloud_keys = CloudKeyStore(self.state_dir / "cloud_gemini.key")
         self.workspaces = WorkspaceStore(self.state_dir / "saved_workspaces.json")
@@ -670,6 +681,18 @@ def create_unity_server(
             if path == "/api/v1/state":
                 self._send_json(HTTPStatus.OK, rt.get_state())
                 return
+            if path == "/api/v1/policy/status":
+                from sentinel_modules.policy_service import is_safe_mode_active
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "profile": rt.policy_service.profile,
+                        "safe_mode": is_safe_mode_active(rt.policy_service.safe_mode_lock_path),
+                        "pending_approvals": rt.policy_service.list_pending(),
+                    },
+                )
+                return
             if path == "/api/v1/telemetry":
                 self._send_json(
                     HTTPStatus.OK,
@@ -1087,6 +1110,53 @@ def create_unity_server(
                 if path == "/api/v1/sandbox/role":
                     state = rt.set_role(str(body.get("role") or ""))
                     self._send_json(HTTPStatus.OK, {"ok": True, "state": state})
+                    return
+
+                if path == "/api/v1/policy/safe_mode":
+                    from sentinel_modules.policy_service import disable_safe_mode, enable_safe_mode, is_safe_mode_active
+                    enabled = bool(body.get("enabled", True))
+                    reason = str(body.get("reason") or "hud_operator_toggle")[:200]
+                    if enabled:
+                        enable_safe_mode(reason, actor="hud_operator", lock_path=rt.policy_service.safe_mode_lock_path)
+                    else:
+                        disable_safe_mode(rt.policy_service.safe_mode_lock_path)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "safe_mode": is_safe_mode_active(rt.policy_service.safe_mode_lock_path),
+                            "profile": rt.policy_service.profile,
+                        },
+                    )
+                    return
+
+                if path == "/api/v1/policy/profile":
+                    new_prof = str(body.get("profile") or "").strip()
+                    rt.policy_service.set_profile(new_prof, actor="hud_operator")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "profile": rt.policy_service.profile})
+                    return
+
+                if path == "/api/v1/policy/approve":
+                    aid = str(body.get("approval_id") or "").strip()
+                    ok_a, msg_a, dec_a = rt.policy_service.approve(
+                        aid, approver="hud_operator", approver_kind="human"
+                    )
+                    status_code = HTTPStatus.OK if ok_a else HTTPStatus.BAD_REQUEST
+                    self._send_json(
+                        status_code,
+                        {"ok": ok_a, "message": msg_a, "decision": dec_a.to_dict() if dec_a else None},
+                    )
+                    return
+
+                if path == "/api/v1/policy/revoke":
+                    target_id = str(body.get("approval_id") or body.get("decision_id") or "").strip()
+                    ok_r, msg_r = rt.policy_service.revoke(
+                        target_id,
+                        actor="hud_operator",
+                        reason=str(body.get("reason") or "hud_operator_revoked"),
+                    )
+                    status_code = HTTPStatus.OK if ok_r else HTTPStatus.BAD_REQUEST
+                    self._send_json(status_code, {"ok": ok_r, "message": msg_r})
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
