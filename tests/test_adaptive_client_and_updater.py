@@ -505,7 +505,7 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertTrue(any(locked for locked, _ in locks))
 
         # Returning to LAN with authenticated heartbeat restores NORMAL (never recovers from CONTAINMENT)
-        hb = sm.record_authenticated_heartbeat(host_ip="192.0.2.129")
+        hb = sm.record_authenticated_heartbeat(host_ip="192.168.50.10")
         self.assertEqual(hb["posture"], "NORMAL")
         self.assertEqual(sm.posture, NodePosture.NORMAL)
 
