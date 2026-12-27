@@ -66,6 +66,7 @@ from sentinel_modules.hive_protocol import DEFAULT_NODE_TOKEN_DIR, sanitize_node
 from sentinel_modules.ledger import ForensicLedger
 from sentinel_modules.mobile_gateway import DEFAULT_MOBILE_TLS_PORT, MobileGateway
 from sentinel_modules.mobile_tls import DEFAULT_TLS_DIR, LocalTLSAuthority
+from sentinel_modules.wan_relay import start_host_wan_relay_if_configured
 from sentinel_modules.nftables_containment import (
     DEFAULT_SSH_PORT,
     NftablesContainmentManager,
@@ -513,6 +514,7 @@ def main() -> int:
                 tls_port_arg = None
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port, gateway=gw, tls_port=tls_port_arg, ssl_context=ssl_ctx)
         host, port = srv.start()
+        wan_client = start_host_wan_relay_if_configured(hive)
         hive.export_hud_snapshot()
         print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})", flush=True)
         if srv.tls_address is not None and gw is not None and gw.tls is not None:
@@ -572,6 +574,8 @@ def main() -> int:
                 hive.schedule_idle_clam_scans(now=now)
                 hive.export_hud_snapshot()
             time.sleep(0.5)
+        if wan_client is not None:
+            wan_client.stop()
         srv.stop()
         return 0
 

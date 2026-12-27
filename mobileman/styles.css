@@ -115,7 +115,7 @@ p.muted { margin: 0 0 0.7rem; }
 .needs-pair { margin-bottom: 0.9rem; }
 
 label { display: block; font-size: 0.7rem; font-family: var(--mono); color: var(--muted); text-transform: uppercase; margin: 0.7rem 0 0.28rem; }
-input[type="text"], input[type="time"], select {
+input[type="text"], input[type="time"], input[type="url"], input[type="password"], select {
   width: 100%; background: #020617; border: 1px solid #334155; border-radius: 8px;
   padding: 0.6rem 0.72rem; color: var(--text); font-family: var(--mono);
   font-size: 16px; /* prevents iOS zoom on focus */

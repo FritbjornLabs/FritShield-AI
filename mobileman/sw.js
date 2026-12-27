@@ -1,6 +1,6 @@
 // FritShield MobileMan service worker — cache-first app shell for /app/*, never touches the internet.
 // Bump VERSION together with version.json on every release so clients detect the new worker.
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CACHE_PREFIX = 'mobileman-app-';
 const CACHE = `${CACHE_PREFIX}${VERSION}`;
 const ASSETS = [
@@ -10,6 +10,7 @@ const ASSETS = [
   '/app/app.js',
   '/app/api.js',
   '/app/crypto.js',
+  '/app/wan.js',
   '/app/manifest.json',
   '/app/version.json',
   '/app/icons/icon-192.png',
@@ -76,14 +77,33 @@ self.addEventListener('fetch', (event) => {
   })());
 });
 
+self.addEventListener('push', (event) => {
+  // Trust relay only as a wake-up signal: lock-screen-safe generic alert only.
+  let severity = 'high';
+  try {
+    const parsed = event.data ? event.data.json() : {};
+    if (parsed && typeof parsed.severity === 'string') severity = parsed.severity;
+  } catch (_) { /* ignore malformed push */ }
+  event.waitUntil(
+    self.registration.showNotification('FritShield Alert', {
+      body: `New ${severity.toUpperCase()} security alert. Open MobileMan WAN tab for Host-signed details.`,
+      icon: '/app/icons/icon-192.png',
+      tag: 'fritshield-wan-wakeup',
+      renotify: true,
+      data: { url: '/app/#wan', tab: 'wan' },
+    }),
+  );
+});
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const target = (event.notification.data && event.notification.data.url) || '/app/#alerts';
+  const tab = (event.notification.data && event.notification.data.tab) || 'alerts';
+  const target = (event.notification.data && event.notification.data.url) || `/app/#${tab}`;
   event.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const c of all) {
       if (new URL(c.url).pathname.startsWith('/app/')) {
-        c.postMessage({ type: 'open-tab', tab: 'alerts' });
+        c.postMessage({ type: 'open-tab', tab });
         return c.focus();
       }
     }

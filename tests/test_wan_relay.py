@@ -205,6 +205,57 @@ class TestWanRelayEndToEnd(unittest.TestCase):
         finally:
             client.stop()
 
+    def test_cors_preflight_allowed_only_on_wan_routes(self):
+        cors_relay = WanRelayServer(
+            host_relay_secret=self.relay_secret,
+            bind_host="127.0.0.1",
+            port=0,
+            cors_allowed_origin="https://relay.example.com",
+        )
+        h, p = cors_relay.start()
+        try:
+            req_ok = urllib.request.Request(f"http://{h}:{p}/wan/v1/status", method="OPTIONS")
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                self.assertEqual(resp.status, 204)
+                self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "https://relay.example.com")
+
+            req_host = urllib.request.Request(f"http://{h}:{p}/relay/v1/host/poll", method="OPTIONS")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_host, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            cors_relay.stop()
+
+    def test_host_wan_relay_opt_in_and_deploy_kit_assets(self):
+        import os
+        from pathlib import Path
+        from unittest import mock
+        from sentinel_modules.wan_relay import start_host_wan_relay_if_configured
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(start_host_wan_relay_if_configured(object()))
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FRITSHIELD_WAN_RELAY_URL": "http://insecure.example.com",
+                "FRITSHIELD_WAN_HOST_SECRET": "a" * 24,
+            },
+            clear=True,
+        ):
+            self.assertIsNone(start_host_wan_relay_if_configured(object()))
+
+        repo = Path(__file__).resolve().parent.parent
+        unit_text = (repo / "deploy" / "wan-relay" / "fritshield-wan-relay.service").read_text(encoding="utf-8")
+        for directive in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "CapabilityBoundingSet="):
+            self.assertIn(directive, unit_text)
+
+        html = (repo / "mobileman" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="panel-wan"', html)
+        self.assertIn('id="banner-offlan"', html)
+        self.assertIn("connect-src 'self' https:", html)
+        self.assertTrue((repo / "mobileman" / "wan.js").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

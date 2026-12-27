@@ -42,23 +42,41 @@ async function readJson(resp) {
   try { return JSON.parse(text); } catch (_) { return { ok: false, error: 'invalid_json', raw: text.slice(0, 200) }; }
 }
 
+const DEFAULT_TIMEOUT_MS = 5000;
+
+function fetchWithGuard(path, init = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  if (init.signal) return fetch(path, init);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(path, { ...init, signal: ctrl.signal })
+    .catch((err) => {
+      if (err && err.name === 'AbortError') {
+        const te = new Error('Host unreachable (off LAN or timeout).');
+        te.name = 'TimeoutError';
+        throw te;
+      }
+      throw err;
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 // ---------- public endpoints ----------
 export async function publicGet(path, opts = {}) {
-  const resp = await fetch(path, { cache: 'no-store', credentials: 'same-origin', signal: opts.signal });
+  const resp = await fetchWithGuard(path, { cache: 'no-store', credentials: 'same-origin', signal: opts.signal }, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
   const data = await readJson(resp);
   if (!resp.ok) throw new ApiError(resp.status, data);
   return data;
 }
 
 export async function publicPost(path, body, opts = {}) {
-  const resp = await fetch(path, {
+  const resp = await fetchWithGuard(path, {
     method: 'POST',
     cache: 'no-store',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: opts.signal,
-  });
+  }, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
   const data = await readJson(resp);
   if (!resp.ok || data.ok === false) throw new ApiError(resp.status, data);
   return data;
@@ -85,7 +103,7 @@ export async function signedFetch(method, path, bodyObj, opts = {}) {
     Accept: opts.accept || 'application/json',
   };
   if (body) headers['Content-Type'] = 'application/json';
-  return fetch(path, {
+  return fetchWithGuard(path, {
     method,
     headers,
     body: body || undefined,
@@ -93,7 +111,7 @@ export async function signedFetch(method, path, bodyObj, opts = {}) {
     credentials: 'same-origin',
     signal: opts.signal,
     keepalive: !!opts.keepalive,
-  });
+  }, opts.timeoutMs || DEFAULT_TIMEOUT_MS);
 }
 
 // JSON helper with one automatic retry on stale_timestamp / replay. Returns {status, data}.
