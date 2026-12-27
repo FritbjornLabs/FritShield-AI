@@ -419,7 +419,14 @@ class MobileGateway:
         hive.on_mobile_revoked = self._on_mobile_revoked
         hive.mobile_devices_provider = self._mobile_registered_nodes
         hive.sniper_chat_sink = self._on_sniper_dialogue
+        hive.on_digest_ingested = self._on_node_digest_ingested
         self._last_proactive_chat: float = 0.0
+        self._digest_lock = threading.Lock()
+        self._digest_count_since_last: int = 0
+        self._digest_total_processed: int = 0
+        self._digest_nodes_since_last: Dict[str, Dict[str, Any]] = {}
+        self._last_host_digest_post: float = 0.0
+        self.host_digest_interval_sec: float = 300.0
 
     # ------------------------------------------------------------- wiring
     def _init_local_token(self, path: str, gid: Optional[int]) -> Optional[str]:
@@ -517,11 +524,185 @@ class MobileGateway:
     def _is_chat_trigger_operator(self, trigger: Dict[str, Any]) -> Tuple[bool, str, str]:
         sender = str((trigger or {}).get("from") or "").strip()
         auth = str((trigger or {}).get("auth") or "").strip()
+        if auth == "local-hud-token":
+            return True, sender or "hud@local", "host_hud"
         if sender and auth.startswith("device-sig:"):
             rec = self.devices.load(sender)
             if rec and ROLE_RANK.get(str(rec.get("role") or ""), 0) >= ROLE_RANK["mobile_operator"]:
                 return True, sender, "mobile_operator"
         return False, sender or "chat-viewer", "mobile_viewer"
+
+    def _on_node_digest_ingested(
+        self,
+        node_id: str,
+        digest: Dict[str, Any],
+        advisory: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Tracks ingested node responses and triggers periodic or urgent Host AI Fleet Chat digests."""
+        now = time.time()
+        adv = advisory if isinstance(advisory, dict) else {}
+        verdict = str(adv.get("verdict") or "benign").strip().lower()
+        risk = str(adv.get("risk_level") or "low").strip().lower()
+        score = digest.get("attestation_score")
+        escalated = int(digest.get("escalated_count") or 0)
+        urgent = verdict in ("suspicious", "malicious") or risk in ("high", "critical") or escalated > 0
+
+        should_post = False
+        with self._digest_lock:
+            self._digest_count_since_last += 1
+            self._digest_total_processed += 1
+            self._digest_nodes_since_last[node_id] = {
+                "verdict": verdict,
+                "risk": risk,
+                "score": score,
+                "escalated": escalated,
+                "seen_at": now,
+            }
+            if urgent and (now - self._last_host_digest_post >= 30.0):
+                should_post = True
+            elif (now - self._last_host_digest_post) >= self.host_digest_interval_sec:
+                should_post = True
+
+        if should_post:
+            note = f"Urgent remote anomaly from {node_id} (verdict={verdict}, risk={risk})" if urgent else "Periodic remote log & handshake digest"
+            threading.Thread(
+                target=self._post_host_ai_digest_reaction,
+                kwargs={"room": "fleet", "trigger_note": note, "include_local_ai": urgent},
+                daemon=True,
+                name="host-ai-digest",
+            ).start()
+
+    def _build_host_ai_digest_report(
+        self,
+        *,
+        room: str = "fleet",
+        trigger_note: str = "",
+        include_local_ai: bool = False,
+    ) -> str:
+        """Builds a structured Host AI reaction summarizing processed node responses, human-action need, recommendations, and cloud escalation status."""
+        now = time.time()
+        with self._digest_lock:
+            batch_count = self._digest_count_since_last
+            total_count = self._digest_total_processed
+            nodes_batch = dict(self._digest_nodes_since_last)
+            self._digest_count_since_last = 0
+            self._digest_nodes_since_last.clear()
+            self._last_host_digest_post = now
+
+        with self.hive._state_lock:
+            pending_approvals = list(getattr(self.hive, "pending_operator_sniper_requests", {}).values())
+            recent_cloud = list(getattr(self.hive, "cloud_escalations", [])[-5:])
+            recent_tasks = list(getattr(self.hive, "tasks", {}).values())[-10:]
+            all_nodes = dict(self.hive.nodes)
+            advisories = dict(self.hive.last_advisories_by_node)
+
+        if not nodes_batch and all_nodes:
+            for nid, info in all_nodes.items():
+                adv = advisories.get(nid) or {}
+                nodes_batch[nid] = {
+                    "verdict": str(adv.get("verdict") or "benign"),
+                    "risk": str(adv.get("risk_level") or "low"),
+                    "score": info.get("attestation_score"),
+                    "escalated": int(info.get("escalated_count") or 0),
+                }
+
+        node_bits = [
+            f"{nid} ({st.get('verdict', 'benign')}, score={st.get('score', '?')})"
+            for nid, st in sorted(nodes_batch.items())
+        ]
+        failed_tasks = [t for t in recent_tasks if t.get("status") == "failed"]
+        flagged_nodes = [
+            nid for nid, st in nodes_batch.items()
+            if st.get("verdict") in ("suspicious", "malicious") or st.get("risk") in ("high", "critical") or int(st.get("escalated") or 0) > 0
+        ]
+
+        # Recommended actions
+        rec_actions: List[str] = []
+        for nid in flagged_nodes:
+            adv = advisories.get(nid) or {}
+            for act in (adv.get("recommended_tasks") or []):
+                lbl = f"{act} on {nid}"
+                if lbl not in rec_actions:
+                    rec_actions.append(lbl)
+        if pending_approvals:
+            rec_actions.append(f"Review {len(pending_approvals)} pending operator approval(s)")
+        if failed_tasks:
+            rec_actions.append(f"Inspect {len(failed_tasks)} recent failed task(s)")
+
+        # Human response needed?
+        human_reasons: List[str] = []
+        if pending_approvals:
+            human_reasons.append(f"{len(pending_approvals)} pending operator approval(s)")
+        if flagged_nodes:
+            human_reasons.append(f"elevated/suspicious telemetry on {', '.join(flagged_nodes)}")
+        if failed_tasks:
+            human_reasons.append(f"{len(failed_tasks)} failed task(s)")
+        human_line = f"YES ({'; '.join(human_reasons)})" if human_reasons else "NO (all nodes nominal)"
+
+        # Cloud escalation status
+        if recent_cloud:
+            last_c = recent_cloud[-1]
+            c_verdict = (last_c.get("verdict") or {}).get("verdict", "reviewed")
+            c_prov = (last_c.get("verdict") or {}).get("provider", "cloud")
+            cloud_line = f"ALREADY ESCALATED ({len(recent_cloud)} recent; latest={c_verdict} via {c_prov})"
+        elif flagged_nodes:
+            cloud_line = f"RECOMMENDED (escalate {', '.join(flagged_nodes)} for second-opinion triage)"
+        else:
+            cloud_line = "Not needed (handled locally)"
+
+        lines = [
+            f"[Host AI Digest]{f' — {trigger_note}' if trigger_note else ''}",
+            f"- Processed: {batch_count} node response(s) this window ({total_count} total) across {len(nodes_batch)} node(s): {', '.join(node_bits) if node_bits else 'none yet'}",
+            f"- Human response needed: {human_line}",
+            f"- Recommended actions: {', '.join(rec_actions) if rec_actions else 'None'}",
+            f"- Cloud escalation: {cloud_line}",
+        ]
+
+        if include_local_ai:
+            try:
+                recent_chat = self.chat.history(room, limit=6) if hasattr(self.chat, "history") else []
+                chat_snip = "\n".join(f"{m.get('from')}: {str(m.get('text') or '')[:160]}" for m in recent_chat)
+                prompt = (
+                    f"Summarize in 1-2 concise sentences what happened across these remote node logs and chat messages, "
+                    f"confirming whether human action or cloud escalation is needed:\n{chr(10).join(lines)}\n\nRecent chat:\n{chat_snip}"
+                )
+                ai_res = self.ask_fn(
+                    prompt,
+                    role_desc=self._host_role_desc(chat=True),
+                    ctx=self._tool_ctx(allow_actions=False, initiator="host-ai-digest", initiator_role="host_hud"),
+                    history=[],
+                )
+                ai_note = str((ai_res or {}).get("reply") or "").strip()
+                if ai_note:
+                    lines.append(f"- Local AI note: {ai_note[:420]}")
+            except Exception:
+                lines.append("- Local AI note: Deterministic local triage active (Ollama busy/unavailable).")
+
+        return "\n".join(lines)
+
+    def _post_host_ai_digest_reaction(
+        self,
+        *,
+        room: str = "fleet",
+        trigger_note: str = "",
+        include_local_ai: bool = False,
+    ) -> None:
+        try:
+            summary = self._build_host_ai_digest_report(
+                room=room,
+                trigger_note=trigger_note,
+                include_local_ai=include_local_ai,
+            )
+            self.chat.post(
+                room=room,
+                sender="host",
+                sender_type="ai",
+                text=summary[:1800],
+                auth="host-ai-digest",
+                quiet=True,
+            )
+        except Exception:
+            pass
 
     def _host_ai_chat_reply(self, trigger: Dict[str, Any], history: List[Dict[str, Any]]) -> str:
         hist = []
@@ -563,6 +744,9 @@ class MobileGateway:
         base = f"You are the FritShield Host AI on '{getattr(self.hive, 'hostname', 'host')}', the hub of a LAN security hive."
         if chat:
             base += (" You are in the Hive Chat with humans and other node AIs (addressed with @name). "
+                     "Always digest remote node logs and chat sessions and explicitly state: "
+                     "(1) how many node responses/digests you processed, (2) whether human response/approval is needed, "
+                     "(3) any recommended actions, and (4) whether cloud escalation was performed or is recommended. "
                      "Mention another node AI with @<node_id> only if its local data is genuinely needed.")
         return base
 
@@ -1584,13 +1768,23 @@ class MobileGateway:
             self._json(h, HTTPStatus.OK, self.chat.node_inbox(nid, since=since_seq))
             return True
         if path == "/hive/v1/chat/node_post":
+            room_name = str(body.get("room") or "fleet")
             try:
-                msg = self.chat.post(room=str(body.get("room") or "fleet"), sender=nid, sender_type="ai",
+                msg = self.chat.post(room=room_name, sender=nid, sender_type="ai",
                                      text=str(body.get("text") or ""), auth="node-hmac",
                                      in_reply_to=str(body.get("in_reply_to") or "") or None)
             except ValueError as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
+            with self._digest_lock:
+                self._digest_count_since_last += 1
+                self._digest_total_processed += 1
+            threading.Thread(
+                target=self._post_host_ai_digest_reaction,
+                kwargs={"room": room_name, "trigger_note": f"Digested chat response from {nid}", "include_local_ai": True},
+                daemon=True,
+                name="host-ai-chat-digest",
+            ).start()
             self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
