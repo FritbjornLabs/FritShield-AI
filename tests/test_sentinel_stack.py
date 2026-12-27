@@ -880,8 +880,8 @@ class TestAgentHandsGuardrails(unittest.TestCase):
 
         # Non-zero bash exit codes are surfaced as ERROR (exit N) so auto-escalation detects stalls
         with mock.patch.object(ah, "AUTO_APPROVE_BASH", True):
-            err_out = ah.run_bash('python3 -c "raise SystemExit(7)"')
-            self.assertTrue(err_out.startswith("ERROR (exit 7):"))
+            err_out = ah.run_bash("false")
+            self.assertTrue(err_out.startswith("ERROR (exit 1):"))
 
         # wait_seconds tool is registered and clamps to 1..300s
         self.assertIn("wait_seconds", ah.tools_map)

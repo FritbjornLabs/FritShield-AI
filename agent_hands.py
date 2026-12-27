@@ -543,10 +543,30 @@ ALLOWED_BASH_EXECUTABLES = frozenset({
     "ls", "pwd", "cat", "head", "tail", "wc", "stat", "file", "find",
     "grep", "rg", "ps", "ss", "ip", "df", "free", "uptime", "uname",
     "whoami", "id", "date", "echo", "which", "systemctl", "journalctl",
-    "ufw", "git", "python3", "pytest", "sha256sum", "ollama",
+    "ufw", "git", "sha256sum", "ollama", "false", "true",
 })
 _FORBIDDEN_SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
 _SECRET_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE")
+_ALLOWED_GIT_READ_SUBCMDS = frozenset({"status", "diff", "log", "branch", "rev-parse", "show"})
+_ALLOWED_SYSTEMCTL_READ_SUBCMDS = frozenset({"status", "is-active", "is-enabled", "list-units", "show"})
+_FORBIDDEN_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf"})
+_ALLOWED_SAFE_READ_ROOTS = (
+    os.path.realpath(os.path.expanduser("~/sentinel-stack")),
+    "/opt/sentinel-healer",
+    "/var/log/sentinel-healer",
+)
+_ALLOWED_SERVICE_STATUS_UNITS = frozenset({
+    "sentinel-healer.service",
+    "fritnet-host-hive.service",
+    "fritnet-client-ai.service",
+    "fritshield-updater.service",
+    "ollama.service",
+    "auditd.service",
+    "clamav-daemon.service",
+    "ufw.service",
+    "ssh.service",
+    "sshd.service",
+})
 
 
 def _scrubbed_child_env() -> dict:
@@ -558,7 +578,7 @@ def _scrubbed_child_env() -> dict:
 
 
 def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
-    """Parses `command` into an argv list (no shell metacharacters) and checks the executable allowlist."""
+    """Parses `command` into an argv list (no shell metacharacters) and enforces executable + argument allowlists."""
     raw = str(command or "").strip()
     if not raw:
         return False, [], "Empty command."
@@ -574,7 +594,108 @@ def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
     exe = os.path.basename(argv[0])
     if exe not in ALLOWED_BASH_EXECUTABLES:
         return False, [], f"Executable '{exe}' is not in ALLOWED_BASH_EXECUTABLES."
+
+    # Argument-level capability restrictions for multi-purpose utilities
+    args = argv[1:]
+    if exe == "find":
+        for a in args:
+            if a in _FORBIDDEN_FIND_FLAGS:
+                return False, [], f"Flag '{a}' is forbidden in find."
+    elif exe == "git":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        if sub not in _ALLOWED_GIT_READ_SUBCMDS:
+            return False, [], f"git subcommand '{sub}' is not in read-only allowlist."
+    elif exe == "systemctl":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        if sub not in _ALLOWED_SYSTEMCTL_READ_SUBCMDS:
+            return False, [], f"systemctl subcommand '{sub}' is not in read-only allowlist."
+    elif exe == "ufw":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        if sub != "status":
+            return False, [], f"ufw subcommand '{sub}' is not allowed (status only)."
+
     return True, argv, "ok"
+
+
+def read_safe_file(path: str, max_lines: int = 120) -> str:
+    """Capability-scoped read-only file viewer (symlink-safe, strictly under approved roots, secret-redacted)."""
+    raw = os.path.expanduser(str(path or "").strip())
+    if not raw or "\x00" in raw:
+        return "BLOCKED: invalid path."
+    if os.path.islink(raw):
+        return f"BLOCKED: refusing symlink path '{raw}'."
+    resolved = os.path.realpath(raw)
+    if not any(resolved == r or resolved.startswith(r + os.sep) for r in _ALLOWED_SAFE_READ_ROOTS):
+        return f"BLOCKED: '{resolved}' is outside allowed read-only roots."
+    if os.path.basename(resolved).startswith(".env") and not resolved.endswith(".env.example"):
+        return "BLOCKED: refusing to read secret .env file."
+    try:
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            data = os.read(fd, 65536).decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
+        lines = data.splitlines()[: max(1, min(500, int(max_lines)))]
+        return redact_secrets("\n".join(lines))[:MAX_BASH_OUTPUT_CHARS]
+    except OSError as exc:
+        return f"ERROR: {redact_secrets(str(exc))}"
+
+
+def service_status(unit: str) -> str:
+    """Capability-scoped read-only systemd status check for allowlisted units only."""
+    u = str(unit or "").strip()
+    if u not in _ALLOWED_SERVICE_STATUS_UNITS:
+        return f"BLOCKED: unit '{u}' is not in allowlisted service_status units."
+    try:
+        res = subprocess.run(
+            ["/usr/bin/systemctl", "status", "--no-pager", "-n", "20", u],
+            shell=False,
+            env=_scrubbed_child_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return redact_secrets((res.stdout + res.stderr).strip())[:MAX_BASH_OUTPUT_CHARS]
+    except Exception as exc:
+        return f"ERROR: {redact_secrets(str(exc))}"
+
+
+def git_status(repo_path: str = "~/sentinel-stack") -> str:
+    """Capability-scoped read-only `git status -sb` under allowed roots."""
+    resolved = os.path.realpath(os.path.expanduser(str(repo_path or "").strip()))
+    if not any(resolved == r or resolved.startswith(r + os.sep) for r in _ALLOWED_SAFE_READ_ROOTS):
+        return f"BLOCKED: '{resolved}' is outside allowed repo roots."
+    try:
+        res = subprocess.run(
+            ["git", "-C", resolved, "status", "-sb"],
+            shell=False,
+            env=_scrubbed_child_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return redact_secrets((res.stdout + res.stderr).strip())[:MAX_BASH_OUTPUT_CHARS]
+    except Exception as exc:
+        return f"ERROR: {redact_secrets(str(exc))}"
+
+
+def git_diff(repo_path: str = "~/sentinel-stack") -> str:
+    """Capability-scoped read-only `git diff --stat` under allowed roots."""
+    resolved = os.path.realpath(os.path.expanduser(str(repo_path or "").strip()))
+    if not any(resolved == r or resolved.startswith(r + os.sep) for r in _ALLOWED_SAFE_READ_ROOTS):
+        return f"BLOCKED: '{resolved}' is outside allowed repo roots."
+    try:
+        res = subprocess.run(
+            ["git", "-C", resolved, "diff", "--stat"],
+            shell=False,
+            env=_scrubbed_child_env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return redact_secrets((res.stdout + res.stderr).strip())[:MAX_BASH_OUTPUT_CHARS]
+    except Exception as exc:
+        return f"ERROR: {redact_secrets(str(exc))}"
 
 
 def run_bash(command: str, timeout: int = 20) -> str:
@@ -814,6 +935,10 @@ tools_map = {
     "scroll_screen": scroll_screen,
     "wait_seconds": wait_seconds,
     "run_bash": run_bash,
+    "read_safe_file": read_safe_file,
+    "service_status": service_status,
+    "git_status": git_status,
+    "git_diff": git_diff,
     "telegram_focus_window": telegram_focus_window,
     "telegram_configure_schedule": telegram_configure_schedule,
     "telegram_post_message": telegram_post_message,
