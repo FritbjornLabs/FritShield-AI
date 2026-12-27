@@ -700,6 +700,12 @@ def git_diff(repo_path: str = "~/sentinel-stack") -> str:
 
 def run_bash(command: str, timeout: int = 20) -> str:
     """Run an allowlisted Linux command via strict argv execution (`shell=False`), scrubbed env, clamped timeout (1..120s), and operator approval."""
+    try:
+        from sentinel_modules.policy_service import is_safe_mode_active as _is_safe_mode
+        if _is_safe_mode():
+            return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
+    except Exception:
+        pass
     allowed, reason = is_bash_command_allowed(command)
     if not allowed:
         return f"BLOCKED: {reason}"

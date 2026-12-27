@@ -4465,7 +4465,17 @@ class AIAdvisorEngine:
             qualifies_risk = risk_rank.get(adv_risk, 3) <= risk_rank.get(effective_max_risk, 1)
             qualifies_conf = (not self.auto_execute_advice) or (adv_conf >= self.auto_execute_min_confidence)
 
-            if auto_enabled and qualifies_risk and qualifies_conf:
+            try:
+                from sentinel_modules.policy_service import is_safe_mode_active as _is_safe_mode
+                _safe_mode_halt = _is_safe_mode()
+            except Exception:
+                _safe_mode_halt = False
+
+            if _safe_mode_halt and auto_enabled:
+                self.logger.warning(
+                    f"AI Advisor: Global Safe Mode active — halting autonomous remediation for '{comp}' (monitoring continues)."
+                )
+            elif auto_enabled and qualifies_risk and qualifies_conf:
                 remediation_cmds = advice_dict.get("remediation_commands", []) or []
                 if adv_verdict == "benign_os_activity" and remediation_cmds:
                     self.logger.info(
