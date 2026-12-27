@@ -89,8 +89,7 @@ def resolve_gemini_api_key(
     Resolves GEMINI_API_KEY without printing secrets:
     1. Explicit argument
     2. Current process environment (`GEMINI_API_KEY`)
-    3. Readable Sentinel Stack `.env` files (`/etc/sentinel-healer/.env`,
-       `<repo>/website-sentinel-agent/.env`, `~/sentinel-stack/website-sentinel-agent/.env`).
+    3. Readable Sentinel Stack `.env` file (`/etc/sentinel-healer/.env`).
     """
     direct = (explicit_key or os.environ.get("GEMINI_API_KEY") or "").strip()
     if direct:
@@ -99,11 +98,9 @@ def resolve_gemini_api_key(
     if env_files is not None:
         candidates = [Path(p).expanduser() for p in env_files]
     else:
-        repo_root = Path(__file__).resolve().parent.parent
+        # Only read sentinel-healer's own .env; never cross-read other components' .env files.
         candidates = [
             Path("/etc/sentinel-healer/.env"),
-            repo_root / "website-sentinel-agent" / ".env",
-            Path("~/sentinel-stack/website-sentinel-agent/.env").expanduser(),
         ]
 
     seen: set[str] = set()

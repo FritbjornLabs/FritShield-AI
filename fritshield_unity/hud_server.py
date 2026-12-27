@@ -577,6 +577,24 @@ def create_unity_server(
             raw_host = (self.headers.get("Host") or "").split(":")[0].strip("[]").lower()
             return raw_host in ALLOWED_LOOPBACK_HOSTS
 
+        def _extract_session_cookie(self) -> str:
+            raw_cookie = self.headers.get("Cookie") or ""
+            for part in raw_cookie.split(";"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    if k.strip() == "fritshield_unity_session":
+                        return v.strip()
+            return ""
+
+        def _check_api_auth(self) -> bool:
+            if not self._check_host_header():
+                return False
+            supplied = (self.headers.get("X-Unity-Token") or "").strip()
+            if supplied and hmac.compare_digest(supplied, rt.token):
+                return True
+            cookie_tok = self._extract_session_cookie()
+            return bool(cookie_tok) and hmac.compare_digest(cookie_tok, rt.token)
+
         def _check_mutating_auth(self) -> bool:
             if not self._check_host_header():
                 return False
@@ -586,7 +604,10 @@ def create_unity_server(
                 if (parsed.hostname or "").lower() not in ALLOWED_LOOPBACK_HOSTS:
                     return False
             supplied = (self.headers.get("X-Unity-Token") or "").strip()
-            return bool(supplied) and hmac.compare_digest(supplied, rt.token)
+            if supplied and hmac.compare_digest(supplied, rt.token):
+                return True
+            cookie_tok = self._extract_session_cookie()
+            return bool(cookie_tok) and hmac.compare_digest(cookie_tok, rt.token)
 
         def _read_json_body(self) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
@@ -604,15 +625,35 @@ def create_unity_server(
             if not self._check_host_header():
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_host_header"})
                 return
-            path = urlparse(self.path).path
+            parsed_url = urlparse(self.path)
+            path = parsed_url.path
             if path in ("/", "/index.html"):
-                self._send_file(STATIC_DIR / "index.html", "text/html; charset=utf-8", inject_token=True)
+                # Authenticated bootstrap: exchange ?token=<ephemeral> for HttpOnly SameSite=Strict session cookie
+                # and redirect to / so the token is never injected into unauthenticated HTML or left in the URL.
+                from urllib.parse import parse_qs
+                qs = parse_qs(parsed_url.query or "")
+                boot_tok = (qs.get("token") or [""])[0].strip()
+                if boot_tok and hmac.compare_digest(boot_tok, rt.token):
+                    self.send_response(HTTPStatus.SEE_OTHER)
+                    self.send_header("Location", "/")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"fritshield_unity_session={rt.token}; HttpOnly; SameSite=Strict; Path=/",
+                    )
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file(STATIC_DIR / "index.html", "text/html; charset=utf-8", inject_token=False)
                 return
             if path == "/styles.css":
                 self._send_file(STATIC_DIR / "styles.css", "text/css; charset=utf-8")
                 return
             if path == "/app.js":
                 self._send_file(STATIC_DIR / "app.js", "application/javascript; charset=utf-8")
+                return
+            if path.startswith("/api/v1/") and not self._check_api_auth():
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
                 return
             if path in ("/api/v1/health", "/api/health"):
                 self._send_json(

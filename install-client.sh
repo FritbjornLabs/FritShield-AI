@@ -137,10 +137,12 @@ EOF
         fi
     fi
 fi
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-    ufw allow in from 192.168.0.0/16 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
-    ufw allow in from 10.0.0.0/8 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
-    ufw allow in from 172.16.0.0/12 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+if command -v ufw >/dev/null 2>&1; then
+    ufw default deny incoming >/dev/null 2>&1 || true
+    SSH_SUBNET="${FRITSHIELD_SSH_SUBNET:-$(ip -4 route show scope link 2>/dev/null | awk '!/linkdown/{print $1; exit}' || true)}"
+    if [ -n "$SSH_SUBNET" ] && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        ufw allow in from "$SSH_SUBNET" to any port 22 proto tcp comment "FritShield Management Subnet SSH" >/dev/null 2>&1 || true
+    fi
 fi
 
 # Install root-owned C2 privilege-separated helpers and scoped sudoers policy
@@ -282,12 +284,35 @@ if [ -f /etc/fritshield/host_pubkey.ed25519 ] && [ ! -L /etc/fritshield/host_pub
     chmod 644 /etc/fritshield/host_pubkey.ed25519
 fi
 
-# Install/configure Ollama when ai_mode == ollama, and ensure ollama.service is reloaded,
-# enabled, running, and reachable on 127.0.0.1:11434 whenever Ollama is installed on the node.
+# Install/configure Ollama when ai_mode == ollama using a checksum-verified pinned release tarball
+# (never `curl ... | sh`), and ensure ollama.service is reloaded, enabled, running, and reachable on 127.0.0.1:11434.
 if [ "$AI_MODE" = "ollama" ]; then
     if ! command -v ollama >/dev/null 2>&1; then
-        echo "[install-client] Installing 64-bit Ollama..."
-        curl -fsSL https://ollama.com/install.sh | sh
+        OLLAMA_VERSION="${OLLAMA_VERSION:-0.6.8}"
+        OLLAMA_TGZ_SHA256="${OLLAMA_TGZ_SHA256:-}"
+        OLLAMA_TARBALL_PATH="${OLLAMA_TARBALL_PATH:-}"
+        if [ -z "$OLLAMA_TGZ_SHA256" ]; then
+            echo "[install-client] [WARN] Refusing unverified Ollama install: set OLLAMA_TGZ_SHA256 (pinned SHA-256 for ollama-linux-amd64.tgz v${OLLAMA_VERSION}) or pre-install ollama from a signed repo." >&2
+            echo "[install-client] Continuing in deterministic_only fallback mode until Ollama is verified." >&2
+        else
+            TMP_OLLAMA_TGZ="$(mktemp /tmp/ollama-linux-amd64.XXXXXX.tgz)"
+            trap 'rm -f "$TMP_OLLAMA_TGZ"' RETURN 2>/dev/null || true
+            if [ -n "$OLLAMA_TARBALL_PATH" ] && [ -f "$OLLAMA_TARBALL_PATH" ]; then
+                cp "$OLLAMA_TARBALL_PATH" "$TMP_OLLAMA_TGZ"
+            else
+                echo "[install-client] Downloading pinned Ollama v${OLLAMA_VERSION} tarball..."
+                curl -fsSL "https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/ollama-linux-amd64.tgz" -o "$TMP_OLLAMA_TGZ"
+            fi
+            ACTUAL_SHA="$(sha256sum "$TMP_OLLAMA_TGZ" | awk '{print $1}')"
+            if [ "$ACTUAL_SHA" != "$OLLAMA_TGZ_SHA256" ]; then
+                rm -f "$TMP_OLLAMA_TGZ"
+                echo "[install-client] [ERROR] Ollama tarball SHA-256 mismatch! Expected ${OLLAMA_TGZ_SHA256}, got ${ACTUAL_SHA}. Aborting install." >&2
+                exit 1
+            fi
+            tar -C /usr/local -xzf "$TMP_OLLAMA_TGZ"
+            rm -f "$TMP_OLLAMA_TGZ"
+            echo "[install-client] Verified and installed Ollama v${OLLAMA_VERSION} into /usr/local."
+        fi
     fi
 else
     echo "[install-client] Tier 0 (deterministic_only + Host-delegated AI): skipping automatic Ollama download/model pull."
@@ -468,6 +493,10 @@ fi
 # Install fritshield-updater.service if present
 if [ -f "${SCRIPT_DIR}/systemd/fritshield-updater.service" ]; then
     install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
+fi
+if [ -f "${SCRIPT_DIR}/systemd/ollama-hardening.conf" ]; then
+    install -d -m 755 /etc/systemd/system/ollama.service.d
+    install -m 644 "${SCRIPT_DIR}/systemd/ollama-hardening.conf" /etc/systemd/system/ollama.service.d/99-fritshield-hardening.conf
 fi
 
 systemctl daemon-reload

@@ -211,7 +211,7 @@ fi
 
 if ! systemctl is-active --quiet ufw.service 2>/dev/null; then
     fail "ufw.service is not active"
-    ROOT_FIXES+=("ensure_ufw:${LAN_SUBNET:-192.0.2.0/24}")
+    ROOT_FIXES+=("ensure_ufw:${LAN_SUBNET:-}")
 else
     ok "ufw.service is active"
 fi
@@ -257,7 +257,7 @@ if systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; 
     fi
 else
     fail "openssh-server (ssh.service) is not installed"
-    ROOT_FIXES+=("install_ssh:${LAN_SUBNET:-192.0.2.0/24}")
+    ROOT_FIXES+=("install_ssh:${LAN_SUBNET:-}")
 fi
 
 if systemctl list-unit-files usbguard.service 2>/dev/null | grep -q '^usbguard\.service'; then
@@ -418,11 +418,13 @@ net.ipv6.conf.${arg}.disable_ipv6 = 1
 SYSCTL
 chmod 644 /etc/sysctl.d/98-disable-broken-ipv6.conf
 sysctl -w "net.ipv6.conf.${arg}.disable_ipv6=1" || true
+GW_DNS="\$(ip -4 route show default dev "${arg}" 2>/dev/null | awk '{print \$3; exit}' || true)"
+DNS_LIST="\${GW_DNS:+\$GW_DNS }1.1.1.1 8.8.8.8"
 CON_NAME="\$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: '\$2=="${arg}"{print \$1; exit}' || true)"
 if [ -n "\$CON_NAME" ]; then
-    nmcli con modify "\$CON_NAME" ipv6.method disabled ipv4.dns "192.0.2.1 1.1.1.1 8.8.8.8" || true
+    nmcli con modify "\$CON_NAME" ipv6.method disabled ipv4.dns "\$DNS_LIST" || true
 fi
-resolvectl dns "${arg}" 192.0.2.1 1.1.1.1 8.8.8.8 || true
+resolvectl dns "${arg}" \$DNS_LIST || true
 resolvectl flush-caches || true
 systemctl restart ollama.service 2>/dev/null || true
 EOF

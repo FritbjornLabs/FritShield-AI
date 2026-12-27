@@ -598,7 +598,8 @@ def read_remote_file(remote_path: str) -> str:
                         state_change=str(e),
                         rollback_or_recovery=f"chmod {oct(perm)} {norm_path}",
                     )
-        return _wrap_untrusted_remote(norm_path, content, max_chars=28000)
+        redacted_content = redact_secrets(content, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x])
+        return _wrap_untrusted_remote(norm_path, redacted_content, max_chars=28000)
     except Exception as e:
         return f"Error reading {norm_path}: {redact_secrets(str(e))}"
     finally:
@@ -859,6 +860,7 @@ def run_full_malware_hunt() -> None:
                 ),
             ),
         )
+        prompt = redact_secrets(prompt, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x])
         response = chat.send_message(prompt)
         try:
             report_text = (response.text or "").strip()
@@ -1146,6 +1148,7 @@ def audit_suspicious_path(flagged_path: str, verbose: bool = True, is_locked: bo
             ),
         ),
     )
+    prompt = redact_secrets(prompt, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x])
     response = chat.send_message(prompt)
     try:
         report_text = (response.text or "").strip()

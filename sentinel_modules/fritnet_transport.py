@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -88,7 +89,10 @@ def detect_local_lan_subnets() -> List[str]:
                         subnets.append(str(net))
     except Exception:
         pass
-    return subnets or ["192.0.2.0/24"]
+    if subnets:
+        return subnets
+    env_subnet = (os.environ.get("FRITSHIELD_LAN_SUBNET") or "").strip()
+    return [env_subnet] if env_subnet else []
 
 
 def build_ufw_hive_commands(
@@ -290,6 +294,40 @@ class FritnetHiveServer:
         self._thread: Optional[threading.Thread] = None
         self._httpd_tls: Optional[ThreadingHTTPServer] = None
         self._thread_tls: Optional[threading.Thread] = None
+        self.require_tls_for_remote_pair: bool = True
+        self.pair_rate_limit: int = 10
+        self.pair_rate_window_sec: float = 60.0
+        self.hmac_fail_rate_limit: int = 20
+        self.hmac_fail_window_sec: float = 60.0
+        self._rate_lock = threading.Lock()
+        self._pair_attempts_by_ip: Dict[str, List[float]] = {}
+        self._hmac_fails_by_ip: Dict[str, List[float]] = {}
+
+    def _check_pair_rate_limit(self, peer_ip: str) -> bool:
+        now = time.time()
+        with self._rate_lock:
+            hist = [t for t in self._pair_attempts_by_ip.get(peer_ip, []) if now - t <= self.pair_rate_window_sec]
+            if len(hist) >= max(1, int(self.pair_rate_limit)):
+                self._pair_attempts_by_ip[peer_ip] = hist
+                return False
+            hist.append(now)
+            self._pair_attempts_by_ip[peer_ip] = hist
+            return True
+
+    def _is_hmac_rate_limited(self, peer_ip: str) -> bool:
+        now = time.time()
+        with self._rate_lock:
+            hist = [t for t in self._hmac_fails_by_ip.get(peer_ip, []) if now - t <= self.hmac_fail_window_sec]
+            self._hmac_fails_by_ip[peer_ip] = hist
+            return len(hist) >= max(1, int(self.hmac_fail_rate_limit))
+
+    def _record_hmac_failure(self, peer_ip: str) -> int:
+        now = time.time()
+        with self._rate_lock:
+            hist = [t for t in self._hmac_fails_by_ip.get(peer_ip, []) if now - t <= self.hmac_fail_window_sec]
+            hist.append(now)
+            self._hmac_fails_by_ip[peer_ip] = hist
+            return len(hist)
 
     def start(self) -> Tuple[str, int]:
         hive = self.hive
@@ -430,12 +468,113 @@ class FritnetHiveServer:
                         return cand
                 return None
 
+            def _is_tls_request(self) -> bool:
+                return isinstance(getattr(self, "connection", None), ssl.SSLSocket)
+
+            def _is_loopback_peer(self) -> bool:
+                ip_str = str(self.client_address[0]) if getattr(self, "client_address", None) else ""
+                try:
+                    return ipaddress.ip_address(ip_str).is_loopback
+                except ValueError:
+                    return False
+
             def _resolve_host_origin(self) -> str:
+                scheme = "https" if self._is_tls_request() else "http"
                 host_hdr = (self.headers.get("Host") or "").strip()
                 if re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host_hdr):
-                    return f"http://{host_hdr}"
+                    return f"{scheme}://{host_hdr}"
                 srv_addr = self.server.server_address
-                return f"http://{srv_addr[0]}:{srv_addr[1]}"
+                return f"{scheme}://{srv_addr[0]}:{srv_addr[1]}"
+
+            def _render_workstation_install_script(self) -> str:
+                origin = self._resolve_host_origin()
+                pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
+                pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
+                deb_file = self._find_staged_node_deb()
+                has_local_deb = deb_file is not None
+                kr_file = self._find_apt_keyring()
+                kr_sha256 = hashlib.sha256(kr_file.read_bytes()).hexdigest() if kr_file is not None else ""
+                return f"""#!/usr/bin/env bash
+# FritShield Host-Served LAN Workstation Node Bootstrap (Verified, Zero Git Clone)
+set -euo pipefail
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root after verifying signature/TLS: sudo bash install.sh [--pair CODE] [--model TAG | --no-ai]" >&2
+    exit 1
+fi
+echo "================================================================================"
+echo "  FritShield LAN Workstation Bootstrap -> Host {origin}"
+echo "  Third-Party AI Notice: Ollama/Qwen/Gemma/Gemini models are 3rd-party software"
+echo "  provided strictly 'AS IS' under upstream licenses. Override via --model/--no-ai."
+echo "================================================================================"
+CURL_TLS_ARGS=()
+if [ -n "${{FRITSHIELD_HOST_CA:-}}" ] && [ -f "${{FRITSHIELD_HOST_CA}}" ]; then
+    CURL_TLS_ARGS+=(--cacert "${{FRITSHIELD_HOST_CA}}")
+fi
+TMP_DEB="$(mktemp /tmp/fritshield-unity-node.XXXXXX.deb)"
+TMP_MANIFEST="$(mktemp /tmp/fritshield-manifest.XXXXXX.json)"
+trap 'rm -f "$TMP_DEB" "$TMP_MANIFEST"' EXIT
+if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/version" -o "$TMP_MANIFEST" && curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/fritshield-unity-node.deb" -o "$TMP_DEB"; then
+    echo "[1/2] Verifying fritshield-unity-node.deb against signed Host manifest..."
+    python3 - "$TMP_MANIFEST" "$TMP_DEB" "{pub_b64}" <<'PYVERIFY'
+import base64, hashlib, json, sys
+manifest = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
+expected_sha = str(manifest.get("sha256") or "").strip().lower()
+if not expected_sha or len(expected_sha) != 64:
+    raise SystemExit("Manifest missing valid sha256")
+actual_sha = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest().lower()
+if actual_sha != expected_sha:
+    raise SystemExit(f"DEB SHA-256 mismatch: expected={{expected_sha}} got={{actual_sha}}")
+pub_b64 = sys.argv[3].strip()
+sig_b64 = str(manifest.get("signature_b64") or manifest.get("ed25519_sig_b64") or "").strip()
+if pub_b64 and sig_b64:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
+        payload = {{k: v for k, v in manifest.items() if k not in ("signature_b64", "ed25519_sig_b64")}}
+        canonical = b"FRITSHIELD_LAN_UPDATE_V1\\x00" + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        pub.verify(base64.b64decode(sig_b64), canonical)
+    except ImportError:
+        pass
+print(f"Verified DEB SHA-256={{actual_sha}}")
+PYVERIFY
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$TMP_DEB"
+else
+    echo "[1/2] Installing fritshield-unity-node from https://fritbjornlabs.com/apt..."
+    KEYRING_PATH="/etc/apt/keyrings/fritshield-archive-keyring.gpg"
+    EXPECTED_KEYRING_SHA256="${{FRITSHIELD_KEYRING_SHA256:-{kr_sha256}}}"
+    install -d -m 0755 /etc/apt/keyrings /etc/apt/sources.list.d
+    if [ ! -s "$KEYRING_PATH" ]; then
+        TMP_KR="$(mktemp /tmp/fritshield-keyring.XXXXXX.gpg)"
+        if ! curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/fritshield-archive-keyring.gpg" -o "$TMP_KR" 2>/dev/null \\
+           && ! curl -fsSL "https://fritbjornlabs.com/apt/fritshield-archive-keyring.gpg" -o "$TMP_KR"; then
+            rm -f "$TMP_KR"
+            echo "[ERROR] Missing APT archive keyring $KEYRING_PATH." >&2
+            exit 1
+        fi
+        if [ -n "$EXPECTED_KEYRING_SHA256" ]; then
+            GOT_KR_SHA="$(sha256sum "$TMP_KR" | awk '{{print $1}}')"
+            if [ "$GOT_KR_SHA" != "$EXPECTED_KEYRING_SHA256" ]; then
+                rm -f "$TMP_KR"
+                echo "[ERROR] APT keyring SHA-256 mismatch (expected $EXPECTED_KEYRING_SHA256, got $GOT_KR_SHA)." >&2
+                exit 1
+            fi
+        fi
+        mv "$TMP_KR" "$KEYRING_PATH"
+        chmod 0644 "$KEYRING_PATH"
+    fi
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg] https://fritbjornlabs.com/apt stable main" > /etc/apt/sources.list.d/fritshield.list
+    chmod 644 /etc/apt/sources.list.d/fritshield.list
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y fritshield-unity-node
+fi
+SETUP_ARGS=(--host "{origin}")
+if [ -n "{pub_b64}" ]; then
+    SETUP_ARGS+=(--host-pubkey-b64 "{pub_b64}")
+fi
+echo "[2/2] Configuring lightweight Workstation AI & Host pairing..."
+exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
+"""
 
             def do_GET(self) -> None:
                 if gateway is not None and gateway.handle(self, "GET"):
@@ -539,12 +678,16 @@ pre{{padding:1rem;overflow-x:auto}}code{{padding:0.15rem 0.35rem}}
 <h1>FritShield Workstation Node &mdash; Zero-Clone LAN Deployment</h1>
 <p>Host Hive: <code>{origin}</code> (<code>{hive.hostname}</code>) &bull; Ed25519 C2 Key Fingerprint: <code>{fp}</code> &bull; Local Node <code>.deb</code> Cached: <code>{'yes' if deb_avail else 'fallback to fritbjornlabs.com/apt'}</code></p>
 <div class="box">
-  <h3>1-Command Workstation Install &amp; Pairing (Zero Git Clone / Zero Host Bloat)</h3>
-  <pre>curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX</pre>
+  <h3>Verified Workstation Install &amp; Pairing (Download &amp; Verify — No <code>curl | sudo bash</code>)</h3>
+  <pre># 1. Download over TLS (with pinned Host CA) and inspect/verify signature before executing:
+curl -fsSL --cacert /etc/fritshield/host-ca.pem {origin}/workstation/install.sh -o /tmp/fritshield-install.sh
+curl -fsSL --cacert /etc/fritshield/host-ca.pem {origin}/workstation/install.sh.sig -o /tmp/fritshield-install.sh.sig
+# 2. Run verified installer:
+sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX</pre>
   <p>Choose your own AI model or run zero-AI mode anytime:</p>
   <pre># Auto-tiered defaults: qwen2.5:0.5b (~400 MB) on 4-6 GB laptops | qwen2.5:1.5b (~1 GB) on CPU PCs | gemma4-fast on GPU/16 GB+
-curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX --model qwen2.5:1.5b
-curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX --no-ai</pre>
+sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX --model qwen2.5:1.5b
+sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX --no-ai</pre>
 </div>
 <div class="box warn">
   <strong>Third-Party AI &ldquo;AS IS&rdquo; &amp; User Choice Disclosure:</strong>
@@ -564,53 +707,7 @@ curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XX
                     self.close_connection = True
                     return
                 if req_path == "/workstation/install.sh":
-                    origin = self._resolve_host_origin()
-                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
-                    pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
-                    has_local_deb = self._find_staged_node_deb() is not None
-                    script = f"""#!/usr/bin/env bash
-# FritShield Host-Served LAN Workstation Node Bootstrap (Zero Git Clone)
-set -euo pipefail
-if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root: curl -fsSL {origin}/workstation/install.sh | sudo bash -s -- [--pair CODE] [--model TAG | --no-ai]" >&2
-    exit 1
-fi
-echo "================================================================================"
-echo "  FritShield LAN Workstation Bootstrap -> Host {origin}"
-echo "  Third-Party AI Notice: Ollama/Qwen/Gemma/Gemini models are 3rd-party software"
-echo "  provided strictly 'AS IS' under upstream licenses. Override via --model/--no-ai."
-echo "================================================================================"
-TMP_DEB="$(mktemp /tmp/fritshield-unity-node.XXXXXX.deb)"
-trap 'rm -f "$TMP_DEB"' EXIT
-if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "{origin}/workstation/fritshield-unity-node.deb" -o "$TMP_DEB"; then
-    echo "[1/2] Installing fritshield-unity-node.deb from LAN Host Hive ({origin})..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$TMP_DEB"
-else
-    echo "[1/2] Installing fritshield-unity-node from https://fritbjornlabs.com/apt..."
-    KEYRING_PATH="/etc/apt/keyrings/fritshield-archive-keyring.gpg"
-    install -d -m 0755 /etc/apt/keyrings /etc/apt/sources.list.d
-    if [ ! -s "$KEYRING_PATH" ]; then
-        if ! curl -fsSL "{origin}/workstation/fritshield-archive-keyring.gpg" -o "$KEYRING_PATH" 2>/dev/null \\
-           && ! curl -fsSL "https://fritbjornlabs.com/apt/fritshield-archive-keyring.gpg" -o "$KEYRING_PATH"; then
-            rm -f "$KEYRING_PATH"
-            echo "[ERROR] Missing APT archive keyring $KEYRING_PATH." >&2
-            exit 1
-        fi
-        chmod 0644 "$KEYRING_PATH"
-    fi
-    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/fritshield-archive-keyring.gpg] https://fritbjornlabs.com/apt stable main" > /etc/apt/sources.list.d/fritshield.list
-    chmod 644 /etc/apt/sources.list.d/fritshield.list
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y fritshield-unity-node
-fi
-SETUP_ARGS=(--host "{origin}")
-if [ -n "{pub_b64}" ]; then
-    SETUP_ARGS+=(--host-pubkey-b64 "{pub_b64}")
-fi
-echo "[2/2] Configuring lightweight Workstation AI & Host pairing..."
-exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
-"""
+                    script = self._render_workstation_install_script()
                     raw = script.encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/x-shellscript; charset=utf-8")
@@ -620,6 +717,30 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     self.end_headers()
                     self.wfile.write(raw)
                     self.close_connection = True
+                    return
+                if req_path == "/workstation/install.sh.sig":
+                    import base64
+                    script_bytes = self._render_workstation_install_script().encode("utf-8")
+                    c2_signer = (
+                        hive._get_c2_signer()
+                        if hasattr(hive, "_get_c2_signer")
+                        else (getattr(hive, "c2_signer", None) or getattr(hive, "_c2_signer", None))
+                    )
+                    if c2_signer is None or not hasattr(c2_signer, "privkey"):
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "c2_signer_unavailable"})
+                        return
+                    sig_raw = c2_signer.privkey.sign(b"FRITSHIELD_BOOTSTRAP_SCRIPT_V1\x00" + script_bytes)
+                    sig_b64 = base64.b64encode(sig_raw).decode("ascii")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "domain": "FRITSHIELD_BOOTSTRAP_SCRIPT_V1",
+                            "script_sha256": hashlib.sha256(script_bytes).hexdigest(),
+                            "signature_b64": sig_b64,
+                            "host_pubkey_fingerprint": hive.get_c2_pubkey_info().get("host_pubkey_fingerprint") if hasattr(hive, "get_c2_pubkey_info") else None,
+                        },
+                    )
                     return
                 if req_path == "/workstation/fritshield-archive-keyring.gpg":
                     kr_file = self._find_apt_keyring()
@@ -663,6 +784,32 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     return
 
                 if self.path == "/hive/v1/pair":
+                    peer_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else "unknown"
+                    if not server_self._check_pair_rate_limit(peer_ip):
+                        if hasattr(hive, "_record_ledger"):
+                            hive._record_ledger(
+                                "hive_rate_limit",
+                                "high",
+                                "PAIR_RATE_LIMITED",
+                                f"Rate-limited /hive/v1/pair from {peer_ip}",
+                                {"peer_ip": peer_ip},
+                            )
+                        self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "pair_rate_limited"})
+                        return
+                    if server_self.require_tls_for_remote_pair and not self._is_tls_request() and not self._is_loopback_peer():
+                        if hasattr(hive, "_record_ledger"):
+                            hive._record_ledger(
+                                "hive_security_violation",
+                                "high",
+                                "PLAINTEXT_PAIR_REJECTED",
+                                f"Rejected plaintext HTTP /hive/v1/pair from non-loopback peer {peer_ip}",
+                                {"peer_ip": peer_ip},
+                            )
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"ok": False, "error": "tls_required_for_pairing"},
+                        )
+                        return
                     pair_code = str(body.get("pair_code", "")).strip()
                     nid_raw = str(body.get("node_id", "")).strip()
                     try:
@@ -681,14 +828,29 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     self._send_json(HTTPStatus.OK, pair_resp)
                     return
 
+                peer_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else "unknown"
+                if server_self._is_hmac_rate_limited(peer_ip):
+                    self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "hmac_auth_rate_limited"})
+                    return
+
                 if self.path == "/hive/v1/handshake":
                     if _has_non_finite_float(body):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "non_finite_float"})
                         return
-                    peer_ip = str(self.client_address[0]) if getattr(self, "client_address", None) else None
                     ok, msg, broadcast = hive.ingest_client_digest(body, peer_ip=peer_ip)
                     if not ok:
-                        status = HTTPStatus.UNAUTHORIZED if "signature" in msg.lower() or "unregistered" in msg.lower() else HTTPStatus.BAD_REQUEST
+                        is_unauth = "signature" in msg.lower() or "unregistered" in msg.lower()
+                        if is_unauth:
+                            fails = server_self._record_hmac_failure(peer_ip)
+                            if fails >= server_self.hmac_fail_rate_limit and hasattr(hive, "_record_ledger"):
+                                hive._record_ledger(
+                                    "hive_rate_limit",
+                                    "high",
+                                    "HMAC_AUTH_RATE_LIMITED",
+                                    f"Rate-limited repeated HMAC failures from {peer_ip}",
+                                    {"peer_ip": peer_ip, "failures": fails},
+                                )
+                        status = HTTPStatus.UNAUTHORIZED if is_unauth else HTTPStatus.BAD_REQUEST
                         self._send_json(status, {"ok": False, "error": msg})
                         return
                     nid = sanitize_node_id(body["node_id"])
@@ -749,7 +911,12 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_node_id"})
                         return
                     if not hive._verify_node_token_or_pending(nid, body):
+                        server_self._record_hmac_failure(peer_ip)
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+                        return
+                    replay_ok, replay_msg = hive._verify_hive_replay_and_skew("tasks_poll", nid, body)
+                    if not replay_ok:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": replay_msg})
                         return
                     dispatched = hive.dispatch_pending_tasks()
                     with hive._state_lock:
@@ -765,7 +932,10 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                 if self.path == "/hive/v1/tasks/result":
                     ok, msg = hive.submit_task_result(body)
                     if not ok:
-                        status = HTTPStatus.UNAUTHORIZED if "signature" in msg.lower() else HTTPStatus.BAD_REQUEST
+                        is_unauth = "signature" in msg.lower()
+                        if is_unauth:
+                            server_self._record_hmac_failure(peer_ip)
+                        status = HTTPStatus.UNAUTHORIZED if is_unauth else HTTPStatus.BAD_REQUEST
                         self._send_json(status, {"ok": False, "error": msg})
                         return
                     hive.export_hud_snapshot()
@@ -794,7 +964,14 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                 if self.path == "/hive/v1/cloud_escalate":
                     ok, msg, record = hive.handle_cloud_escalation(body)
                     if not ok or not record:
-                        status = HTTPStatus.UNAUTHORIZED if "unauthorized" in msg.lower() else HTTPStatus.BAD_REQUEST
+                        is_unauth = "unauthorized" in msg.lower()
+                        if is_unauth:
+                            server_self._record_hmac_failure(peer_ip)
+                        status = (
+                            HTTPStatus.TOO_MANY_REQUESTS
+                            if "quota_exceeded" in msg.lower()
+                            else (HTTPStatus.UNAUTHORIZED if is_unauth else HTTPStatus.BAD_REQUEST)
+                        )
                         self._send_json(status, {"ok": False, "error": msg})
                         return
                     hive.export_hud_snapshot()
@@ -812,11 +989,10 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                         return
                     ok, status_msg, receipt = hive.handle_sniper_comm(body)
                     if not ok or receipt is None:
-                        http_st = (
-                            HTTPStatus.UNAUTHORIZED
-                            if ("signature" in status_msg.lower() or "unregistered" in status_msg.lower())
-                            else HTTPStatus.BAD_REQUEST
-                        )
+                        is_unauth = "signature" in status_msg.lower() or "unregistered" in status_msg.lower()
+                        if is_unauth:
+                            server_self._record_hmac_failure(peer_ip)
+                        http_st = HTTPStatus.UNAUTHORIZED if is_unauth else HTTPStatus.BAD_REQUEST
                         self._send_json(http_st, {"ok": False, "error": status_msg})
                         return
                     hive.export_hud_snapshot()

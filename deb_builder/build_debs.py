@@ -194,7 +194,7 @@ Options:
                            llama3.2:1b, phi4-mini, gemma4-fast)
   --no-ai                  Disable local AI completely (0 MB RAM deterministic_only + Host AI)
   --tier <0|1|2|3>         Explicitly force hardware tier
-  --host <URL>             FritShield Host Hive URL (e.g. http://192.0.2.10:8790)
+  --host <URL>             FritShield Host Hive URL (e.g. https://192.0.2.10:8790)
   --pair <CODE>            Single-use Host pairing code (e.g. FRIT-XXXX-XXXX-XXXX)
   --host-pubkey-b64 <B64>  Pin Host Ed25519 C2 public key (raw base64)
   --host-pubkey-file <P>   Pin Host Ed25519 C2 public key (PEM file)
@@ -314,8 +314,29 @@ fi
 
 if [ "$AI_MODE" = "ollama" ] && [ "$SKIP_OLLAMA" -eq 0 ]; then
     if ! command -v ollama >/dev/null 2>&1; then
-        echo "[workstation] Installing third-party Ollama runtime..."
-        curl -fsSL https://ollama.com/install.sh | sh
+        OLLAMA_VERSION="${OLLAMA_VERSION:-0.6.8}"
+        OLLAMA_TGZ_SHA256="${OLLAMA_TGZ_SHA256:-}"
+        OLLAMA_TARBALL_PATH="${OLLAMA_TARBALL_PATH:-}"
+        if [ -z "$OLLAMA_TGZ_SHA256" ]; then
+            echo "[workstation] [WARN] Refusing unverified Ollama install (no curl|sh). Set OLLAMA_TGZ_SHA256 for v${OLLAMA_VERSION} or pre-install ollama." >&2
+        else
+            TMP_OLLAMA_TGZ="$(mktemp /tmp/ollama-linux-amd64.XXXXXX.tgz)"
+            if [ -n "$OLLAMA_TARBALL_PATH" ] && [ -f "$OLLAMA_TARBALL_PATH" ]; then
+                cp "$OLLAMA_TARBALL_PATH" "$TMP_OLLAMA_TGZ"
+            else
+                echo "[workstation] Downloading pinned Ollama v${OLLAMA_VERSION} tarball..."
+                curl -fsSL "https://github.com/ollama/ollama/releases/download/v${OLLAMA_VERSION}/ollama-linux-amd64.tgz" -o "$TMP_OLLAMA_TGZ"
+            fi
+            ACTUAL_SHA="$(sha256sum "$TMP_OLLAMA_TGZ" | awk '{print $1}')"
+            if [ "$ACTUAL_SHA" != "$OLLAMA_TGZ_SHA256" ]; then
+                rm -f "$TMP_OLLAMA_TGZ"
+                echo "[workstation] [ERROR] Ollama tarball SHA-256 mismatch (expected ${OLLAMA_TGZ_SHA256}, got ${ACTUAL_SHA})." >&2
+                exit 1
+            fi
+            tar -C /usr/local -xzf "$TMP_OLLAMA_TGZ"
+            rm -f "$TMP_OLLAMA_TGZ"
+            echo "[workstation] Verified and installed Ollama v${OLLAMA_VERSION}."
+        fi
     fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true
@@ -988,10 +1009,12 @@ Description: {spec['summary']}
                 systemctl reload-or-restart sshd.service >/dev/null 2>&1 || true
             fi
         fi
-        if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-            ufw allow in from 192.168.0.0/16 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
-            ufw allow in from 10.0.0.0/8 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
-            ufw allow in from 172.16.0.0/12 to any port 22 proto tcp comment "FritShield LAN SSH" >/dev/null 2>&1 || true
+        if command -v ufw >/dev/null 2>&1; then
+            ufw default deny incoming >/dev/null 2>&1 || true
+            SSH_SUBNET="${FRITSHIELD_SSH_SUBNET:-$(ip -4 route show scope link 2>/dev/null | awk '!/linkdown/{print $1; exit}' || true)}"
+            if [ -n "$SSH_SUBNET" ] && ufw status 2>/dev/null | grep -qi "Status: active"; then
+                ufw allow in from "$SSH_SUBNET" to any port 22 proto tcp comment "FritShield Management Subnet SSH" >/dev/null 2>&1 || true
+            fi
         fi
         systemctl reset-failed fritnet-client-ai.service fritshield-updater.service >/dev/null 2>&1 || true
         systemctl enable --now fritnet-client-ai.service >/dev/null 2>&1 || true

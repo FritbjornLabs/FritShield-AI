@@ -126,7 +126,7 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
             "nodes": [
                 {
                     "node_id": "alice-workstation-01",
-                    "peer_ip": "192.0.2.115",
+                    "peer_ip": "198.51.100.15",
                     "online": True,
                     "hardware_tier": 0,
                     "posture": "NORMAL",
@@ -164,7 +164,7 @@ class TestBashCraftRemoteAdminIntegration(unittest.TestCase):
         self.assertIn("suggest_node_next_steps", bp_json)
         self.assertIn("AI-Suggested Next Steps", bp_json)
         self.assertIn("remote_sessions", bp_json)
-        self.assertIn("192.0.2.115", bp_json)
+        self.assertIn("198.51.100.15", bp_json)
 
         # BashCraft Ops preset is registered and validates cleanly
         self.assertIn("bashcraft_ops", DEFAULT_GENUI_PRESETS)

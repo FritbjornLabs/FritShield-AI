@@ -203,12 +203,21 @@ def load_node_token(token_path: str) -> str:
 
 
 def sign_hive_payload(payload: Dict[str, Any], token: str) -> Dict[str, Any]:
-    """Returns a copy of `payload` signed with HMAC-SHA256 using `token`."""
+    """Returns a copy of `payload` signed with HMAC-SHA256 using `token`.
+
+    Automatically injects a cryptographic `nonce` and `signed_at` timestamp (if not
+    already present) before computing the HMAC so every signed message supports
+    server-side timestamp-skew and replay-nonce verification.
+    """
     if not token or len(token) < 16:
         raise ValueError("Signing token must be at least 16 characters")
     redacted = redact_secrets_in_obj(payload)
     if not isinstance(redacted, dict):
         raise ValueError("Hive payload must be a JSON object")
+    if "nonce" not in redacted:
+        redacted["nonce"] = secrets.token_hex(16)
+    if "signed_at" not in redacted:
+        redacted["signed_at"] = round(time.time(), 3)
     digest = hmac.new(token.encode("utf-8"), _canonical_json(redacted), hashlib.sha256).hexdigest()
     signed = dict(redacted)
     signed["signature"] = digest

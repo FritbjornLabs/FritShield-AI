@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -538,11 +539,53 @@ def wait_seconds(seconds: int = 10) -> str:
     return f"Waited {secs}s (local time now {time.strftime('%H:%M:%S')})."
 
 
+ALLOWED_BASH_EXECUTABLES = frozenset({
+    "ls", "pwd", "cat", "head", "tail", "wc", "stat", "file", "find",
+    "grep", "rg", "ps", "ss", "ip", "df", "free", "uptime", "uname",
+    "whoami", "id", "date", "echo", "which", "systemctl", "journalctl",
+    "ufw", "git", "python3", "pytest", "sha256sum", "ollama",
+})
+_FORBIDDEN_SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+_SECRET_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE")
+
+
+def _scrubbed_child_env() -> dict:
+    """Returns a copy of os.environ with secret-bearing variables stripped."""
+    return {
+        k: v for k, v in os.environ.items()
+        if not any(tok in k.upper() for tok in _SECRET_ENV_SUBSTRINGS)
+    }
+
+
+def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
+    """Parses `command` into an argv list (no shell metacharacters) and checks the executable allowlist."""
+    raw = str(command or "").strip()
+    if not raw:
+        return False, [], "Empty command."
+    for meta in _FORBIDDEN_SHELL_METACHARS:
+        if meta in raw:
+            return False, [], f"Shell metacharacter '{meta}' is forbidden (shell=False strict argv mode)."
+    try:
+        argv = shlex.split(raw)
+    except ValueError as exc:
+        return False, [], f"Malformed command quoting: {exc}"
+    if not argv:
+        return False, [], "Empty command."
+    exe = os.path.basename(argv[0])
+    if exe not in ALLOWED_BASH_EXECUTABLES:
+        return False, [], f"Executable '{exe}' is not in ALLOWED_BASH_EXECUTABLES."
+    return True, argv, "ok"
+
+
 def run_bash(command: str, timeout: int = 20) -> str:
-    """Run a Linux shell command directly with safety checks, clamped timeout (1..120s), and operator approval."""
+    """Run an allowlisted Linux command via strict argv execution (`shell=False`), scrubbed env, clamped timeout (1..120s), and operator approval."""
     allowed, reason = is_bash_command_allowed(command)
     if not allowed:
         return f"BLOCKED: {reason}"
+
+    argv_ok, argv, argv_reason = _parse_allowlisted_argv(command)
+    if not argv_ok:
+        return f"BLOCKED: {argv_reason}"
 
     clamped_timeout = max(1, min(MAX_BASH_TIMEOUT_SECONDS, int(timeout)))
 
@@ -550,18 +593,17 @@ def run_bash(command: str, timeout: int = 20) -> str:
         if not sys.stdin.isatty():
             return "BLOCKED: Non-interactive session without AGENT_AUTO_APPROVE_BASH=1."
         try:
-            reply = input(f"[APPROVE BASH?] Run: {command} [y/N]: ").strip().lower()
+            reply = input(f"[APPROVE BASH?] Run: {' '.join(argv)} [y/N]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             return "BLOCKED: Operator cancelled shell command."
         if reply not in ("y", "yes"):
             return "BLOCKED: Operator declined shell command."
 
     try:
-        bash_bin = "/bin/bash" if os.path.exists("/bin/bash") else None
         res = subprocess.run(
-            command,
-            shell=True,
-            executable=bash_bin,
+            argv,
+            shell=False,
+            env=_scrubbed_child_env(),
             capture_output=True,
             text=True,
             timeout=clamped_timeout,

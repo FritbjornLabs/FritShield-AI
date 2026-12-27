@@ -479,22 +479,11 @@ def evaluate_host_self_approval(
                 "bashcraft_tool_id": None,
             }
         if eff_pos == "CONTAINMENT":
-            if confirmed_critical_exploit:
-                return {
-                    "approved": True,
-                    "authority_tier": "host_ai_tactical",
-                    "status": "auto_approved",
-                    "rationale": "Host AI self-approved ENFORCE_POSTURE(CONTAINMENT) under Extended Tactical Autonomy (confirmed critical exploit/tamper indicator).",
-                    "normalized_task": None,
-                    "normalized_c2_action": "ENFORCE_POSTURE",
-                    "normalized_posture": "CONTAINMENT",
-                    "bashcraft_tool_id": None,
-                }
             return {
                 "approved": False,
                 "authority_tier": "operator_only",
                 "status": "operator_queued",
-                "rationale": "CONTAINMENT requested without confirmed critical exploit indicator; staged for human operator approval (elevating to ELEVATED in interim).",
+                "rationale": "ENFORCE_POSTURE(CONTAINMENT) requires Host-corroborated telemetry and explicit human operator approval (elevating to ELEVATED in interim).",
                 "normalized_task": None,
                 "normalized_c2_action": "ENFORCE_POSTURE",
                 "normalized_posture": "ELEVATED",
@@ -513,22 +502,11 @@ def evaluate_host_self_approval(
             }
 
     if def_act == "QUARANTINE_NODE" or low_act == "quarantine_node":
-        if confirmed_critical_exploit:
-            return {
-                "approved": True,
-                "authority_tier": "host_ai_tactical",
-                "status": "auto_approved",
-                "rationale": "Host AI self-approved QUARANTINE_NODE (arm_rollback=True) under Extended Tactical Autonomy on confirmed critical exploit.",
-                "normalized_task": None,
-                "normalized_c2_action": "QUARANTINE_NODE",
-                "normalized_posture": "CONTAINMENT",
-                "bashcraft_tool_id": None,
-            }
         return {
             "approved": False,
             "authority_tier": "operator_only",
             "status": "operator_queued",
-            "rationale": "QUARANTINE_NODE requires confirmed critical exploit evidence or human operator approval.",
+            "rationale": "QUARANTINE_NODE requires Host-corroborated telemetry and explicit human operator approval.",
             "normalized_task": None,
             "normalized_c2_action": None,
             "normalized_posture": None,

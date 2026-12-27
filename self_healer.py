@@ -3711,12 +3711,12 @@ class AIAdvisorEngine:
         self.cloud_escalation_cooldown_seconds = max(0, int(raw_cloud_cd)) if raw_cloud_cd is not None else 0
         self.auto_execute_low_risk = bool(self.advisor_cfg.get("auto_execute_low_risk_advice", False))
         self.auto_execute_advice = bool(self.advisor_cfg.get("auto_execute_advice", False))
-        default_max_risk = "high" if self.auto_execute_advice else "low"
+        default_max_risk = "low"
         raw_max_risk = str(self.advisor_cfg.get("auto_execute_max_risk", default_max_risk)).lower()
         self.auto_execute_max_risk = raw_max_risk if raw_max_risk in ("low", "medium", "high") else default_max_risk
         self.auto_execute_min_confidence = float(self.advisor_cfg.get("auto_execute_min_confidence", 0.70))
         self.auto_apply_config_rules = bool(
-            self.advisor_cfg.get("auto_apply_config_rules", self.auto_execute_advice)
+            self.advisor_cfg.get("auto_apply_config_rules", False)
         )
         self.vault_dir = self.global_cfg.get("vault_dir", "/var/lib/sentinel-healer/vault")
 

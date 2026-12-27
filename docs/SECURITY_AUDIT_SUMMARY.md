@@ -77,21 +77,21 @@ fritshield ALL=(root) NOPASSWD: /usr/bin/systemctl is-active fritnet-client-ai.s
 
 ```bash
 # 1. Full automated test suite (non-destructive)
-/home/user/sentinel-stack/scripts/release.sh --test-only
+/path/to/sentinel-stack/scripts/release.sh --test-only
 /usr/bin/python3 -m unittest tests/test_c2_envelope_and_nonce.py tests/test_breach_state_machine_and_outbox.py tests/test_nftables_containment_and_privilege.py tests/test_c2_integration.py tests/test_c2_challenger_regressions.py -v
 
 # 2. Validate sudoers policy syntax (non-destructive)
-/usr/sbin/visudo -cf /home/user/sentinel-stack/config/sudoers.d/fritshield-c2
+/usr/sbin/visudo -cf /path/to/sentinel-stack/config/sudoers.d/fritshield-c2
 
 # 3. Validate nftables lockdown ruleset syntax (requires root / CAP_NET_ADMIN)
-pkexec /home/user/sentinel-stack/scripts/fritshield-nft-lockdown check 192.168.1.10 22 8790
+pkexec /path/to/sentinel-stack/scripts/fritshield-nft-lockdown check 192.0.2.10 22 8790
 
 # 4. Dry-run C2 CLI validation (temporary directory)
-/usr/bin/python3 /home/user/sentinel-stack/fritnet_hive.py init-c2-keys --privkey /tmp/test_priv.ed25519 --pubkey /tmp/test_pub.ed25519
-/usr/bin/python3 /home/user/sentinel-stack/fritnet_hive.py push-c2 --node BROADCAST --action ENFORCE_POSTURE --params '{"posture":"ELEVATED","reason":"dry-run check"}' --c2-privkey /tmp/test_priv.ed25519 --dry-run
+/usr/bin/python3 /path/to/sentinel-stack/fritnet_hive.py init-c2-keys --privkey /tmp/test_priv.ed25519 --pubkey /tmp/test_pub.ed25519
+/usr/bin/python3 /path/to/sentinel-stack/fritnet_hive.py push-c2 --node BROADCAST --action ENFORCE_POSTURE --params '{"posture":"ELEVATED","reason":"dry-run check"}' --c2-privkey /tmp/test_priv.ed25519 --dry-run
 
 # 5. Verify systemd unit syntax
-systemd-analyze verify /home/user/sentinel-stack/systemd/fritnet-client-ai.service /home/user/sentinel-stack/systemd/fritnet-host-hive.service
+systemd-analyze verify /path/to/sentinel-stack/systemd/fritnet-client-ai.service /path/to/sentinel-stack/systemd/fritnet-host-hive.service
 ```
 
 ---
@@ -99,5 +99,28 @@ systemd-analyze verify /home/user/sentinel-stack/systemd/fritnet-client-ai.servi
 ## 5. Untouched Boundaries Confirmation
 
 - **Live host OS state**: `/etc/sudoers.d/*`, live kernel `nftables` tables, and `/etc/systemd/system/*` were **not** modified during implementation or testing.
-- **Sibling repository**: `/home/user/sentinel-console` remained completely untouched (`git status --short` clean).
+- **Sibling repository**: `/path/to/sentinel-console` remained completely untouched (`git status --short` clean).
 - **Out-of-scope components**: 32-bit legacy paths and existing SFTP/HTTP update mechanisms (`updater/suite_updater.py`, `scripts/mirror_sftp.py`, `website-sentinel-agent/`) were not modified.
+
+---
+
+## 6. R5 Security Hardening & Public Repo Hygiene
+
+- **Verified Workstation Bootstrap & Ollama Verification**:
+  - Removed `curl ... | sudo bash` instructions from `/workstation` and `/workstation/install.sh`; added Ed25519-signed `/workstation/install.sh.sig`; verified `fritshield-unity-node.deb` SHA-256 against the signed `/workstation/version` manifest (and pinned APT keyring SHA-256).
+  - Removed `curl https://ollama.com/install.sh | sh` from `install-client.sh` and `deb_builder/build_debs.py`, replacing it with checksum-verified pinned tarball installation (`OLLAMA_VERSION` + `OLLAMA_TGZ_SHA256`).
+  - Added `config/ollama_model_digests.json` and `sentinel_modules/ollama_verify.py` (`verify_ollama_model_digest()`) to verify Ollama `/api/tags` digests fail-closed.
+- **Node Pairing, Rate Limiting & HMAC Replay Protection**:
+  - Enforced TLS for non-loopback `/hive/v1/pair` requests (`403 tls_required_for_pairing`), added per-IP sliding-window rate limits (`429`) on `/hive/v1/pair` and failed HMAC attempts with `ForensicLedger` logging.
+  - Added automatic `nonce` + `signed_at` injection in `sign_hive_payload()` and enforced timestamp skew + replay-nonce rejection (`_verify_hive_replay_and_skew()`) on `/hive/v1/handshake`, `/hive/v1/sniper/comm`, `/hive/v1/cloud_escalate`, `/hive/v1/tasks/poll`, and `/hive/v1/tasks/result`.
+  - Restricted `cloud_escalate` routing (`prefer_cloud`, `cloud_provider`, `cloud_model`) to Host policy, added per-node quotas, and enforced secret redaction + audit logging on cloud egress.
+- **Sniper Trust Boundaries**:
+  - Removed single-node LLM `learned_skill_rule` activation from `handle_sniper_comm()`. Blocked broad/security-critical patterns from `benign_noise` suppression; required `>=2` independent corroborating nodes + explicit operator approval (`approve_learned_skill_rule()`) with TTL expiry and revocation (`revoke_learned_skill_rule()`).
+  - Required explicit human operator approval for `ENFORCE_POSTURE(CONTAINMENT)` and `QUARANTINE_NODE` (never auto-approved from node-self-reported `awareness_snapshot`), preserving safe interim `ELEVATED` posture.
+  - Strengthened runtime system prompts in `sniper_engine.py` and `fritnet_host_hive.py` with no-hallucination, strict-JSON, allowlist, and untrusted-input fencing guardrails.
+- **Service Hardening, Updater, HUD, `agent_hands.py`, & Secret Isolation**:
+  - Added `systemd/ollama-hardening.conf` and hardened `systemd/fritshield-updater.service` (`ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies`, resource caps, `OLLAMA_HOST=127.0.0.1:11434`).
+  - Made `updater/suite_updater.py` fail-closed by default (`require_verified_updates=True`, no env-var bypass) and tightened `self_healer.py` defaults (`auto_apply_config_rules=False`, `default_max_risk="low"`).
+  - Required auth on all Unity HUD `/api/v1/*` GET endpoints, removed unauthenticated token injection into `GET /`, and added `HttpOnly; SameSite=Strict` session cookie bootstrap.
+  - Replaced `agent_hands.py` `run_bash` `shell=True` with strict argv allowlist (`shell=False`), metacharacter rejection, and child environment secret scrubbing.
+  - Decoupled `cloud_providers.py` and `knowledge_trainer.py` from `website-sentinel-agent/.env`, enforced `redact_secrets()` before Gemini calls in `website-sentinel-agent/sentinel_agent.py`, narrowed UFW SSH rules and `auth_guard.trusted_cidrs`, and scrubbed personal/lab references across public repos.

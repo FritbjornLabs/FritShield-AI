@@ -65,11 +65,9 @@ def _read_dotenv_keys(env_files: Optional[Sequence[Path | str]] = None) -> Dict[
     if env_files is not None:
         candidates = [Path(p).expanduser() for p in env_files]
     else:
-        repo_root = Path(__file__).resolve().parent.parent
+        # Only read sentinel-healer's own .env; never cross-read other components' .env files (e.g. website-sentinel-agent).
         candidates = [
             Path("/etc/sentinel-healer/.env"),
-            repo_root / "website-sentinel-agent" / ".env",
-            Path("~/sentinel-stack/website-sentinel-agent/.env").expanduser(),
         ]
     found: Dict[str, str] = {}
     seen: set[str] = set()

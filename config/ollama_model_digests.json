@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "description": "Pinned Ollama base and Sniper model digests (SHA-256 from /api/tags). Populate digests from your verified Host Ollama instance; when a model is pinned here, verify_ollama_model_digest() fails closed on mismatch.",
+  "require_pin_for_all_models": false,
+  "models": {
+    "gemma4:e2b": {
+      "digest": "",
+      "notes": "Base model for gemma4-fast; pin SHA-256 digest after verified pull via `ollama list` or `/api/tags`"
+    },
+    "gemma4-fast": {
+      "digest": "",
+      "notes": "Host/Workstation fast Sniper model built from ollama/Modelfile.gemma4-fast"
+    },
+    "gemma4-smart": {
+      "digest": "",
+      "notes": "Host reasoning Sniper model built from ollama/Modelfile.gemma4-smart"
+    },
+    "qwen2.5:0.5b": {
+      "digest": "",
+      "notes": "Lightweight workstation Tier-1 model"
+    },
+    "qwen2.5:1.5b": {
+      "digest": "",
+      "notes": "Standard workstation Tier-1 model"
+    }
+  }
+}

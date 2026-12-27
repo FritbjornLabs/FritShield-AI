@@ -128,7 +128,7 @@ def load_updater_config(conf_path: str = DEFAULT_UPDATER_CONF) -> Dict[str, Any]
         "unity_disabled": False,
         "disabled_components": [],
         "components": {},
-        "require_verified_updates": None,
+        "require_verified_updates": True,
         "allowed_signers_path": DEFAULT_ALLOWED_SIGNERS_PATH,
         "gpg_homedir": DEFAULT_GPG_HOMEDIR,
         "approved_updates_path": DEFAULT_APPROVED_UPDATES_PATH,
@@ -910,12 +910,9 @@ def update_single_repo(
         )
         return {"name": name, "path": path, "status": "dirty_skipped", "commit": old_sha, "behind": behind}
 
-    env_req_ver = os.environ.get("FRITSHIELD_REQUIRE_VERIFIED_UPDATES", "").strip().lower() in ("1", "true", "yes")
-    must_verify = (
-        bool(require_verified)
-        if require_verified is not None
-        else ((os.geteuid() == 0 or env_req_ver) and reconciler is _default_reconciler)
-    )
+    # Fail-closed by default: require cryptographic verification (signed commit/tag or pinned approved SHA)
+    # with no environment-variable bypass.
+    must_verify = True if require_verified is None else bool(require_verified)
     verification_method = "not_required"
     if must_verify:
         cand_rev = _run_git(path, ["rev-parse", "--verify", f"{target_ref}^{{commit}}"], timeout=10)

@@ -585,6 +585,10 @@ systemctl unmask sentinel-healer.service fritnet-host-hive.service fritshield-up
 install -m 644 "${SCRIPT_DIR}/systemd/sentinel-healer.service" /etc/systemd/system/sentinel-healer.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritnet-host-hive.service" /etc/systemd/system/fritnet-host-hive.service
 install -m 644 "${SCRIPT_DIR}/systemd/fritshield-updater.service" /etc/systemd/system/fritshield-updater.service
+if [ -f "${SCRIPT_DIR}/systemd/ollama-hardening.conf" ]; then
+    install -d -m 755 /etc/systemd/system/ollama.service.d
+    install -m 644 "${SCRIPT_DIR}/systemd/ollama-hardening.conf" /etc/systemd/system/ollama.service.d/99-fritshield-hardening.conf
+fi
 systemctl daemon-reload
 
 # Initialize or refresh SHA-256 baseline & Golden-Master Vault so newly installed units & watched globs are vaulted cleanly
