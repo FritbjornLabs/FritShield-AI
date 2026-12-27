@@ -6,10 +6,10 @@
 
 ### Roadmap Item: Hive Compute Routing & Resource Telemetry
 
-**Objective:** Enable lightweight client nodes (e.g., dual-core `qwen2.5` nodes) to share processing load by offloading heavy AI inference tasks to the Hive Host or idle higher-tier peer nodes (e.g., `gemma4` nodes) over the local LAN (`192.168.50.0/24`), without using brittle model sharding.
+**Objective:** Enable lightweight client nodes (e.g., dual-core `qwen2.5` nodes) to share processing load by offloading heavy AI inference tasks to the Hive Host or idle higher-tier peer nodes (e.g., `gemma4` nodes) over the local LAN (`192.0.2.0/24`), without using brittle model sharding.
 
 **Phase 1: Heartbeat Telemetry Extension (`fritnet-client-ai.service`)**
-* Extend the existing `c2_poll` heartbeat payload sent to `http://192.168.50.10:8790` with a `compute_profile` JSON object reporting: `hardware_tier`, `model_loaded`, `cpu_load_1m`, `ram_available_mb`, `gpu_vram_free_mb`, `queue_depth`, and `accepts_offload` (boolean).
+* Extend the existing `c2_poll` heartbeat payload sent to `http://192.0.2.10:8790` with a `compute_profile` JSON object reporting: `hardware_tier`, `model_loaded`, `cpu_load_1m`, `ram_available_mb`, `gpu_vram_free_mb`, `queue_depth`, and `accepts_offload` (boolean).
 * Reuse existing Hive authentication tokens; do not trigger `/hive/v1/pair`.
 * Host-side (`fritnet_hive.py`) caches the latest `compute_profile` per node ID in memory with a 60-second staleness TTL and exposes it to `FritShield-HUD`.
 
@@ -27,7 +27,7 @@
 
 **Hardening & Constraints**
 * Keep Host and Hive Node roles mutually exclusive in the unified installer (client nodes must never enable `fritnet-host-hive.service`).
-* Restrict `/hive/v1/inference/offload` via existing UFW rules to `192.168.50.0/24`.
+* Restrict `/hive/v1/inference/offload` via existing UFW rules to `192.0.2.0/24`.
 * Offloaded inference must be strictly read-only analysis returning JSON; executing peers must never gain shell (`pkexec`) or command rights over the requesting node.
 * Keep `c2_poll_ok: true` token persistence intact.
 
