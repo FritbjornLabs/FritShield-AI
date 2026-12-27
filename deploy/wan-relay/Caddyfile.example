@@ -1,0 +1,20 @@
+# FritShield Single-Tenant WAN Relay — Caddy Reverse Proxy Example
+# Replace relay.example.com with your domain pointed at your VPS.
+# Caddy automatically provisions and renews publicly trusted Let's Encrypt TLS.
+
+relay.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # Forward only to loopback WanRelayServer
+    reverse_proxy 127.0.0.1:8890 {
+        flush_interval -1
+    }
+}

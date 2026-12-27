@@ -1,0 +1,11 @@
+# Copy to /etc/fritshield-wan-relay/wan-relay.env (chmod 0600, owned by root:fritshield-relay)
+# Generate a strong random secret: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+
+WAN_RELAY_HOST_SECRET=REPLACE_WITH_32_BYTE_RANDOM_SECRET
+WAN_RELAY_BIND=127.0.0.1
+WAN_RELAY_PORT=8890
+WAN_RELAY_RATE_LIMIT=60
+
+# Optional: set to your PWA origin if your phone PWA is loaded from a different origin
+# (e.g., https://relay.example.com or your LAN PWA origin). Leave blank for same-origin only.
+WAN_RELAY_CORS_ORIGIN=

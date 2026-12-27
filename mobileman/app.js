@@ -3,6 +3,7 @@
 
 import { ensureKey, loadKey, forgetKey, hasWebCrypto, sha256Hex } from './crypto.js';
 import { api, hello, publicPost, askStream, Poller, ApiError, setDeviceId, onAuthFailure, normTsMs } from './api.js';
+import { fetchVerifiedWanEndpoint, registerWanWebPush, loadWanNonSecretCfg, saveWanNonSecretCfg } from './wan.js';
 
 // ---------------------------------------------------------------- constants
 const CFG_KEY = 'fsmm.cfg.v1';
@@ -147,6 +148,9 @@ const S = {
   installEvt: null,
   authBroken: false,
   hostReachable: null,
+  lastLanSyncAt: 0,
+  wanVerifiedFp: '',
+  wanPollTimer: null,
 };
 function saveCfg() { try { localStorage.setItem(CFG_KEY, JSON.stringify(S.cfg)); } catch (_) { /* quota */ } }
 const paired = () => !!(S.cfg.device_id && S.cfg.role && S.key);
@@ -162,24 +166,40 @@ function saveEvents() { try { localStorage.setItem(EVENTS_KEY, JSON.stringify(S.
 function setConn(state, text) {
   const pill = $('conn-pill');
   const dot = $('conn-dot');
-  pill.className = `pill ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : state === 'warn' ? 'warn' : ''}`;
+  pill.className = `pill ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : state === 'warn' ? 'warn' : state === 'info' ? 'info' : ''}`;
   dot.className = `dot ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : state === 'off' ? 'off' : ''}`;
   $('conn-text').textContent = text;
 }
 function refreshConn() {
-  if (!paired()) return setConn('off', 'Unpaired');
-  if (S.authBroken) return setConn('bad', 'Unauthorized');
-  if (!navigator.onLine) return setConn('warn', 'Offline');
-  if (S.hostReachable === false) return setConn('warn', 'Host unreachable');
-  if (S.hostReachable === true) return setConn('ok', S.cfg.role === 'mobile_operator' ? 'Operator' : 'Viewer');
+  const offLanBanner = $('banner-offlan');
+  if (S.tab === 'wan' && S.wanVerifiedFp) {
+    show(offLanBanner, false);
+    return setConn('info', 'WAN · Read-Only');
+  }
+  if (!paired()) { show(offLanBanner, false); return setConn('off', 'Unpaired'); }
+  if (S.authBroken) { show(offLanBanner, false); return setConn('bad', 'Unauthorized'); }
+  if (!navigator.onLine) { show(offLanBanner, false); return setConn('warn', 'Offline'); }
+  if (S.hostReachable === false) {
+    const syncNote = S.lastLanSyncAt ? ` (last LAN sync ${fmtAgo(S.lastLanSyncAt)})` : '';
+    const txt = $('banner-offlan-text');
+    if (txt) txt.textContent = `Not on Host LAN — showing cached data${syncNote}.`;
+    show(offLanBanner, S.tab !== 'wan');
+    return setConn('warn', 'Off LAN');
+  }
+  if (S.hostReachable === true) {
+    show(offLanBanner, false);
+    return setConn('ok', S.cfg.role === 'mobile_operator' ? 'LAN · Operator' : 'LAN · Viewer');
+  }
+  show(offLanBanner, false);
   return setConn('warn', 'Connecting…');
 }
 function markReachable(ok) {
+  if (ok) S.lastLanSyncAt = Date.now();
   if (S.hostReachable !== ok) { S.hostReachable = ok; refreshConn(); }
 }
 
 // ---------------------------------------------------------------- tabs
-const TABS = ['fleet', 'chat', 'alerts', 'sensors', 'device'];
+const TABS = ['fleet', 'chat', 'alerts', 'wan', 'sensors', 'device'];
 function setTab(tab) {
   if (!TABS.includes(tab)) tab = 'fleet';
   S.tab = tab;
@@ -194,6 +214,7 @@ function setTab(tab) {
   if (tab === 'sensors') renderSensors();
   if (tab === 'device') { renderDevice(); if (isOperator()) loadDevices(); }
   if (tab === 'fleet' && paired()) refreshStatus();
+  refreshConn();
 }
 
 function renderPairGates() {
@@ -1214,6 +1235,137 @@ function wire() {
   $('btn-install').addEventListener('click', onInstall);
   $('btn-update').addEventListener('click', applyUpdate);
   $('btn-auth-device').addEventListener('click', () => setTab('device'));
+  $('btn-offlan-wan')?.addEventListener('click', () => setTab('wan'));
+  $('btn-offlan-retry')?.addEventListener('click', () => {
+    setConn('warn', 'Connecting…');
+    refreshStatus();
+  });
+
+  // WAN Read-Only Pilot controls
+  const wanCfg = loadWanNonSecretCfg();
+  if ($('wan-relay-url') && wanCfg.relayUrl) $('wan-relay-url').value = wanCfg.relayUrl;
+  if ($('wan-device-id')) $('wan-device-id').value = wanCfg.deviceId || S.cfg.device_id || '';
+  if ($('wan-host-pubkey') && wanCfg.hostPubkeyB64) $('wan-host-pubkey').value = wanCfg.hostPubkeyB64;
+  if ($('wan-vapid-pubkey') && wanCfg.vapidPubkey) $('wan-vapid-pubkey').value = wanCfg.vapidPubkey;
+
+  const getWanCreds = () => {
+    const creds = {
+      relayBaseUrl: ($('wan-relay-url')?.value || '').trim(),
+      deviceId: ($('wan-device-id')?.value || '').trim(),
+      deviceHmacKey: ($('wan-device-key')?.value || '').trim(),
+      hostPubkeyB64: ($('wan-host-pubkey')?.value || '').trim(),
+      vapidPubkey: ($('wan-vapid-pubkey')?.value || '').trim(),
+    };
+    saveWanNonSecretCfg({
+      relayUrl: creds.relayBaseUrl,
+      deviceId: creds.deviceId,
+      hostPubkeyB64: creds.hostPubkeyB64,
+      vapidPubkey: creds.vapidPubkey,
+    });
+    return creds;
+  };
+
+  const pollWan = async () => {
+    const errEl = $('wan-error');
+    const pill = $('wan-verify-pill');
+    const creds = getWanCreds();
+    if (!creds.relayBaseUrl || !creds.deviceId || !creds.deviceHmacKey || !creds.hostPubkeyB64) {
+      if (errEl) { errEl.textContent = 'Enter Relay URL (https://), Device ID, Device HMAC Key, and Pinned Host Ed25519 Public Key.'; show(errEl, true); }
+      return;
+    }
+    const btn = $('btn-wan-refresh');
+    if (btn) btn.disabled = true;
+    show(errEl, false);
+    try {
+      const [stRes, ndRes, evRes] = await Promise.all([
+        fetchVerifiedWanEndpoint({ ...creds, route: '/wan/v1/status' }),
+        fetchVerifiedWanEndpoint({ ...creds, route: '/wan/v1/nodes' }),
+        fetchVerifiedWanEndpoint({ ...creds, route: '/wan/v1/events' }),
+      ]);
+      const fail = !stRes.ok ? stRes : (!ndRes.ok ? ndRes : (!evRes.ok ? evRes : null));
+      if (fail) {
+        S.wanVerifiedFp = '';
+        if (pill) { pill.className = 'pill bad'; pill.textContent = 'UNVERIFIED / ERROR'; }
+        if (errEl) { errEl.textContent = fail.error; show(errEl, true); }
+        refreshConn();
+        return;
+      }
+      S.wanVerifiedFp = stRes.hostFingerprint || 'verified';
+      if (pill) { pill.className = 'pill info'; pill.textContent = `Ed25519 VERIFIED · ${S.wanVerifiedFp.slice(0, 12)}`; }
+      const ls = $('wan-last-sync');
+      if (ls) { ls.textContent = `Last verified sync: ${new Date().toLocaleTimeString()}`; show(ls, true); }
+
+      const st = stRes.data || {};
+      const kv = $('wan-status-kv');
+      if (kv) {
+        kv.replaceChildren(
+          h('div', {}, 'Host posture'), h('div', {}, str(st.host_posture || '—')),
+          h('div', {}, 'Safe mode'), h('div', {}, st.safe_mode ? 'ENGAGED' : 'OFF'),
+          h('div', {}, 'Nodes online'), h('div', {}, `${str(st.nodes_online ?? 0)} / ${str(st.nodes_total ?? 0)}`),
+          h('div', {}, 'Rule version'), h('div', {}, `v${str(st.rule_version ?? 0)}`),
+        );
+        show($('wan-status-card'), true);
+      }
+
+      const nodes = Array.isArray(ndRes.data?.nodes) ? ndRes.data.nodes : [];
+      const nl = $('wan-nodes-list');
+      if (nl) {
+        nl.replaceChildren(...(nodes.length
+          ? nodes.map((n) => h('div', { class: 'list-item' },
+              `${str(n.node_id)} — ${str(n.posture)} (${str(n.verdict)})`,
+              h('div', { class: 'sub', text: `${n.online ? 'online' : 'offline'} · score=${str(n.attestation_score)}` })))
+          : [h('div', { class: 'empty', text: 'No nodes reported.' })]));
+        show($('wan-nodes-card'), true);
+      }
+
+      const evs = Array.isArray(evRes.data?.events) ? evRes.data.events : [];
+      const el = $('wan-events-list');
+      if (el) {
+        el.replaceChildren(...(evs.length
+          ? evs.map((ev) => h('div', { class: 'list-item' },
+              `[${str(ev.severity).toUpperCase()}] ${str(ev.title)}`,
+              h('div', { class: 'sub', text: [ev.category, fmtTime(ev.timestamp)].filter(Boolean).join(' · ') })))
+          : [h('div', { class: 'empty', text: 'No recent WAN alerts.' })]));
+        show($('wan-events-card'), true);
+      }
+      refreshConn();
+    } catch (err) {
+      if (errEl) { errEl.textContent = `WAN poll failed: ${errText(err)}`; show(errEl, true); }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  $('btn-wan-refresh')?.addEventListener('click', pollWan);
+  $('tg-wan-poll')?.addEventListener('change', (e) => {
+    if (S.wanPollTimer) { clearInterval(S.wanPollTimer); S.wanPollTimer = null; }
+    if (e.target.checked) {
+      pollWan();
+      S.wanPollTimer = setInterval(() => { if (!document.hidden) pollWan(); }, 30000);
+    }
+  });
+  $('btn-wan-push')?.addEventListener('click', async () => {
+    const creds = getWanCreds();
+    const st = $('wan-push-status');
+    if (!creds.relayBaseUrl || !creds.deviceId || !creds.deviceHmacKey || !creds.hostPubkeyB64 || !creds.vapidPubkey) {
+      if (st) { st.textContent = 'Fill Relay URL, Device ID, Device HMAC Key, Host Public Key, and VAPID Public Key first.'; show(st, true); }
+      return;
+    }
+    if (st) { st.textContent = 'Registering wake-up push...'; show(st, true); }
+    const res = await registerWanWebPush({
+      relayBaseUrl: creds.relayBaseUrl,
+      vapidPublicKey: creds.vapidPubkey,
+      deviceId: creds.deviceId,
+      deviceHmacKey: creds.deviceHmacKey,
+      hostPubkeyB64: creds.hostPubkeyB64,
+    });
+    if (st) {
+      st.textContent = res.ok
+        ? 'Wake-up push enabled (generic lock-screen-safe alerts only).'
+        : `Push registration failed: ${res.error}`;
+      show(st, true);
+    }
+  });
   $('btn-save-ssh-key')?.addEventListener('click', async () => {
     const val = $('inp-update-ssh-key').value.trim();
     if (!val) { toast('Enter an OpenSSH public key.', 'bad'); return; }
@@ -1261,7 +1413,7 @@ async function boot() {
     }
     const hint = $('ssh-hint-note');
     if (hint) {
-      hint.textContent = `SSH login prefilled: ssh ${hs.ssh_user || 'someone'}@${hs.ssh_host || location.hostname} -p ${hs.ssh_port || 22}`;
+      hint.textContent = `SSH login prefilled: ssh ${hs.ssh_user || 'user'}@${hs.ssh_host || location.hostname} -p ${hs.ssh_port || 22}`;
     }
   }
   if (!paired()) {

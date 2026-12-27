@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'" />
     <meta name="theme-color" content="#10b981" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -35,7 +35,14 @@
       <span id="banner-update-text">Update available</span>
       <button id="btn-update" class="btn btn-emerald btn-sm" type="button">Update now</button>
     </div>
-    <div id="banner-offline" class="banner banner-warn hidden" role="status">Offline — showing cached data. Reconnect to your LAN.</div>
+    <div id="banner-offline" class="banner banner-warn hidden" role="status">Offline — showing cached data. Reconnect to your LAN or internet.</div>
+    <div id="banner-offlan" class="banner banner-warn hidden" role="status">
+      <span id="banner-offlan-text">Not on Host LAN — showing cached data.</span>
+      <div class="btn-row">
+        <button id="btn-offlan-wan" class="btn btn-cyan btn-sm" type="button">WAN Read-Only</button>
+        <button id="btn-offlan-retry" class="btn btn-ghost btn-sm" type="button">Retry LAN</button>
+      </div>
+    </div>
     <div id="banner-auth" class="banner banner-danger hidden" role="alert">
       <span id="banner-auth-text">This device is no longer authorized.</span>
       <button id="btn-auth-device" class="btn btn-ghost btn-sm" type="button">Open Device</button>
@@ -219,12 +226,74 @@
           <button id="btn-forget" class="btn btn-danger" type="button">Forget keys &amp; unpair</button>
         </div>
       </section>
+
+      <!-- WAN READ-ONLY PILOT -->
+      <section id="panel-wan" class="panel hidden" aria-labelledby="tab-wan">
+        <div class="card">
+          <div class="row-between">
+            <div>
+              <div class="kicker">WAN Reporting Pilot</div>
+              <h2>Read-Only Relay View</h2>
+            </div>
+            <span id="wan-verify-pill" class="pill">READ-ONLY · UNCONNECTED</span>
+          </div>
+          <p class="muted">Connects over HTTPS to your self-hosted single-tenant VPS relay when away from home Wi-Fi. All responses must pass pinned Host Ed25519 signature verification. No mutating actions exist in this zone.</p>
+
+          <label for="wan-relay-url">Single-Tenant Relay URL (HTTPS)</label>
+          <input id="wan-relay-url" type="url" placeholder="https://relay.example.com" spellcheck="false" />
+
+          <label for="wan-device-id">Paired Device ID</label>
+          <input id="wan-device-id" type="text" placeholder="phone-01" spellcheck="false" />
+
+          <label for="wan-device-key">Device HMAC Key (kept in memory only)</label>
+          <input id="wan-device-key" type="password" placeholder="paired device key" autocomplete="off" />
+
+          <label for="wan-host-pubkey">Pinned Host Ed25519 Public Key (Base64)</label>
+          <input id="wan-host-pubkey" type="text" placeholder="pinned during LAN pairing" spellcheck="false" />
+
+          <label for="wan-vapid-pubkey">Relay VAPID Public Key (Optional — generic wake-up push)</label>
+          <div class="btn-row">
+            <input id="wan-vapid-pubkey" type="text" placeholder="VAPID public key from your VPS relay" spellcheck="false" style="flex:1;min-width:180px;" />
+            <button id="btn-wan-push" class="btn btn-cyan btn-sm" type="button">Enable Push</button>
+          </div>
+          <div id="wan-push-status" class="small muted mt hidden"></div>
+
+          <div class="btn-row mt">
+            <button id="btn-wan-refresh" class="btn btn-emerald btn-sm" type="button">Refresh Signed Snapshot</button>
+            <label class="toggle" style="margin:0;">
+              <input id="tg-wan-poll" type="checkbox" />
+              <span>Foreground poll (30s)</span>
+            </label>
+          </div>
+          <div id="wan-last-sync" class="small muted mt hidden"></div>
+          <div id="wan-error" class="note bad mt hidden"></div>
+        </div>
+
+        <div class="card hidden" id="wan-status-card">
+          <div class="kicker">Host Summary (Ed25519 Verified)</div>
+          <h2>Posture &amp; Fleet Health</h2>
+          <div id="wan-status-kv" class="kv"></div>
+        </div>
+
+        <div class="card hidden" id="wan-nodes-card">
+          <div class="kicker">Allowlisted Fields Only</div>
+          <h2>Fleet Nodes</h2>
+          <div id="wan-nodes-list" class="list"></div>
+        </div>
+
+        <div class="card hidden" id="wan-events-card">
+          <div class="kicker">Scrubbed Telemetry</div>
+          <h2>Recent WAN Alerts</h2>
+          <div id="wan-events-list" class="list"></div>
+        </div>
+      </section>
     </main>
 
     <nav class="tabbar" role="tablist" aria-label="Sections">
       <button class="tab" id="tab-fleet" data-tab="fleet" type="button" role="tab"><span class="ti">◈</span><span>Fleet</span></button>
       <button class="tab" id="tab-chat" data-tab="chat" type="button" role="tab"><span class="ti">✉</span><span>Chat</span></button>
       <button class="tab" id="tab-alerts" data-tab="alerts" type="button" role="tab"><span class="ti">⚠</span><span>Alerts</span><span id="alert-badge" class="badge hidden">0</span></button>
+      <button class="tab" id="tab-wan" data-tab="wan" type="button" role="tab"><span class="ti">🌐</span><span>WAN</span></button>
       <button class="tab" id="tab-sensors" data-tab="sensors" type="button" role="tab"><span class="ti">◎</span><span>Sensors</span></button>
       <button class="tab" id="tab-device" data-tab="device" type="button" role="tab"><span class="ti">⚙</span><span>Device</span></button>
     </nav>

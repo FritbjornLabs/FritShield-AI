@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
+import signal
+import sys
 import threading
 import time
 import urllib.error
@@ -23,6 +26,7 @@ import urllib.request
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from sentinel_modules.wan_adapter import (
@@ -50,6 +54,7 @@ class WanRelayServer:
         rate_limit_per_min: int = 60,
         push_sender: Optional[Any] = None,
         push_coalescer: Optional[PushAlertCoalescer] = None,
+        cors_allowed_origin: str = "",
     ) -> None:
         if not host_relay_secret or len(host_relay_secret) < 16:
             raise ValueError("host_relay_secret must be at least 16 characters")
@@ -60,6 +65,7 @@ class WanRelayServer:
         self.rate_limit_per_min = max(1, int(rate_limit_per_min))
         self.push_sender = push_sender
         self.push_coalescer = push_coalescer or PushAlertCoalescer(min_interval_sec=60.0, max_per_hour=12)
+        self.cors_allowed_origin = str(cors_allowed_origin or "").strip()
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -90,16 +96,39 @@ class WanRelayServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
-            def _send_json(self, status: int, obj: Dict[str, Any]) -> None:
+            def _send_cors_headers(self, route: str) -> None:
+                if relay.cors_allowed_origin and route.startswith("/wan/v1/"):
+                    self.send_header("Access-Control-Allow-Origin", relay.cors_allowed_origin)
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header(
+                        "Access-Control-Allow-Headers",
+                        "Content-Type, X-FS-Device-Id, X-FS-Nonce, X-FS-Timestamp, X-FS-Signature",
+                    )
+                    self.send_header("Vary", "Origin")
+
+            def _send_json(self, status: int, obj: Dict[str, Any], *, route: str = "") -> None:
                 raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
+                self._send_cors_headers(route or self.path.split("?", 1)[0])
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(raw)
                 self.close_connection = True
+
+            def do_OPTIONS(self) -> None:
+                route = self.path.split("?", 1)[0]
+                if route.startswith("/wan/v1/") and relay.cors_allowed_origin:
+                    self.send_response(HTTPStatus.NO_CONTENT)
+                    self._send_cors_headers(route)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
+                self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "cors_not_allowed"}, route=route)
 
             def _read_json(self) -> Optional[Dict[str, Any]]:
                 try:
@@ -348,3 +377,129 @@ class HostWanRelayClient:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+
+def _load_or_create_wan_host_key(key_path: Path):
+    """Loads or creates a 0600 Ed25519 private key for Host WAN response signing."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    if key_path.exists():
+        raw = key_path.read_bytes()
+        return serialization.load_pem_private_key(raw, password=None)
+    priv = Ed25519PrivateKey.generate()
+    pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(pem)
+    return priv
+
+
+def start_host_wan_relay_if_configured(hive: Any) -> Optional[HostWanRelayClient]:
+    """
+    Opt-in Host outbound WAN relay connector.
+    Dormant unless both `FRITSHIELD_WAN_RELAY_URL` (https://...) and
+    `FRITSHIELD_WAN_HOST_SECRET` (>=16 chars) are set in the environment.
+    """
+    relay_url = os.environ.get("FRITSHIELD_WAN_RELAY_URL", "").strip()
+    host_secret = os.environ.get("FRITSHIELD_WAN_HOST_SECRET", "").strip()
+    if not relay_url or not host_secret:
+        return None
+    if not relay_url.startswith("https://"):
+        print("[fritnet-host-hive] WARNING: FRITSHIELD_WAN_RELAY_URL must use https://; WAN relay disabled.", file=sys.stderr, flush=True)
+        return None
+    if len(host_secret) < 16:
+        print("[fritnet-host-hive] WARNING: FRITSHIELD_WAN_HOST_SECRET must be >=16 chars; WAN relay disabled.", file=sys.stderr, flush=True)
+        return None
+
+    key_path = Path(os.environ.get("FRITSHIELD_WAN_HOST_KEY_PATH", "/var/lib/sentinel-healer/wan_host_ed25519.key"))
+    priv_key = _load_or_create_wan_host_key(key_path)
+
+    devices_path = Path(os.environ.get("FRITSHIELD_WAN_DEVICES_JSON", "/var/lib/sentinel-healer/wan_devices.json"))
+
+    def _device_key_lookup(device_id: str) -> Optional[str]:
+        if not devices_path.exists():
+            return None
+        try:
+            data = json.loads(devices_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                val = data.get(device_id)
+                return str(val) if isinstance(val, str) and val else None
+        except Exception:
+            return None
+        return None
+
+    def _snapshot_provider() -> Dict[str, Any]:
+        try:
+            if hasattr(hive, "build_hud_snapshot"):
+                return hive.build_hud_snapshot()
+        except Exception:
+            pass
+        return {"posture": {"host_posture": "NORMAL"}, "nodes": {}, "rule_version": 0, "events": []}
+
+    adapter = HostWanReadOnlyAdapter(
+        host_private_key=priv_key,
+        device_key_lookup=_device_key_lookup,
+        snapshot_provider=_snapshot_provider,
+    )
+    client = HostWanRelayClient(
+        relay_base_url=relay_url,
+        host_relay_secret=host_secret,
+        adapter=adapter,
+    )
+    client.start()
+    print(
+        f"[fritnet-host-hive] WAN Read-Only Relay client active (outbound HTTPS -> {relay_url} | "
+        f"host_fp={adapter.host_fingerprint[:16]} | host_pubkey_b64={adapter.host_public_key_b64})",
+        flush=True,
+    )
+    return client
+
+
+def main() -> int:
+    """CLI entrypoint for running `WanRelayServer` on a single-tenant VPS."""
+    host_secret = os.environ.get("WAN_RELAY_HOST_SECRET", "").strip()
+    if len(host_secret) < 16:
+        print("ERROR: WAN_RELAY_HOST_SECRET must be set (>= 16 chars).", file=sys.stderr)
+        return 2
+    bind_host = os.environ.get("WAN_RELAY_BIND", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.environ.get("WAN_RELAY_PORT", "8890"))
+    rate_limit = int(os.environ.get("WAN_RELAY_RATE_LIMIT", "60"))
+    cors_origin = os.environ.get("WAN_RELAY_CORS_ORIGIN", "").strip()
+
+    srv = WanRelayServer(
+        host_relay_secret=host_secret,
+        bind_host=bind_host,
+        port=port,
+        rate_limit_per_min=rate_limit,
+        cors_allowed_origin=cors_origin,
+    )
+    addr, bound_port = srv.start()
+    print(
+        f"[fritshield-wan-relay] Listening on {addr}:{bound_port} "
+        f"(rate_limit={rate_limit}/min, cors={'set' if cors_origin else 'same-origin-only'})",
+        flush=True,
+    )
+
+    stop_ev = threading.Event()
+
+    def _sig(*_a: Any) -> None:
+        stop_ev.set()
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    try:
+        while not stop_ev.is_set():
+            stop_ev.wait(1.0)
+    finally:
+        srv.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
