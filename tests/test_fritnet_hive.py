@@ -428,8 +428,8 @@ class TestFritnetTwoTierHive(unittest.TestCase):
 
         hive = FritnetHostHive()
         hive.auto_clam_on_redflag = True
-        tok_idle = hive.register_node("ws-idle", token="tok-idle-0123456789abcdef")
-        tok_busy = hive.register_node("ws-busy", token="tok-busy-0123456789abcdef")
+        tok_idle = hive.register_node("ws-idle", token="tok-idle-0123456789abcdef")  # gitleaks:allow (synthetic test fixture)
+        tok_busy = hive.register_node("ws-busy", token="tok-busy-0123456789abcdef")  # gitleaks:allow (synthetic test fixture)
 
         idle_client = FritnetClientAI(
             node_id="ws-idle",
