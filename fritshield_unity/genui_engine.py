@@ -60,6 +60,7 @@ ALLOWED_WIDGET_TYPES: Set[str] = {
     "service_matrix",
     "updater_card",
     "skill_audit_log",
+    "mobileman_reach",
     # Composable generative panel type (renders arbitrary validated component trees)
     "composed",
 }
@@ -562,6 +563,16 @@ DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
             {"id": "w4", "type": "fleet_map", "title": "Host Hub Connection & Pairing", "col_span": 6},
             {"id": "w5", "type": "quarantine_manager", "title": "ClamAV Quick Scan", "col_span": 6},
             {"id": "w6", "type": "skill_audit_log", "title": "Recent Actions", "col_span": 12},
+        ],
+    },
+    "mobileman_reach": {
+        "schema_version": 2,
+        "name": "MobileMan Capabilities & WAN Reach",
+        "description": "Register and manage MobileMan LAN pairing, Host Ed25519 WAN identity, single-tenant VPS relay reach, and per-phone read-only WAN credentials.",
+        "widgets": [
+            {"id": "w1", "type": "mobileman_reach", "title": "MobileMan WAN Reach & Phone Registration", "subtitle": "Host-only read-only WAN provisioning, scannable QR codes & device revocation", "col_span": 12},
+            {"id": "w2", "type": "fleet_map", "title": "Connected Nodes & Mobile Companions", "col_span": 6},
+            {"id": "w3", "type": "skill_audit_log", "title": "Registration & Access Audit Trail", "col_span": 6},
         ],
     },
 }
@@ -2098,6 +2109,8 @@ def synthesize_genui_blueprint(
         )
 
     # 6. Named preset intents (preserving existing test expectations!)
+    if "mobileman" in low or ("wan" in low and ("reach" in low or "phone" in low or "relay" in low or "register" in low)):
+        return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["mobileman_reach"]), allowed_skill_ids=allowed_ids)
     if "sniper" in low:
         return validate_genui_blueprint(copy.deepcopy(DEFAULT_GENUI_PRESETS["sniper_ops"]), allowed_skill_ids=allowed_ids)
     if "rollback" in low or "health gate" in low or ("update" in low and ("fleet" in low or "node" in low)):

@@ -978,6 +978,11 @@ function parseHash() {
     ssh_host: p.get('ssh_host'),
     ssh_port: p.get('ssh_port'),
     ssh_key: p.get('ssh_key'),
+    wan_relay: p.get('wan_relay'),
+    wan_device: p.get('wan_device'),
+    wan_pubkey: p.get('wan_pubkey'),
+    wan_vapid: p.get('wan_vapid'),
+    wan_key: p.get('wan_key'),
   };
 }
 
@@ -1394,6 +1399,21 @@ async function boot() {
   if (S.cfg.device_id) setDeviceId(S.cfg.device_id);
 
   const hs = parseHash();
+  if (hs.wan_relay || hs.wan_device || hs.wan_pubkey || hs.wan_vapid || hs.wan_key) {
+    if (hs.wan_relay && $('wan-relay-url')) $('wan-relay-url').value = hs.wan_relay;
+    if (hs.wan_device && $('wan-device-id')) $('wan-device-id').value = hs.wan_device;
+    if (hs.wan_pubkey && $('wan-host-pubkey')) $('wan-host-pubkey').value = hs.wan_pubkey;
+    if (hs.wan_vapid && $('wan-vapid-pubkey')) $('wan-vapid-pubkey').value = hs.wan_vapid;
+    if (hs.wan_key && $('wan-device-key')) $('wan-device-key').value = hs.wan_key;
+    saveWanNonSecretCfg({
+      relayUrl: ($('wan-relay-url')?.value || '').trim(),
+      deviceId: ($('wan-device-id')?.value || '').trim(),
+      hostPubkeyB64: ($('wan-host-pubkey')?.value || '').trim(),
+      vapidPubkey: ($('wan-vapid-pubkey')?.value || '').trim(),
+    });
+    try { history.replaceState(null, '', `${location.pathname}#wan`); } catch (_) { /* ignore */ }
+    toast('WAN Read-Only settings prefilled from Host QR (key kept in memory only).', 'ok');
+  }
   if (hs.pair) {
     $('inp-code').value = hs.pair;
     S.pendingFp = hs.fp || null;
@@ -1435,7 +1455,9 @@ async function boot() {
   // Clock sync via public hello (bounded wait so offline launches stay instant).
   await Promise.race([hello().catch(() => {}), new Promise((r) => setTimeout(r, 2500))]);
 
-  if (paired()) {
+  if (hs.wan_relay || hs.wan_device || hs.wan_pubkey || hs.tab === 'wan') {
+    setTab('wan');
+  } else if (paired()) {
     $('brand-sub').textContent = `${S.cfg.device_id} · ${S.cfg.host || ''}`;
     setTab(TABS.includes(hs.tab) ? hs.tab : 'fleet');
     afterPaired();
