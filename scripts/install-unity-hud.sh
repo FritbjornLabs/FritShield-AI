@@ -332,7 +332,8 @@ cat > "${BIN_DIR}/fritshield-unity-ui" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 URL="${FRITSHIELD_UNITY_URL:-http://127.0.0.1:8797/}"
-HEALTH_URL="${URL%/}/api/v1/health"
+HEALTH_URL="${URL%/}/api/health"
+TOKEN_FILE="${HOME}/.local/state/fritshield-unity/session.token"
 PROFILE_DIR="${HOME}/.local/state/fritshield-unity/webapp-profile"
 
 is_healthy() {
@@ -365,12 +366,20 @@ if ! is_healthy && [[ -x "${HOME}/.local/bin/fritshield-unity-hud" ]]; then
     done
 fi
 
+LAUNCH_URL="${URL}"
+if [[ -f "${TOKEN_FILE}" && ! -L "${TOKEN_FILE}" ]]; then
+    SESSION_TOK="$(tr -d '[:space:]' < "${TOKEN_FILE}" 2>/dev/null || true)"
+    if [[ -n "${SESSION_TOK}" ]]; then
+        LAUNCH_URL="${URL%/}/?token=${SESSION_TOK}"
+    fi
+fi
+
 # Launch in standalone adjustable web-app window (Chromium/Chrome/Brave/Edge), else default browser
 for browser in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge microsoft-edge-stable; do
     if command -v "${browser}" >/dev/null 2>&1; then
         mkdir -p "${PROFILE_DIR}"
         exec "${browser}" \
-            --app="${URL}" \
+            --app="${LAUNCH_URL}" \
             --user-data-dir="${PROFILE_DIR}" \
             --class=FritShieldUnity \
             --window-size=1320,860 \
@@ -379,7 +388,7 @@ for browser in google-chrome google-chrome-stable chromium chromium-browser brav
 done
 
 if command -v xdg-open >/dev/null 2>&1; then
-    exec xdg-open "${URL}"
+    exec xdg-open "${LAUNCH_URL}"
 fi
 echo "FritShield Unity HUD: ${URL}"
 EOF

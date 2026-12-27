@@ -1096,6 +1096,20 @@ def create_unity_server(
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
 
     httpd = ThreadingHTTPServer((host, port), UnityRequestHandler)
+    if not rt.sandbox_mode:
+        try:
+            tok_dir = Path.home() / ".local" / "state" / "fritshield-unity"
+            tok_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(tok_dir, 0o700)
+            tok_file = tok_dir / "session.token"
+            if not tok_file.is_symlink():
+                fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(fd, (rt.token + "\n").encode("utf-8"))
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
     return httpd, rt
 
 

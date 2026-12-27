@@ -1264,6 +1264,13 @@ def run_client_sync_cycle(
                     handshake_resp = resp
                 else:
                     eff_outbox.mark_failed(did)
+            except urllib.error.HTTPError as http_exc:
+                if http_exc.code == 400:
+                    # Drop permanently rejected stale/replayed outbox item so fresh handshakes proceed
+                    eff_outbox.mark_sent(did)
+                    continue
+                eff_outbox.mark_failed(did)
+                break
             except Exception:
                 eff_outbox.mark_failed(did)
                 # Abort remaining queued digests this cycle on transport/timeout errors

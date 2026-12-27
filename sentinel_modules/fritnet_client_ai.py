@@ -2915,16 +2915,16 @@ class FritnetClientAI:
             result = {"checked": len(hashes), "matches": matches}
         elif ttype == "endpoint_check":
             host = str(payload.get("host", "")).strip()
-            port = int(payload.get("port", 443))
             if not host:
-                status = "failed"
-                result = {"error": "missing_host"}
+                host = "127.0.0.1"
+                port = int(payload.get("port") or 11434)
             else:
-                try:
-                    with socket.create_connection((host, port), timeout=min(5, int(task.get("max_runtime_sec", 10)))) as sock:
-                        result = {"host": host, "port": port, "reachable": True, "peer": str(sock.getpeername())}
-                except OSError as exc:
-                    result = {"host": host, "port": port, "reachable": False, "error": str(exc)}
+                port = int(payload.get("port") or 443)
+            try:
+                with socket.create_connection((host, port), timeout=min(5, int(task.get("max_runtime_sec", 10)))) as sock:
+                    result = {"host": host, "port": port, "reachable": True, "peer": str(sock.getpeername())}
+            except OSError as exc:
+                result = {"host": host, "port": port, "reachable": False, "error": str(exc)}
         elif ttype == "clam_scan":
             scan_paths = list(payload.get("paths") or ["/tmp", "/var/tmp", "/dev/shm"])
             result = self.run_clam_scan(

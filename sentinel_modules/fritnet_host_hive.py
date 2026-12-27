@@ -358,12 +358,14 @@ class FritnetHostHive:
         payload: Dict[str, Any],
         *,
         max_skew_sec: Optional[float] = None,
+        max_past_skew_sec: Optional[float] = None,
     ) -> Tuple[bool, str]:
         """
         Enforces timestamp skew checks and replay-protection nonce tracking on
         authenticated node HMAC endpoints (mirroring the C2 nonce-ledger design).
         """
-        skew_limit = float(max_skew_sec if max_skew_sec is not None else self.hive_max_skew_sec)
+        future_limit = float(max_skew_sec if max_skew_sec is not None else self.hive_max_skew_sec)
+        past_limit = float(max_past_skew_sec if max_past_skew_sec is not None else future_limit)
         now = time.time()
 
         # 1. Timestamp skew check (supports numeric signed_at/epoch or ISO-8601 timestamp)
@@ -384,22 +386,24 @@ class FritnetHostHive:
                     ts_val = dt.timestamp()
                 except Exception:
                     return False, "invalid_timestamp_format"
-        if ts_val is not None and abs(now - ts_val) > skew_limit:
-            self._record_ledger(
-                "hive_replay_or_skew",
-                "high",
-                "TIMESTAMP_SKEW_EXCEEDED",
-                f"Rejected stale/skewed {endpoint} payload from {node_id} (delta={abs(now - ts_val):.1f}s > {skew_limit:.0f}s)",
-                {"endpoint": endpoint, "node_id": node_id, "delta_sec": round(abs(now - ts_val), 2)},
-            )
-            return False, f"timestamp_skew_exceeded ({endpoint})"
+        if ts_val is not None:
+            age_sec = now - ts_val
+            if age_sec > past_limit or (-age_sec) > future_limit:
+                self._record_ledger(
+                    "hive_replay_or_skew",
+                    "high",
+                    "TIMESTAMP_SKEW_EXCEEDED",
+                    f"Rejected stale/skewed {endpoint} payload from {node_id} (age={age_sec:.1f}s)",
+                    {"endpoint": endpoint, "node_id": node_id, "age_sec": round(age_sec, 2)},
+                )
+                return False, f"timestamp_skew_exceeded ({endpoint})"
 
         # 2. Replay-protection nonce check (uses SQLite NonceLedger when configured + in-memory cache)
         nonce_raw = str(payload.get("nonce") or payload.get("signature") or "").strip()
         if not nonce_raw:
             return False, f"missing_replay_nonce ({endpoint})"
         scoped_nonce = f"hive:{endpoint}:{node_id}:{nonce_raw}"
-        ttl_sec = max(int(skew_limit * 2), 600)
+        ttl_sec = max(int(future_limit * 2), 600)
 
         c2_ledger = getattr(self, "c2_nonce_ledger", None)
         if c2_ledger is not None and hasattr(c2_ledger, "check_and_record"):
@@ -703,7 +707,15 @@ class FritnetHostHive:
             )
             return False, f"Invalid HMAC signature for node {nid}", None
 
-        replay_ok, replay_msg = self._verify_hive_replay_and_skew("handshake", nid, digest, max_skew_sec=300.0)
+        # Handshakes support offline SQLite outbox flushes after laptop sleep (up to 7 days past),
+        # while still enforcing strict future skew (<=300s) and replay-nonce deduplication.
+        replay_ok, replay_msg = self._verify_hive_replay_and_skew(
+            "handshake",
+            nid,
+            digest,
+            max_skew_sec=300.0,
+            max_past_skew_sec=7 * 86400.0,
+        )
         if not replay_ok:
             return False, replay_msg, None
 
