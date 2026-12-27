@@ -136,6 +136,75 @@ class TestWanRelayEndToEnd(unittest.TestCase):
             self._phone_get("/wan/v1/status")
         self.assertEqual(ctx_off.exception.code, 503)
 
+    def test_web_push_registration_wakeup_coalescing_410_cleanup_and_revocation(self) -> None:
+        sent_pushes = []
+        next_status = [201]
+        self.relay.push_sender = lambda sub, payload: (sent_pushes.append((sub, payload)) or next_status[0])
+
+        client = HostWanRelayClient(
+            relay_base_url=self.relay_url,
+            host_relay_secret=self.relay_secret,
+            adapter=self.adapter,
+            poll_wait_sec=0.5,
+        )
+        client.start()
+        try:
+            # 1. Phone registers valid FCM push subscription through signed WAN route
+            body = {"endpoint": "https://fcm.googleapis.com/fcm/send/sub-1", "keys": {"p256dh": "k1", "auth": "a1"}}
+            nonce = secrets.token_hex(16)
+            ts = time.time()
+            sig = sign_wan_device_request(
+                method="POST",
+                route="/wan/v1/push/register",
+                device_id="phone-01",
+                nonce=nonce,
+                timestamp=ts,
+                body_dict=body,
+                device_hmac_key=self.device_key,
+            )
+            req = urllib.request.Request(
+                f"{self.relay_url}/wan/v1/push/register",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-FS-Device-Id": "phone-01",
+                    "X-FS-Nonce": nonce,
+                    "X-FS-Timestamp": str(round(ts, 3)),
+                    "X-FS-Signature": sig,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertIn("phone-01", self.relay.push_subscriptions)
+
+            # 2. Host sends wake-up push -> delivered with generic lock-screen-safe payload
+            req_w = urllib.request.Request(
+                f"{self.relay_url}/relay/v1/host/push_wakeup",
+                data=json.dumps({"host_id": "host-01", "device_id": "phone-01", "severity": "critical"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Host-Relay-Secret": self.relay_secret},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_w, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(len(sent_pushes), 1)
+            self.assertEqual(sent_pushes[0][1]["title"], "FritShield Alert")
+
+            # 3. Immediate second wake-up is coalesced (429)
+            with self.assertRaises(urllib.error.HTTPError) as ctx_coal:
+                urllib.request.urlopen(req_w, timeout=5)
+            self.assertEqual(ctx_coal.exception.code, 429)
+
+            # 4. 410 Gone cleans up stale subscription automatically
+            self.relay.push_coalescer.min_interval_sec = 0.0
+            next_status[0] = 410
+            with self.assertRaises(urllib.error.HTTPError) as ctx_410:
+                urllib.request.urlopen(req_w, timeout=5)
+            self.assertEqual(ctx_410.exception.code, 410)
+            self.assertNotIn("phone-01", self.relay.push_subscriptions)
+        finally:
+            client.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

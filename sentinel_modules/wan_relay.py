@@ -25,7 +25,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
-from sentinel_modules.wan_adapter import ALLOWED_WAN_ROUTES, HostWanReadOnlyAdapter
+from sentinel_modules.wan_adapter import (
+    ALLOWED_WAN_ROUTES,
+    HostWanReadOnlyAdapter,
+    PushAlertCoalescer,
+    validate_push_endpoint_url,
+)
 
 MAX_RELAY_BODY_BYTES = 65536
 
@@ -43,6 +48,8 @@ class WanRelayServer:
         port: int = 8890,
         request_timeout_sec: float = 15.0,
         rate_limit_per_min: int = 60,
+        push_sender: Optional[Any] = None,
+        push_coalescer: Optional[PushAlertCoalescer] = None,
     ) -> None:
         if not host_relay_secret or len(host_relay_secret) < 16:
             raise ValueError("host_relay_secret must be at least 16 characters")
@@ -51,6 +58,8 @@ class WanRelayServer:
         self.port = int(port)
         self.request_timeout_sec = float(request_timeout_sec)
         self.rate_limit_per_min = max(1, int(rate_limit_per_min))
+        self.push_sender = push_sender
+        self.push_coalescer = push_coalescer or PushAlertCoalescer(min_interval_sec=60.0, max_per_hour=12)
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -151,6 +160,18 @@ class WanRelayServer:
 
                 with relay._cond:
                     result = relay._waiters.pop(req_id, None) or {"status": 503, "response": {"ok": False, "error": "host_offline"}}
+                # If Host authenticated and approved /wan/v1/push/register, store SSRF-validated subscription on relay
+                if (method, route) == ("POST", "/wan/v1/push/register") and int(result["status"]) == 200:
+                    ep = str((body or {}).get("endpoint") or "").strip()
+                    ok_ep, _ = validate_push_endpoint_url(ep)
+                    if ok_ep and item["device_id"]:
+                        with relay._lock:
+                            relay.push_subscriptions[item["device_id"]] = {
+                                "device_id": item["device_id"],
+                                "endpoint": ep,
+                                "keys": body.get("keys") if isinstance(body.get("keys"), dict) else {},
+                                "registered_at": round(time.time(), 3),
+                            }
                 self._send_json(int(result["status"]), result["response"])
 
             def do_GET(self) -> None:
@@ -200,6 +221,36 @@ class WanRelayServer:
                         with relay._lock:
                             removed = relay.push_subscriptions.pop(did, None) is not None
                         self._send_json(HTTPStatus.OK, {"ok": True, "removed": removed})
+                        return
+                    if route == "/relay/v1/host/push_wakeup":
+                        host_id = str(body.get("host_id") or "host").strip()[:64]
+                        did = str(body.get("device_id") or "").strip()
+                        sev = str(body.get("severity") or "high").strip().lower()
+                        with relay._lock:
+                            sub = dict(relay.push_subscriptions.get(did) or {})
+                        if not sub or not sub.get("endpoint"):
+                            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "no_push_subscription"})
+                            return
+                        ok_ep, err_ep = validate_push_endpoint_url(str(sub["endpoint"]))
+                        if not ok_ep:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": err_ep})
+                            return
+                        ok_send, reason, wakeup_payload = relay.push_coalescer.prepare_wakeup_push(
+                            host_id=host_id, device_id=did, severity=sev
+                        )
+                        if not ok_send or wakeup_payload is None:
+                            self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": reason})
+                            return
+                        if relay.push_sender is None:
+                            self._send_json(HTTPStatus.OK, {"ok": True, "dispatched": False, "reason": "no_push_sender_configured", "payload": wakeup_payload})
+                            return
+                        push_status = int(relay.push_sender(sub, wakeup_payload))
+                        if push_status in (404, 410):
+                            with relay._lock:
+                                relay.push_subscriptions.pop(did, None)
+                            self._send_json(HTTPStatus.GONE, {"ok": False, "error": "subscription_expired_cleaned", "push_status": push_status})
+                            return
+                        self._send_json(HTTPStatus.OK, {"ok": 200 <= push_status < 300, "dispatched": True, "push_status": push_status})
                         return
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
                     return
