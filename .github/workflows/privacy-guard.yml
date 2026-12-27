@@ -57,3 +57,51 @@ jobs:
             echo "$HOME_HITS"
             exit 1
           fi
+
+      - name: Scan current tree and pushed commits with Gitleaks
+        run: |
+          GITLEAKS_VER="8.24.2"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          chmod +x /tmp/gitleaks
+          /tmp/gitleaks detect --source . --no-git --redact --no-banner
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            /tmp/gitleaks detect --source . --redact --no-banner --log-opts="origin/${{ github.base_ref }}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            /tmp/gitleaks detect --source . --redact --no-banner --log-opts="HEAD~1..HEAD"
+          fi
+
+      - name: Scan pushed diff for non-documentation IPv4 addresses
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            RANGE="origin/${{ github.base_ref }}..HEAD"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            RANGE="HEAD~1..HEAD"
+          else
+            exit 0
+          fi
+          ADDED="$(git diff -U0 "$RANGE" -- ':!.github/workflows/privacy-guard.yml' | grep -E '^\+[^+]' || true)"
+          IP_HITS="$(printf '%s\n' "$ADDED" | grep -Eo '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' | grep -Ev '^(127\.|0\.0\.0\.0$|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|1\.1\.1\.1$|8\.8\.8\.8$|8\.8\.4\.4$|9\.9\.9\.9$|10\.88\.0\.|100\.64\.0\.0$|255\.255\.255\.)' | sort -u || true)"
+          if [ -n "$IP_HITS" ]; then
+            echo "ERROR: Non-documentation IPv4 address added in diff (use RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x):"
+            echo "$IP_HITS"
+            exit 1
+          fi
+
+      - name: Scan against private repository secret regex (PRIVACY_GUARD_EXTRA_REGEX)
+        env:
+          EXTRA_REGEX: ${{ secrets.PRIVACY_GUARD_EXTRA_REGEX }}
+        run: |
+          if [ -z "$EXTRA_REGEX" ]; then
+            echo "PRIVACY_GUARD_EXTRA_REGEX secret not configured; skipping private-pattern scan."
+            exit 0
+          fi
+          if git grep -nI -i -E "$EXTRA_REGEX" -- ':!.github/workflows/privacy-guard.yml' >/dev/null 2>&1; then
+            echo "ERROR: Private pattern match detected in repository tree (details suppressed to protect secret)."
+            exit 1
+          fi
+          if git log --all --format='%s %b' | grep -i -E -q "$EXTRA_REGEX"; then
+            echo "ERROR: Private pattern match detected in commit messages (details suppressed to protect secret)."
+            exit 1
+          fi
+          echo "Private pattern scan passed."
