@@ -278,7 +278,7 @@ class TestSecurityUtilsAlertingLedgerConfigHardening(unittest.TestCase):
         pw_assign = "HOST_" + "PASSWORD=supersecretpass"
         sample = f"{pw_assign} Bearer tok123456789 {tg_tok} {gem_key}"
         masked = redact_secrets(sample)
-        for secret in ("supersecretpass", "tok123456789", tg_tok, gem_key):
+        for secret in ("supersecretpass", "tok123456789", tg_tok, gem_key):  # gitleaks:allow (synthetic test fixture)
             self.assertNotIn(secret, masked)
 
         logger = DummyLogger()
