@@ -1670,6 +1670,16 @@ class MobileGateway:
                 "provider": res.get("provider"),
                 "suggested_actions": self._suggest(prompt) if is_operator else [],
             })
+            # Mirror MobileMan Ask + Host AI reply into the unified Fleet Comm Log
+            try:
+                ans = str(res.get("text") or res.get("answer") or "").strip()
+                self.chat.post(room="fleet", sender=did, sender_type="human",
+                               text=f"@host {prompt[:1600]}", auth=f"mobile-ask:{role}", quiet=True)
+                if ans:
+                    self.chat.post(room="fleet", sender="host", sender_type="ai",
+                                   text=ans[:1800], auth="host-relay", quiet=True)
+            except Exception:
+                pass
         except Exception as exc:
             emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
         self.hive._record_ledger("mobile_ask", "info", "MOBILE_ASK", f"Mobile '{did}' ({role}) asked Host AI",
@@ -1820,12 +1830,18 @@ class MobileGateway:
                 body = json.loads(h.rfile.read(length).decode()) if 0 < length <= MAX_BODY else {}
                 text = str(body.get("text") or "")
                 room = str(body.get("room") or "fleet")
-                approval_note = self._check_chat_approval(f"{user}@hud", text, room)
-                msg = self.chat.post(room=room, sender=f"{user}@hud", sender_type="human",
-                                     text=text, auth="local-hud-token", quiet=bool(approval_note))
-                if approval_note:
-                    self.chat.post(room=room, sender="host", sender_type="ai",
-                                   text=approval_note, auth="host-relay", quiet=True)
+                is_sys = str(user or "").startswith("system")
+                if is_sys:
+                    approval_note = None
+                    msg = self.chat.post(room=room, sender=str(user), sender_type="system",
+                                         text=text, auth="local-hud-system", quiet=True)
+                else:
+                    approval_note = self._check_chat_approval(f"{user}@hud", text, room)
+                    msg = self.chat.post(room=room, sender=f"{user}@hud", sender_type="human",
+                                         text=text, auth="local-hud-token", quiet=bool(approval_note))
+                    if approval_note:
+                        self.chat.post(room=room, sender="host", sender_type="ai",
+                                       text=approval_note, auth="host-relay", quiet=True)
             except (ValueError, OSError) as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True

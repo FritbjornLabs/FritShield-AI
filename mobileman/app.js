@@ -12,7 +12,7 @@ const ROOM = 'fleet';
 const LONGPOLL_WAIT = 25;
 const HEARTBEAT_MS = 60000;
 const MAX_EVENTS = 250;
-const MAX_CHAT = 300;
+const MAX_CHAT = 1000;
 const EVENT_KINDS = ['node_online', 'node_offline', 'posture_change', 'correlation_alert', 'ai_advisory', 'quarantine',
   'clam_result', 'node_revoked', 'node_paired', 'device_paired', 'lan_new_device', 'phone_silent', 'mobile_action', 'ledger'];
 const NODE_ACTIONS = [
