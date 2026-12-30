@@ -571,7 +571,7 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
 
 /* Unified Fleet Chat Room & Triage Cards */
 .chat-room-log {
-  height: 300px;
+  height: 360px;
   overflow-y: auto;
   background: #050b14;
   border: 1px solid var(--border);
@@ -582,6 +582,11 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+}
+.chat-room-panel.full-page .chat-room-log {
+  height: 66vh;
+  min-height: 460px;
+  max-height: 76vh;
 }
 .chat-msg {
   padding: 0.42rem 0.6rem;

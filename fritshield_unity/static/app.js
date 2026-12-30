@@ -2555,11 +2555,20 @@
       seenKeys.add(k);
       deduped.push(m);
     });
+    const searchQ = (document.getElementById("chat-search")?.value || "").trim().toLowerCase();
+    const alertCount = deduped.filter((m) => /\[(?:ALERT|WARN|WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text)).length;
+    const badge = document.getElementById("comms-alert-badge");
+    if (badge) {
+      badge.textContent = String(alertCount);
+      badge.className = `pill ${alertCount > 0 ? "pill-red" : "pill-muted"}`;
+    }
     const filtered = deduped.filter((m) => {
-      if (chatFilter === "chat") return m.fromType === "human" || m.fromType === "ai";
-      if (chatFilter === "system") return m.fromType === "system";
+      if (chatFilter === "chat" && !(m.fromType === "human" || m.fromType === "ai")) return false;
+      if (chatFilter === "system" && m.fromType !== "system") return false;
+      if (chatFilter === "alerts" && !/\[(?:ALERT|WARN|WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text)) return false;
+      if (searchQ && !(`${m.sender} ${m.text}`.toLowerCase().includes(searchQ))) return false;
       return true;
-    }).slice(-150);
+    }).slice(-1000);
 
     if (!filtered.length) {
       box.innerHTML = '<div class="muted">No messages or system events in this view yet...</div>';
@@ -2859,6 +2868,42 @@
     if (!val) return;
     await submitPrompt(val);
     stageInput.value = "";
+  });
+
+  function setHudPage(page) {
+    const isComms = page === "comms";
+    const shell = document.querySelector("main.shell");
+    const chatPanel = document.getElementById("fleet-chat-panel");
+    if (shell && chatPanel) {
+      Array.from(shell.children).forEach((el) => {
+        if (el.id === "fleet-chat-panel" || el.id === "live-vitals-bar" || el.id === "approvals-section") {
+          el.classList.remove("hidden-page");
+          if (el.id === "approvals-section" && !el.innerHTML.trim()) return;
+        } else {
+          el.style.display = isComms ? "none" : "";
+        }
+      });
+      chatPanel.classList.toggle("full-page", isComms);
+    }
+    document.getElementById("btn-page-deck")?.classList.toggle("active", !isComms);
+    document.getElementById("btn-page-comms")?.classList.toggle("active", isComms);
+    if (isComms && window.location.hash !== "#comms") {
+      history.replaceState(null, "", "#comms");
+    } else if (!isComms && window.location.hash === "#comms") {
+      history.replaceState(null, "", "#deck");
+    }
+  }
+
+  document.getElementById("btn-page-deck")?.addEventListener("click", () => setHudPage("deck"));
+  document.getElementById("btn-page-comms")?.addEventListener("click", () => setHudPage("comms"));
+  if (window.location.hash === "#comms") {
+    setHudPage("comms");
+  }
+
+  document.getElementById("chat-search")?.addEventListener("input", () => {
+    if (currentState) {
+      renderChatRoom(lastChatData || currentState.chat_room, currentState.journal, currentState.fleet);
+    }
   });
 
   document.querySelectorAll(".chat-filter-btn").forEach((btn) => {
