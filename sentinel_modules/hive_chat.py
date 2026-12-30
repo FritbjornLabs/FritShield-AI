@@ -35,7 +35,7 @@ TURN_TIMEOUT_SEC = 240.0  # CPU inference with several tool rounds can take a co
 NODE_GRACE_SEC = 20.0  # a node AI that doesn't pick up its turn by then is answered for by the Host AI
 INBOX_FRESH_SEC = 300.0  # node AIs polling node_inbox within this window answer for themselves
 MAX_TEXT = 2000
-MAX_ROOM_MESSAGES = 500
+MAX_ROOM_MESSAGES = 1000
 DEFAULT_ROOMS = ("fleet",)
 _MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z0-9._-]{1,64})")
 
