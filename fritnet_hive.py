@@ -213,7 +213,7 @@ def main() -> int:
     p_client.add_argument("--hive-port", type=int, default=DEFAULT_HIVE_PORT)
     p_client.add_argument("--pair", default="", help="Single-use pairing code from Host (zero-scp enrollment)")
     p_client.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
-    p_client.add_argument("--ollama-model", default="gemma4-fast")
+    p_client.add_argument("--ollama-model", default="fritshield-sniper")
     p_client.add_argument("--once", action="store_true", help="Run one sync cycle and exit")
     p_client.add_argument("--interval", type=int, default=90, help="Heartbeat interval in seconds (default: 90s; fast-follows at 15s when Host commands are in-flight)")
     p_client.add_argument("--deadman-contain", action="store_true", help="Escalate missed Host heartbeats to nftables drop-all CONTAINMENT (stationary servers only; laptops default to ELEVATED audit_lock)")
@@ -754,7 +754,7 @@ def _run_client_mode(args: argparse.Namespace) -> int:
             token_path=args.token_path,
             auto_create_token=auto_create_tok,
             ollama_url=args.ollama_url,
-            ollama_model=args.ollama_model if args.ollama_model != "gemma4-fast" else None,
+            ollama_model=args.ollama_model if args.ollama_model != "fritshield-sniper" else None,
             quarantine_dir=args.quarantine_dir,
             c2_dispatcher=c2_dispatcher,
             state_machine=state_machine,

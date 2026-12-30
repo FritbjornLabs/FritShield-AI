@@ -53,12 +53,12 @@ VALID_PROVIDERS = (
 )
 
 RECOMMENDED_MODELS: List[Dict[str, str]] = [
-    {"id": "qwen2.5:0.5b", "tier": "Workstation Ultra-Light (~400 MB)", "desc": "Fast local CPU model for 4-6 GB laptops"},
-    {"id": "qwen2.5:1.5b", "tier": "Workstation Standard (~1.0 GB)", "desc": "Default lightweight CPU model for standard workstations"},
-    {"id": "fritshield-sniper-node", "tier": "Workstation Sniper (~1.0 GB)", "desc": "Schema-strict workstation security & remote triage Sniper profile"},
-    {"id": "fritshield-sniper", "tier": "Host & Fleet Sniper (GPU / 16 GB+)", "desc": "Precision security-specialized local Sniper planner & EDR triage profile"},
-    {"id": "gemma4-fast", "tier": "GPU / 16 GB+ Workstation & Host", "desc": "Knowledgebank-packaged local Gemma 4 fast profile"},
-    {"id": "gemma4-smart", "tier": "Host / 8 GB+ VRAM GPU", "desc": "Deep local Gemma 4 reasoning profile"},
+    {"id": "fritshield-sniper-node", "tier": "Default Ultra-Light Sniper (~400 MB)", "desc": "Default low-resource Qwen2.5 0.5B Sniper profile strictly scoped to FritShield"},
+    {"id": "fritshield-sniper", "tier": "Default Host & Fleet Sniper (~1.0 GB)", "desc": "Default Qwen2.5 1.5B security-specialized Sniper planner & EDR triage profile"},
+    {"id": "qwen2.5:0.5b", "tier": "Base Ultra-Light (~400 MB)", "desc": "Upstream Qwen2.5 0.5B base model for 4-6 GB laptops"},
+    {"id": "qwen2.5:1.5b", "tier": "Base Standard (~1.0 GB)", "desc": "Upstream Qwen2.5 1.5B base model for standard workstations"},
+    {"id": "gemma4-fast", "tier": "Vision / GPU / 16 GB+ Optional", "desc": "Knowledgebank-packaged Gemma 4 fast profile (vision-capable for agent_hands)"},
+    {"id": "gemma4-smart", "tier": "Host / 8 GB+ VRAM Optional", "desc": "Deep local Gemma 4 reasoning profile"},
 ]
 
 THIRD_PARTY_AI_NOTICE = (
@@ -70,7 +70,7 @@ THIRD_PARTY_AI_NOTICE = (
 
 
 def _detect_default_ollama_model(role: str = "host", tier_path: str = "/etc/fritnet/client_tier.json") -> str:
-    """Selects lightweight workstation model from client_tier.json on Nodes, or gemma4-fast on Hosts."""
+    """Selects lightweight Sniper model from client_tier.json on Nodes, or fritshield-sniper on Hosts."""
     if role == "node":
         if os.path.isfile(tier_path) and not os.path.islink(tier_path):
             try:
@@ -82,8 +82,8 @@ def _detect_default_ollama_model(role: str = "host", tier_path: str = "/etc/frit
                         return m
             except Exception:
                 pass
-        return "qwen2.5:1.5b"
-    return "gemma4-fast"
+        return "fritshield-sniper-node"
+    return "fritshield-sniper"
 
 
 class CloudKeyStore:

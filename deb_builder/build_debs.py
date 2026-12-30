@@ -848,10 +848,11 @@ exit 0
             # Full-Stack Host / Node .deb packages
             _copy_tree(REPO_ROOT / "fritshield_unity", lib_dir / "fritshield_unity")
             _copy_tree(REPO_ROOT / "fritshield_unity", opt_dir / "fritshield_unity")
+            _copy_tree(REPO_ROOT / "fritshield_sniper", lib_dir / "fritshield_sniper")
             _write_text(opt_dir / "VERSION", f"{_resolve_build_commit()}\n", 0o644)
 
             _copy_file(REPO_ROOT / "fritnet_hive.py", opt_dir / "fritnet_hive.py", 0o755)
-            for shared_pkg in ("sentinel_modules", "client", "updater"):
+            for shared_pkg in ("sentinel_modules", "client", "updater", "fritshield_sniper"):
                 _copy_tree(REPO_ROOT / shared_pkg, opt_dir / shared_pkg)
 
             if role == "host":
@@ -868,6 +869,8 @@ exit 0
                     _copy_file(REPO_ROOT / "scripts" / sc, opt_dir / "scripts" / sc, 0o755)
                 for helper in ("fritshield-nft-lockdown", "fritshield-key-promote"):
                     _copy_file(REPO_ROOT / "scripts" / helper, libexec_dir / helper, 0o755)
+                _copy_file(REPO_ROOT / "ollama" / "Modelfile.fritshield-sniper-node", opt_dir / "ollama" / "Modelfile.fritshield-sniper-node", 0o644)
+                _copy_file(REPO_ROOT / "ollama" / "Modelfile.fritshield-sniper", opt_dir / "ollama" / "Modelfile.fritshield-sniper", 0o644)
                 _copy_file(REPO_ROOT / "ollama" / "Modelfile.gemma4-fast", opt_dir / "ollama" / "Modelfile.gemma4-fast", 0o644)
                 _copy_file(REPO_ROOT / "config" / "sudoers.d" / "fritshield-c2", sudoers_dir / "fritshield-c2", 0o440)
                 _write_text(

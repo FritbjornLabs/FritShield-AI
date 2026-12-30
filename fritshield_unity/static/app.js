@@ -1183,7 +1183,7 @@
                 </div>`
               : ""
           }
-          <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(eng.provider)}</span></div>
+          <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(eng.provider === "local_ollama" ? `FritShield Sniper (${eng.ollama_model || "fritshield-sniper"})` : (eng.provider === "hybrid_auto" ? `Hybrid Sniper (${eng.ollama_model || "fritshield-sniper"})` : eng.provider))}</span></div>
           <div class="node-row"><span>Pending Approvals / Paired Nodes</span><strong>${state.approvals.length} / ${state.fleet.node_count}</strong></div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
@@ -2927,8 +2927,8 @@
         if (eng.ollama_model) presetSel.value = eng.ollama_model;
         if (statusEl) {
           statusEl.textContent = mres.ollama_reachable
-            ? `Ollama online (127.0.0.1:11434) — ${(mres.installed_models || []).length} model(s) installed locally. Pull any model via 'ollama pull <tag>'.`
-            : "Local Ollama not currently running on 127.0.0.1:11434 (you can still pre-select a model or use Deterministic 0MB mode).";
+            ? `FritShield Sniper runtime online (127.0.0.1:11434) — ${(mres.installed_models || []).length} local model(s) ready.`
+            : "Local Sniper AI runtime not currently running on 127.0.0.1 (you can still pre-select a model or use Deterministic 0MB mode).";
         }
       }
     } catch (_err) {

@@ -45,7 +45,7 @@ cp -R "${SCRIPT_DIR}/sentinel_modules" /opt/sentinel-healer/sentinel_modules
 python3 -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
-for sub_pkg in client updater; do
+for sub_pkg in client updater fritshield_sniper fritshield_unity; do
     if [ -d "${SCRIPT_DIR}/${sub_pkg}" ]; then
         rm -rf "/opt/sentinel-healer/${sub_pkg}"
         cp -R "${SCRIPT_DIR}/${sub_pkg}" "/opt/sentinel-healer/${sub_pkg}"
@@ -179,30 +179,19 @@ if isinstance(pg.get("allowed_listening_ports"), list) and 8790 not in pg["allow
     pg["allowed_listening_ports"].append(8790)
     changed = True
 
-# Upgrade AI Advisor timeout, context budget, & low-VRAM Ollama model so packaged skills + structured JSON never truncate/timeout
+# Upgrade AI Advisor timeout, context budget, & low-resource Sniper default
 ai_cfg = live.setdefault("ai_advisor", {})
 if int(ai_cfg.get("timeout_seconds", 0) or 0) < 180:
     ai_cfg["timeout_seconds"] = 180
     changed = True
-if int(ai_cfg.get("ollama_num_ctx", 0) or 0) < 16384:
+if ai_cfg.get("ollama_model") in (None, "", "gemma4-fast", "gemma4-smart"):
+    ai_cfg["ollama_model"] = "fritshield-sniper"
+    ai_cfg["ollama_num_ctx"] = 4096
+    changed = True
+    print("Note: Switched ai_advisor.ollama_model to low-resource default fritshield-sniper (num_ctx=4096).")
+elif ai_cfg.get("ollama_model") not in ("fritshield-sniper", "fritshield-sniper-node") and int(ai_cfg.get("ollama_num_ctx", 0) or 0) < 16384:
     ai_cfg["ollama_num_ctx"] = 16384
     changed = True
-if ai_cfg.get("ollama_model") == "gemma4-smart":
-    vram_mib = None
-    try:
-        import subprocess as _sp
-        _res = _sp.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if _res.returncode == 0 and _res.stdout.strip():
-            vram_mib = int(_res.stdout.strip().splitlines()[0].strip())
-    except Exception:
-        vram_mib = None
-    if vram_mib is None or vram_mib <= 4096:
-        ai_cfg["ollama_model"] = "gemma4-fast"
-        changed = True
-        print(f"Note: Switched ai_advisor.ollama_model to gemma4-fast (GPU VRAM={vram_mib or 'CPU-only'} MiB <= 4096 MiB) to prevent timeouts.")
 
 # Prevent false stale-mount alerts if network_sentinel only points to the unmounted example placeholder
 ns = live.get("network_sentinel", {})
@@ -252,7 +241,7 @@ python3 -m venv /opt/sentinel-healer/venv
 /opt/sentinel-healer/venv/bin/python -m compileall -q /opt/sentinel-healer/sentinel_modules >/dev/null 2>&1 || true
 chown -R root:root /opt/sentinel-healer/sentinel_modules
 chmod -R go-w,a+rX /opt/sentinel-healer/sentinel_modules
-for sub_pkg in client updater; do
+for sub_pkg in client updater fritshield_sniper fritshield_unity; do
     if [ -d "${SCRIPT_DIR}/${sub_pkg}" ]; then
         rm -rf "/opt/sentinel-healer/${sub_pkg}"
         cp -R "${SCRIPT_DIR}/${sub_pkg}" "/opt/sentinel-healer/${sub_pkg}"
@@ -313,6 +302,10 @@ if command -v ollama >/dev/null 2>&1 && (
     [ -f /usr/lib/systemd/system/ollama.service ] ||
     [ -f /lib/systemd/system/ollama.service ]
 ); then
+    if [ -f "${SCRIPT_DIR}/systemd/ollama-hardening.conf" ]; then
+        mkdir -p /etc/systemd/system/ollama.service.d
+        install -m 644 "${SCRIPT_DIR}/systemd/ollama-hardening.conf" /etc/systemd/system/ollama.service.d/99-fritshield-hardening.conf
+    fi
     systemctl daemon-reload
     if [ "$(systemctl is-enabled ollama.service 2>/dev/null || true)" != "masked" ]; then
         systemctl reset-failed ollama.service >/dev/null 2>&1 || true
@@ -334,15 +327,17 @@ if command -v ollama >/dev/null 2>&1 && (
 fi
 if command -v ollama >/dev/null 2>&1 && [ -d /opt/sentinel-healer/ollama ]; then
     INSTALLED_OLLAMA_MODELS="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' || true)"
+    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "qwen2.5:1.5b"; then
+        echo "Updating Ollama distribution profile: fritshield-sniper (qwen2.5:1.5b)..."
+        ollama create fritshield-sniper -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper (is ollama.service running?)."
+    fi
+    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "qwen2.5:0.5b"; then
+        echo "Updating Ollama distribution profile: fritshield-sniper-node (qwen2.5:0.5b)..."
+        ollama create fritshield-sniper-node -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper-node >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper-node (is ollama.service running?)."
+    fi
     if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e2b"; then
         echo "Updating Ollama distribution profile: gemma4-fast..."
         ollama create gemma4-fast -f /opt/sentinel-healer/ollama/Modelfile.gemma4-fast >/dev/null 2>&1 || echo "Note: Could not rebuild gemma4-fast (is ollama.service running?)."
-        echo "Updating Ollama distribution profile: fritshield-sniper..."
-        ollama create fritshield-sniper -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper (is ollama.service running?)."
-    fi
-    if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "qwen2.5:1.5b"; then
-        echo "Updating Ollama distribution profile: fritshield-sniper-node..."
-        ollama create fritshield-sniper-node -f /opt/sentinel-healer/ollama/Modelfile.fritshield-sniper-node >/dev/null 2>&1 || echo "Note: Could not rebuild fritshield-sniper-node (is ollama.service running?)."
     fi
     if printf "%s\n" "$INSTALLED_OLLAMA_MODELS" | grep -qx "gemma4:e4b"; then
         echo "Updating Ollama distribution profile: gemma4-smart..."

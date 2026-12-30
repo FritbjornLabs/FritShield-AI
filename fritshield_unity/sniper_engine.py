@@ -23,6 +23,9 @@ import time
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from fritshield_sniper.runtime import SniperRuntime
+from fritshield_sniper.scope import is_out_of_scope_request
+
 from .skillset import (
     ALLOWED_POSTURES,
     ALLOWED_RESTART_SERVICES_NODE,
@@ -204,6 +207,11 @@ class SniperEngine:
         self.audit = audit
         self.ollama_url = ollama_url.rstrip("/")
         self.preferred_model = preferred_model
+        self.sniper_runtime = SniperRuntime(
+            role="host",
+            ollama_url=self.ollama_url,
+            ollama_model=self.preferred_model,
+        )
         self._executions: List[Dict[str, Any]] = []
         self._confirms: Dict[str, Dict[str, Any]] = {}
 
@@ -231,6 +239,8 @@ class SniperEngine:
             "active_profile": active_model,
             "modelfile_host": "ollama/Modelfile.fritshield-sniper",
             "modelfile_node": "ollama/Modelfile.fritshield-sniper-node",
+            "gbnf_grammar": "fritshield_sniper/grammars/fritshield_sniper_v1.gbnf",
+            "supported_backends": ["llama_server", "ollama", "deterministic"],
             "allowed_operations": list(ALLOWED_SNIPER_OPERATIONS),
             "transport_order": ["hive_c2", "hive_task", "bashcraft_ssh_fallback"],
             "execution_count": len(self._executions),
@@ -281,6 +291,9 @@ class SniperEngine:
                 "one_way_tunnel_policy",
                 "Blocked by One-Way Tunnel Policy: Node -> Host file pulls/downloads are strictly forbidden.",
             )
+        out_of_scope, scope_reason = is_out_of_scope_request(instruction)
+        if out_of_scope:
+            return ("out_of_scope_request", scope_reason)
         return None
 
     # ---------------------------------------------------------------- planning
@@ -330,9 +343,19 @@ class SniperEngine:
         provider_used = "deterministic_sniper"
         if use_llm:
             model_tag = ollama_model or self.preferred_model
-            llm_plan = self._try_ollama_sniper_plan(text, target_node=resolved_target, model=model_tag)
-            if llm_plan is not None:
-                provider_used = f"ollama_sniper:{model_tag}"
+            rt_res = self.sniper_runtime.infer_sniper_plan(
+                text,
+                target_node=resolved_target,
+                model_override=model_tag,
+            )
+            if rt_res.get("ok") and isinstance(rt_res.get("plan"), dict) and rt_res["plan"].get("operation"):
+                llm_plan = rt_res["plan"]
+                be = str(rt_res.get("backend") or "ollama")
+                provider_used = f"{be}_sniper:{model_tag}" if be == "ollama" else f"{be}_sniper"
+            else:
+                llm_plan = self._try_ollama_sniper_plan(text, target_node=resolved_target, model=model_tag)
+                if llm_plan is not None:
+                    provider_used = f"ollama_sniper:{model_tag}"
 
         if llm_plan is not None:
             op = str(llm_plan.get("operation") or "abstain").strip()

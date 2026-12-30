@@ -3681,8 +3681,8 @@ class AIAdvisorEngine:
         except ValueError as exc:
             self.logger.warning(f"Invalid ai_advisor.ollama_url ({raw_ollama_url!r}): {exc}")
             self.ollama_url = str(raw_ollama_url or "").strip()
-        self.ollama_model = self.advisor_cfg.get("ollama_model", "gemma4-fast")
-        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 16384))
+        self.ollama_model = self.advisor_cfg.get("ollama_model", "fritshield-sniper")
+        self.ollama_num_ctx = int(self.advisor_cfg.get("ollama_num_ctx", 4096))
         self.ollama_num_predict = int(self.advisor_cfg.get("ollama_num_predict", 512))
         self.ollama_circuit_breaker_threshold = max(
             1, int(self.advisor_cfg.get("ollama_circuit_breaker_threshold", 3))

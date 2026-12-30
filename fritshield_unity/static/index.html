@@ -28,11 +28,11 @@
         <span>AI Engine:</span>
         <select id="sel-ai-provider">
           <option value="deterministic">Deterministic ($0 / 0MB &mdash; No AI)</option>
-          <option value="local_ollama">Local Ollama (Private $0)</option>
+          <option value="local_ollama">FritShield Sniper (Local $0)</option>
           <option value="cloud_gemini">Cloud AI (BYOK Gemini)</option>
           <option value="cloud_claude">Cloud AI (BYOK Claude)</option>
           <option value="cloud_openai">Cloud AI (BYOK OpenAI GPT)</option>
-          <option value="hybrid_auto">Hybrid Auto (Local &rarr; Cloud)</option>
+          <option value="hybrid_auto">Hybrid Auto (Sniper &rarr; Cloud)</option>
         </select>
       </label>
       <button id="btn-ai-settings" class="btn btn-ghost btn-sm" type="button" title="Choose any local or BYOK AI model &amp; review third-party AS-IS AI disclosure">Model: <span id="lbl-ai-model">auto</span> &#9881;</button>
@@ -110,7 +110,7 @@
       <div class="vital-item"><span class="muted">DISK</span><strong id="v-disk">--%</strong></div>
       <div class="vital-item hidden" id="v-gpu-wrap"><span class="muted">GPU</span><strong id="v-gpu">--%</strong></div>
       <div class="vital-item"><span class="muted">NET</span><strong id="v-net">--</strong></div>
-      <div class="vital-item"><span class="muted">OLLAMA</span><span id="v-ollama" class="pill pill-muted">--</span></div>
+      <div class="vital-item"><span class="muted">SNIPER AI</span><span id="v-ollama" class="pill pill-muted">--</span></div>
       <div class="vital-item"><span class="muted">BRIDGE</span><span id="v-bridge" class="pill pill-muted">--</span></div>
       <button id="btn-spawn-monitor" class="btn btn-ghost btn-xs" type="button" title="Generate Live System Monitor Workspace">Live Monitor UI</button>
     </section>
@@ -275,7 +275,7 @@
       <div class="panel-head">
         <div>
           <h2 id="ai-settings-title">Choose Your AI Model &amp; Third-Party &ldquo;AS IS&rdquo; Disclosure</h2>
-          <span class="muted">Pick a lightweight workstation model, any custom third-party Ollama tag, BYOK Cloud AI, or zero-AI Deterministic mode.</span>
+          <span class="muted">Default local AI is FritShield Sniper (~400 MB–1.0 GB). You can also pick any custom local model, BYOK Cloud AI, or zero-AI Deterministic mode.</span>
         </div>
         <button id="btn-close-ai-settings" class="btn btn-danger btn-sm" type="button">Close</button>
       </div>
@@ -284,30 +284,32 @@
         <label style="display:grid;gap:0.25rem;">
           <strong>1. Execution Mode / Provider</strong>
           <select id="modal-ai-provider" class="compact-select">
-            <option value="deterministic">Deterministic ($0 / 0 MB RAM &mdash; No Third-Party AI)</option>
-            <option value="local_ollama">Local Ollama (100% Local Loopback 127.0.0.1:11434)</option>
+            <option value="deterministic">Deterministic ($0 / 0 MB RAM &mdash; No AI)</option>
+            <option value="local_ollama">FritShield Sniper (100% Local Loopback)</option>
             <option value="cloud_gemini">Cloud AI (Bring-Your-Own-Key Google Gemini)</option>
             <option value="cloud_claude">Cloud AI (Bring-Your-Own-Key Anthropic Claude)</option>
             <option value="cloud_openai">Cloud AI (Bring-Your-Own-Key OpenAI GPT)</option>
-            <option value="hybrid_auto">Hybrid Auto (Local Ollama &rarr; BYOK Cloud Cascade &rarr; Deterministic)</option>
+            <option value="hybrid_auto">Hybrid Auto (FritShield Sniper &rarr; BYOK Cloud Cascade &rarr; Deterministic)</option>
           </select>
         </label>
 
         <label style="display:grid;gap:0.25rem;">
-          <strong>2. Quick-Select Local Model (Workstation Lightweight vs. Host GPU)</strong>
+          <strong>2. Quick-Select Local Model (FritShield Sniper Default vs. Optional Models)</strong>
           <select id="modal-ollama-preset" class="compact-select">
             <option value="">-- Choose a detected or recommended model --</option>
-            <option value="qwen2.5:0.5b">qwen2.5:0.5b (~400 MB &mdash; 4-6 GB Laptops)</option>
-            <option value="qwen2.5:1.5b">qwen2.5:1.5b (~1.0 GB &mdash; Standard CPU Workstations)</option>
-            <option value="gemma4-fast">gemma4-fast (GPU / 16 GB+ Workstation &amp; Host)</option>
-            <option value="gemma4-smart">gemma4-smart (Host / 8 GB+ VRAM GPU)</option>
+            <option value="fritshield-sniper-node">fritshield-sniper-node (~400 MB &mdash; Default Ultra-Light Node Sniper)</option>
+            <option value="fritshield-sniper">fritshield-sniper (~1.0 GB &mdash; Default Host &amp; Fleet Sniper)</option>
+            <option value="qwen2.5:0.5b">qwen2.5:0.5b (~400 MB &mdash; Base 4-6 GB Laptops)</option>
+            <option value="qwen2.5:1.5b">qwen2.5:1.5b (~1.0 GB &mdash; Base Standard CPU Workstations)</option>
+            <option value="gemma4-fast">gemma4-fast (Vision / GPU / 16 GB+ Optional)</option>
+            <option value="gemma4-smart">gemma4-smart (Host / 8 GB+ VRAM GPU Optional)</option>
           </select>
         </label>
 
         <label style="display:grid;gap:0.25rem;">
-          <strong>3. Or Enter Any Custom Local Ollama Model Tag</strong>
-          <input id="modal-ollama-custom" class="compact-input" type="text" placeholder="e.g. qwen2.5:1.5b, llama3.2:1b, phi4-mini, mistral, gemma4-fast" autocomplete="off">
-          <span class="muted" id="modal-ollama-status">Checking local Ollama models on 127.0.0.1:11434...</span>
+          <strong>3. Or Enter Any Custom Local Model Tag</strong>
+          <input id="modal-ollama-custom" class="compact-input" type="text" placeholder="e.g. fritshield-sniper, fritshield-sniper-node, qwen2.5:0.5b, gemma4-fast" autocomplete="off">
+          <span class="muted" id="modal-ollama-status">Checking local Sniper AI runtime on 127.0.0.1...</span>
         </label>
 
         <label style="display:grid;gap:0.25rem;">

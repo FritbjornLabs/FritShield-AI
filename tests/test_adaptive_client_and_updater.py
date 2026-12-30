@@ -52,29 +52,29 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         self.assertIsNone(t0_low["model"])
         self.assertIn("AS IS", t0_low["third_party_ai_notice"])
 
-        # 4-6 GB RAM laptops auto-select lightweight Tier 1 (qwen2.5:0.5b ~400 MB)
+        # 4-6 GB RAM laptops auto-select lightweight Tier 1 (fritshield-sniper-node ~400 MB)
         t1_low = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=4.0, vram_gb=0.0)
         self.assertEqual(t1_low["tier"], 1)
-        self.assertEqual(t1_low["model"], "qwen2.5:0.5b")
+        self.assertEqual(t1_low["model"], "fritshield-sniper-node")
         self.assertEqual(t1_low["num_threads"], 1)
-        self.assertEqual(t1_low["num_ctx"], 1024)
+        self.assertEqual(t1_low["num_ctx"], 2048)
 
-        # 2-core >=6 GB RAM laptops auto-select Tier 1 (qwen2.5:1.5b ~1 GB)
+        # 2-core >=6 GB RAM laptops auto-select Tier 1 (fritshield-sniper ~1 GB)
         t1_hi = detect_hardware_profile(arch="x86_64", cpu_cores=2, ram_gb=8.0, vram_gb=0.0)
         self.assertEqual(t1_hi["tier"], 1)
-        self.assertEqual(t1_hi["model"], "qwen2.5:1.5b")
+        self.assertEqual(t1_hi["model"], "fritshield-sniper")
 
-        # Tier 2: Standard CPU-only workstation (4-core 8 GB, 0 VRAM) -> lightweight qwen2.5:1.5b (~1 GB), num_ctx=2048
+        # Tier 2: Standard CPU-only workstation (4-core 8 GB, 0 VRAM) -> fritshield-sniper (~1 GB), num_ctx=4096
         t2 = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=8.0, vram_gb=0.0)
         self.assertEqual(t2["tier"], 2)
-        self.assertEqual(t2["model"], "qwen2.5:1.5b")
+        self.assertEqual(t2["model"], "fritshield-sniper")
         self.assertEqual(t2["num_threads"], 2)
-        self.assertEqual(t2["num_ctx"], 2048)
+        self.assertEqual(t2["num_ctx"], 4096)
 
-        # Tier 3: 16 GB+ RAM or 4 GB GPU -> gemma4-fast; >=8 GB GPU VRAM -> gemma4-smart
+        # Tier 3: 16 GB+ RAM or 4 GB GPU -> fritshield-sniper; >=8 GB GPU VRAM -> gemma4-smart
         t3_16g = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=16.0, vram_gb=0.0)
         self.assertEqual(t3_16g["tier"], 3)
-        self.assertEqual(t3_16g["model"], "gemma4-fast")
+        self.assertEqual(t3_16g["model"], "fritshield-sniper")
 
         t3 = detect_hardware_profile(arch="x86_64", cpu_cores=4, ram_gb=8.0, vram_gb=8.0)
         self.assertEqual(t3["tier"], 3)
