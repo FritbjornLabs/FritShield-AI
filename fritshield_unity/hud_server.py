@@ -170,7 +170,11 @@ class UnityRuntime:
         self.workspaces = WorkspaceStore(self.state_dir / "saved_workspaces.json")
         self.hive_bus = HubAndSpokeHiveBus(sandbox_mode=self.sandbox_mode)
         self.orchestrator = UnityOrchestrator(role=role, sandbox_mode=self.sandbox_mode)
-        self.telemetry = UnityTelemetryCollector(role=role, sandbox_mode=self.sandbox_mode)
+        self.telemetry = UnityTelemetryCollector(
+            role=role,
+            sandbox_mode=self.sandbox_mode,
+            on_alert_event=self._forward_system_alert_to_chat,
+        )
         self.executor = SkillExecutor(
             role=role,
             audit_ledger=self.audit,
@@ -278,6 +282,21 @@ class UnityRuntime:
             self.stage_transcript.append(entry)
             if len(self.stage_transcript) > 40:
                 self.stage_transcript = self.stage_transcript[-40:]
+
+    def _forward_system_alert_to_chat(self, ev: Dict[str, Any]) -> None:
+        """Broadcast critical/alert System Reporting Log events into the shared Fleet Chat Room."""
+        unit = str(ev.get("unit") or "system").strip()
+        msg = str(ev.get("message") or "").strip()
+        if not msg:
+            return
+        try:
+            self.hive_bus.post_chat_message(
+                f"[ALERT] {unit}: {msg[:220]}",
+                room="fleet",
+                user=f"system:{self.executor.role}",
+            )
+        except Exception:
+            pass
 
     def set_role(self, role: str) -> Dict[str, Any]:
         if not self.sandbox_mode:

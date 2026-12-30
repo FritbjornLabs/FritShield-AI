@@ -2420,10 +2420,6 @@
         apiGet("/api/v1/telemetry"),
         apiGet("/api/v1/chat/room?room=fleet&since=0").catch(() => null),
       ]);
-      if (chatRes && chatRes.ok) {
-        lastChatData = chatRes;
-        renderChatRoom(chatRes, currentState?.journal || [], currentState?.fleet);
-      }
       if (res && res.ok && res.telemetry) {
         renderVitalsBar(res.telemetry);
         if (Array.isArray(res.remote_sessions)) {
@@ -2431,6 +2427,9 @@
         }
         if (currentState) {
           currentState.telemetry = res.telemetry;
+          if (Array.isArray(res.telemetry.journal_events)) {
+            currentState.journal = res.telemetry.journal_events;
+          }
           if (Array.isArray(res.remote_sessions)) {
             currentState.remote_sessions = res.remote_sessions;
           }
@@ -2441,6 +2440,12 @@
             renderGenUI(currentState);
           }
         }
+      }
+      if (chatRes && chatRes.ok) {
+        lastChatData = chatRes;
+        renderChatRoom(chatRes, res?.telemetry?.journal_events || currentState?.journal || [], currentState?.fleet);
+      } else if (res?.telemetry?.journal_events) {
+        renderChatRoom(lastChatData || currentState?.chat_room, res.telemetry.journal_events, currentState?.fleet);
       }
     } catch (_e) {
       // Ignore transient poll errors
@@ -2541,8 +2546,16 @@
       });
     });
 
+    const seenKeys = new Set();
+    const deduped = [];
     merged.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
-    const filtered = merged.filter((m) => {
+    merged.forEach((m) => {
+      const k = `${m.fromType}|${m.text.slice(0, 90)}`;
+      if (m.fromType === "system" && seenKeys.has(k)) return;
+      seenKeys.add(k);
+      deduped.push(m);
+    });
+    const filtered = deduped.filter((m) => {
       if (chatFilter === "chat") return m.fromType === "human" || m.fromType === "ai";
       if (chatFilter === "system") return m.fromType === "system";
       return true;
@@ -2556,7 +2569,7 @@
     const wasAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
     box.innerHTML = filtered.map((m) => {
       const timeStr = m.ts ? new Date(m.ts * 1000).toLocaleTimeString() : "--:--:--";
-      const isAlert = /\[(WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text);
+      const isAlert = /\[(?:ALERT|WARN|WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text);
       const cls = m.fromType === "human"
         ? "chat-human"
         : (m.fromType === "ai" ? "chat-ai" : (isAlert ? "chat-alert" : "chat-system"));
