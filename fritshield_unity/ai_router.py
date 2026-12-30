@@ -998,7 +998,7 @@ class UnityAIRouter:
         # Drills & Knowledge trainer
         if "drill" in low:
             return {"intent": "run_skill", "skill_id": "run_gemma_drills", "params": {}}
-        if "rebuild" in low and "gemma" in low:
+        if "rebuild" in low and any(w in low for w in ("gemma", "sniper", "model", "models")):
             return {"intent": "run_skill", "skill_id": "rebuild_gemma_models", "params": {}}
         if "knowledge gap" in low or "gaps" in low:
             if "escalate" in low or "cloud" in low:

@@ -599,13 +599,13 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
         ),
         SkillSpec(
             id="run_gemma_drills",
-            title="Run 24-Scenario Gemma Security Drills",
+            title="Run 24-Scenario Sniper Security Drills",
             category="AI & Triage",
-            description="Execute the 24-scenario graded Linux security drill harness against local Gemma 4.",
+            description="Execute the 24-scenario graded Linux security drill harness against local FritShield Sniper AI.",
             role="host",
             risk="mutating",
             requires_root=False,
-            examples=("run gemma drills", "/drills"),
+            examples=("run sniper drills", "run gemma drills", "/drills"),
         ),
         SkillSpec(
             id="escalate_gaps_cloud",
@@ -619,13 +619,13 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
         ),
         SkillSpec(
             id="rebuild_gemma_models",
-            title="Rebuild Packaged Ollama Gemma Profiles",
+            title="Rebuild Packaged Sniper & Gemma Profiles",
             category="AI & Triage",
-            description="Recompile Knowledgebank v2.1 Modelfiles and rebuild gemma4-fast / gemma4-smart in Ollama.",
+            description="Recompile Knowledgebank Modelfiles and rebuild fritshield-sniper, fritshield-sniper-node, and Gemma profiles in Ollama.",
             role="host",
             risk="privileged",
             requires_root=True,
-            examples=("rebuild gemma models",),
+            examples=("rebuild sniper models", "rebuild gemma models"),
         ),
         SkillSpec(
             id="usbguard_allow_device",
@@ -1086,7 +1086,19 @@ class SkillExecutor:
         elif spec.id == "test_alert":
             argv = ["pkexec", "/usr/local/bin/sentinel-healer", "test-alert"]
         elif spec.id == "run_gemma_drills":
-            argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/run_gemma_drills.py"), "--model", "gemma4-fast"]
+            drill_model = str(params.get("model") or "fritshield-sniper").strip()[:64]
+            if not re.match(r"^[A-Za-z0-9._:-]+$", drill_model):
+                drill_model = "fritshield-sniper"
+            clean["model"] = drill_model
+            ctx_budget = "4096" if drill_model.startswith(("fritshield-sniper", "qwen2.5")) else "16384"
+            argv = [
+                _resolve_python_bin(prefer_venv=True),
+                _resolve_script_path("scripts/run_gemma_drills.py"),
+                "--model",
+                drill_model,
+                "--num-ctx",
+                ctx_budget,
+            ]
         elif spec.id == "escalate_gaps_cloud":
             prov = str(params.get("provider") or "auto").strip().lower()
             if prov not in ("gemini", "claude", "openai", "auto"):
@@ -1605,13 +1617,23 @@ class SkillExecutor:
         elif argv[0] == "bashcraft-send-file":
             rc, output, mode = self._run_bashcraft_send_file(params, requested_by=requested_by)
         else:
+            long_timeouts = {
+                "run_gemma_drills": 360,
+                "rebuild_gemma_models": 180,
+                "escalate_gaps_cloud": 120,
+                "clam_scan_path": 180,
+                "post_install_doctor_fix": 180,
+                "pull_suite_updates": 120,
+                "webshield_scan": 90,
+            }
+            cmd_timeout = long_timeouts.get(spec.id, 15)
             try:
                 proc = subprocess.run(
                     argv,
                     shell=False,
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=cmd_timeout,
                 )
                 rc = proc.returncode
                 combined = (proc.stdout or "").strip()
@@ -1625,7 +1647,7 @@ class SkillExecutor:
                 mode = "live_missing_binary"
             except subprocess.TimeoutExpired:
                 rc = 124
-                output = f"Command timed out after 15s: {' '.join(argv)}"
+                output = f"Command timed out after {cmd_timeout}s: {' '.join(argv)}"
                 mode = "timeout"
 
         duration_ms = round((time.time() - started) * 1000, 1)

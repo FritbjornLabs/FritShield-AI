@@ -92,6 +92,8 @@ def rebuild_ollama_profiles(repo_root: Path) -> bool:
 
     ok_all = True
     for profile, base_tag, mf_name in (
+        ("fritshield-sniper", "qwen2.5:1.5b", "Modelfile.fritshield-sniper"),
+        ("fritshield-sniper-node", "qwen2.5:0.5b", "Modelfile.fritshield-sniper-node"),
         ("gemma4-fast", "gemma4:e2b", "Modelfile.gemma4-fast"),
         ("gemma4-smart", "gemma4:e4b", "Modelfile.gemma4-smart"),
     ):
@@ -119,9 +121,9 @@ def main() -> int:
     ap.add_argument("--cloud-provider", choices=("gemini", "claude", "openai", "auto"), default="gemini", help="Cloud provider for --escalate cloud (default: gemini; 'auto' cascades across configured Gemini/Claude/OpenAI keys)")
     ap.add_argument("--cloud-model", default="gemini-flash-lite-latest", help="Cloud model for --escalate cloud (default: gemini-flash-lite-latest)")
     ap.add_argument("--apply", action="store_true", help="Apply validated cloud patches into knowledgebank/skills/*.json")
-    ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles and rebuild local Ollama gemma4-fast / gemma4-smart")
+    ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles and rebuild local Ollama Sniper & Gemma profiles")
     ap.add_argument("--run-drills", action="store_true", help="Run scripts/run_gemma_drills.py after training/rebuild")
-    ap.add_argument("--drill-model", default="gemma4-fast", help="Ollama model to evaluate with --run-drills (default: gemma4-fast)")
+    ap.add_argument("--drill-model", default="fritshield-sniper", help="Ollama model to evaluate with --run-drills (default: fritshield-sniper)")
     ap.add_argument("--archive-gaps", action="store_true", help="Archive processed entries into knowledge_gaps.resolved.jsonl")
     ap.add_argument("--out-dir", default=str(Path("~/.local/state/sentinel-healer").expanduser()), help="Directory for escalation/proposal outputs")
     ap.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON summary to stdout")
