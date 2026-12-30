@@ -252,8 +252,8 @@ def grade_linux_qa(drill: Dict[str, Any], answer_text: str) -> List[str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Sentinel Stack Gemma Linux/Security Drills")
-    ap.add_argument("--model", default="gemma4-fast", help="Ollama model name (default: gemma4-fast)")
+    ap = argparse.ArgumentParser(description="Run Sentinel Stack Sniper/Gemma Linux/Security Drills")
+    ap.add_argument("--model", default="fritshield-sniper", help="Ollama model name (default: fritshield-sniper)")
     ap.add_argument(
         "--mode",
         choices=("packaged", "standalone"),
@@ -261,7 +261,7 @@ def main() -> int:
         help="packaged=Modelfile skill set + routed skill examples (matches sentinel-healer); standalone=Modelfile baked skill set only",
     )
     ap.add_argument("--ollama-url", default="http://127.0.0.1:11434/api/chat")
-    ap.add_argument("--num-ctx", type=int, default=16384)
+    ap.add_argument("--num-ctx", type=int, default=4096)
     ap.add_argument("--timeout", type=int, default=180)
     ap.add_argument("--gaps-file", default=None, help="Override path for knowledge_gaps.jsonl")
     ap.add_argument("--report-json", default=None, help="Optional path to save full JSON drill report")

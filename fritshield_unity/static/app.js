@@ -1358,7 +1358,7 @@
         <div class="btn-row" style="margin-top:0.45rem;">
           <button class="btn btn-sm" data-quick-skill="inspect_knowledge_gaps" type="button">Inspect Gaps</button>
           <button class="btn btn-emerald btn-sm" data-quick-skill="run_gemma_drills" type="button">Run 24 Drills</button>
-          <button class="btn btn-gold btn-sm" data-quick-skill="rebuild_gemma_models" type="button">Rebuild Gemma</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="rebuild_gemma_models" type="button">Rebuild Models</button>
         </div>`;
     }
     if (w.type === "updater_card") {

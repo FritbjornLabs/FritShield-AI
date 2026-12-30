@@ -13,6 +13,7 @@
   - Check drift anytime (no password): `~/sentinel-stack/scripts/sync-status.sh`
   - Deploy & mirror (resumable): `~/sentinel-stack/scripts/release.sh` (or `--test-only`, `--install-only`, `--mirror-only`)
   - 3-way multi-repo parity (Local == Bare Mirror == `fritbjornlabs.com` == GitHub): `~/scripts/sync-all-repos.py --status` / `--sync`
+  - **GitHub Protected `main`:** `FritbjornLabs/FritShield-AI` enforces security checks and manual PR approval on `main`, so direct pushes to `github/main` via `sync-all-repos.py --sync` will fail. Push to a feature branch (`git push github HEAD:refs/heads/feat/<name>`) so the user can review and merge the PR on GitHub.
   - Never consider a Sentinel Stack code change complete until `sync-status.sh` reports `ALL IN SYNC`.
 
 ## Privacy & Public Repo Hygiene
