@@ -383,7 +383,7 @@ def _parse_journal_lines(out: str, *, default_unit: Optional[str] = None) -> Lis
 def read_recent_journal_events(
     units: List[str],
     *,
-    limit: int = 25,
+    limit: int = 100,
     unit_filter: Optional[str] = None,
     user_units: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
@@ -400,7 +400,7 @@ def read_recent_journal_events(
     if not target_sys and not target_user:
         return []
 
-    n_lines = str(max(10, min(limit * 3, 150)))
+    n_lines = str(max(20, min(limit * 3, 450)))
     events: List[Dict[str, Any]] = []
     if target_sys:
         cmd = ["journalctl", "-o", "json", "-n", n_lines, "--no-pager"]
@@ -417,7 +417,7 @@ def read_recent_journal_events(
                 events.extend(_parse_journal_lines(out, default_unit=u))
 
     events.sort(key=lambda e: e["ts"])
-    return list(reversed(events[-max(1, min(limit, 80)) :]))
+    return list(reversed(events[-max(1, min(limit, 300)) :]))
 
 
 class UnityTelemetryCollector:
@@ -574,7 +574,7 @@ class UnityTelemetryCollector:
             self._cached_services = _read_systemd_services(units)
             self._cached_failed_units = _read_failed_units()
             self._cached_procs = _read_top_processes(8)
-            self._cached_journal = read_recent_journal_events(units, limit=25, user_units=self._role_user_units())
+            self._cached_journal = read_recent_journal_events(units, limit=100, user_units=self._role_user_units())
             self._slow_cache_ts = now
             if self._on_alert_event is not None:
                 forwarded = 0
@@ -683,7 +683,7 @@ class UnityTelemetryCollector:
                 return self.sample_once(include_slow=True)
             return dict(self._latest)
 
-    def get_journal(self, *, unit: Optional[str] = None, limit: int = 25) -> List[Dict[str, Any]]:
+    def get_journal(self, *, unit: Optional[str] = None, limit: int = 100) -> List[Dict[str, Any]]:
         units = self._role_units()
         user_units = self._role_user_units()
         if unit:

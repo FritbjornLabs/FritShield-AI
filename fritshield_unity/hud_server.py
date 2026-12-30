@@ -334,7 +334,7 @@ class UnityRuntime:
                 "fleet": self.hive_bus.get_fleet_snapshot(),
                 "messages": self.hive_bus.get_messages(),
                 "chat_room": self.hive_bus.get_chat_room(room="fleet", since=0),
-                "journal": self.telemetry.get_journal(limit=20),
+                "journal": self.telemetry.get_journal(limit=100),
                 "updater": self.hive_bus.get_updater_status(),
                 "audit_verify": self.audit.verify(),
                 "audit_recent": self.audit.recent(25),

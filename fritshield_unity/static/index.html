@@ -17,6 +17,10 @@
       </div>
     </div>
     <div class="top-controls">
+      <div class="role-switch" role="tablist" aria-label="HUD Views">
+        <button id="btn-page-deck" class="btn btn-sm active" type="button" role="tab" aria-selected="true">Command Deck</button>
+        <button id="btn-page-comms" class="btn btn-sm" type="button" role="tab" aria-selected="false">Fleet Comms &amp; Logs <span id="comms-alert-badge" class="pill pill-muted" style="margin-left:0.25rem;padding:0.05rem 0.4rem;">0</span></button>
+      </div>
       <button id="btn-cli-dropdown" class="btn btn-cli-toggle" type="button" aria-expanded="false" title="Open full-fledged Program-Aware Unity CLI dropdown (Ctrl+`)">
         <span class="cli-glyph">&gt;_</span> CLI Console <span class="kbd">Ctrl+`</span> <span id="cli-caret">&#9662;</span>
       </button>
@@ -224,10 +228,12 @@
           <h2>Fleet AI Chat Room &amp; System Broadcasts <span id="chat-mode-pill" class="pill pill-cyan">LIVE MESH</span></h2>
           <span class="muted">Tamper-evident shared room: all AI/human comms + every node &amp; system event broadcast</span>
         </div>
-        <div class="btn-row">
+        <div class="btn-row" style="flex-wrap:wrap;">
+          <input id="chat-search" class="compact-input" type="search" placeholder="Search node, unit, or keyword..." style="min-width:190px;max-width:250px;" autocomplete="off">
           <button class="btn btn-sm chat-filter-btn active" data-chat-filter="all" type="button">All Events</button>
           <button class="btn btn-sm chat-filter-btn" data-chat-filter="chat" type="button">Chat Only</button>
           <button class="btn btn-sm chat-filter-btn" data-chat-filter="system" type="button">System &amp; Nodes</button>
+          <button class="btn btn-sm chat-filter-btn" data-chat-filter="alerts" type="button">Alerts Only</button>
         </div>
       </div>
       <div id="chat-participants" class="chips" style="margin-bottom:0.6rem;"></div>
