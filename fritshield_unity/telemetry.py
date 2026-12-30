@@ -437,6 +437,7 @@ class UnityTelemetryCollector:
         idle_after_sec: float = 15.0,
         idle_interval_sec: float = 60.0,
         history_size: int = 60,
+        on_alert_event: Optional[Any] = None,
     ) -> None:
         self.role = role
         self.sandbox_mode = bool(sandbox_mode)
@@ -445,6 +446,8 @@ class UnityTelemetryCollector:
         self.sample_interval_sec = max(1.0, float(sample_interval_sec))
         self.idle_after_sec = max(self.sample_interval_sec, float(idle_after_sec))
         self.idle_interval_sec = max(self.sample_interval_sec, float(idle_interval_sec))
+        self._on_alert_event = on_alert_event
+        self._seen_alert_ts: Dict[str, float] = {}
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -573,6 +576,25 @@ class UnityTelemetryCollector:
             self._cached_procs = _read_top_processes(8)
             self._cached_journal = read_recent_journal_events(units, limit=25, user_units=self._role_user_units())
             self._slow_cache_ts = now
+            if self._on_alert_event is not None:
+                forwarded = 0
+                for ev in self._cached_journal:
+                    if str(ev.get("severity") or "").lower() != "alert":
+                        continue
+                    key = f"{ev.get('unit', '')}|{ev.get('message', '')[:120]}"
+                    if (now - self._seen_alert_ts.get(key, 0.0)) < 300.0:
+                        continue
+                    self._seen_alert_ts[key] = now
+                    try:
+                        self._on_alert_event(dict(ev))
+                    except Exception:
+                        pass
+                    forwarded += 1
+                    if forwarded >= 5:
+                        break
+                if len(self._seen_alert_ts) > 200:
+                    cutoff = now - 600.0
+                    self._seen_alert_ts = {k: v for k, v in self._seen_alert_ts.items() if v >= cutoff}
 
         if include_slow or (now - self._ollama_cache_ts) >= 30.0:
             self._cached_ollama = _probe_ollama_loopback(self.ollama_base_url)

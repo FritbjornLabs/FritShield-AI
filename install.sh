@@ -36,8 +36,8 @@ apt-get install -y -qq \
     libnotify-bin
 
 install -m 755 "${SCRIPT_DIR}/self_healer.py" /usr/local/bin/sentinel-healer
-mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer
-chmod 700 /var/lib/sentinel-healer
+mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer /var/lib/fritshield /etc/fritshield
+chmod 700 /var/lib/sentinel-healer /var/lib/fritshield
 
 # Install bundled modular security & automation engines (Kernel EDR, Off-Box Alerting, Forensic Ledger, Network Sentinel, Telegram Channel Admin, Triage Skill Loader)
 rm -rf /opt/sentinel-healer/sentinel_modules

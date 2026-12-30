@@ -177,6 +177,29 @@ class TestFritShieldSniperBox(unittest.TestCase):
         self.assertIn("SNIPER DOCTRINE", prompt)
         self.assertIn("FritShield Sniper", prompt)
 
+    def test_updater_unit_optional_paths_and_telemetry_chat_alert_forwarding(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        upd = (repo_root / "systemd" / "fritshield-updater.service").read_text(encoding="utf-8")
+        self.assertIn("-/var/lib/fritshield", upd)
+
+        from fritshield_unity.telemetry import UnityTelemetryCollector
+
+        forwarded: list = []
+        fake_events = [
+            {"ts": 100.0, "unit": "fritshield-updater.service", "severity": "alert", "message": "status=226/NAMESPACE"},
+            {"ts": 101.0, "unit": "sentinel-healer.service", "severity": "info", "message": "heartbeat ok"},
+        ]
+        with mock.patch("fritshield_unity.telemetry.read_recent_journal_events", return_value=fake_events), \
+             mock.patch("fritshield_unity.telemetry._read_systemd_services", return_value=[]), \
+             mock.patch("fritshield_unity.telemetry._read_failed_units", return_value=[]), \
+             mock.patch("fritshield_unity.telemetry._read_top_processes", return_value=[]), \
+             mock.patch("fritshield_unity.telemetry._probe_ollama_loopback", return_value={"reachable": False, "models": []}):
+            tc = UnityTelemetryCollector(role="host", sandbox_mode=True, on_alert_event=forwarded.append)
+            # Second poll within 300s must deduplicate the same alert
+            tc.sample_once(include_slow=True)
+        self.assertEqual(len(forwarded), 1)
+        self.assertEqual(forwarded[0]["unit"], "fritshield-updater.service")
+
 
 if __name__ == "__main__":
     unittest.main()
