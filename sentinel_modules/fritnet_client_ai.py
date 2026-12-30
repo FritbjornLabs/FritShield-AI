@@ -260,9 +260,9 @@ def compute_tier_base_signature(profile: Dict[str, Any]) -> str:
     elif raw_model:
         model = str(raw_model).strip()
     elif tier == 1:
-        model = "qwen2.5:0.5b"
+        model = "fritshield-sniper-node"
     else:
-        model = "gemma4-fast"
+        model = "fritshield-sniper"
     timeout_sec = max(3, int(profile.get("ollama_timeout_sec") or 20))
     canonical = json.dumps(
         {
@@ -1581,15 +1581,15 @@ class FritnetClientAI:
             elif raw_model:
                 default_model = str(raw_model)
             elif self.hardware_tier == 1:
-                default_model = "qwen2.5:0.5b"
+                default_model = "fritshield-sniper-node"
             else:
-                default_model = "gemma4-fast"
+                default_model = "fritshield-sniper"
             default_timeout = int(profile.get("ollama_timeout_sec") or 20)
         elif ollama_model or self._ollama_requester is not None:
             self.hardware_tier = 2
             self.ai_mode = "ollama"
-            self.num_ctx = 2048
-            default_model = "gemma4-fast"
+            self.num_ctx = 4096
+            default_model = "fritshield-sniper"
             default_timeout = 15
         else:
             # Safe low-resource default when client_tier.json is missing/unreadable

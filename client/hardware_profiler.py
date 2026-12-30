@@ -169,7 +169,7 @@ def build_tier_profile(
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
     if t == 1:
-        model = model_override or ("qwen2.5:0.5b" if ram_gb < 6.0 else "qwen2.5:1.5b")
+        model = model_override or ("fritshield-sniper-node" if ram_gb < 6.0 else "fritshield-sniper")
         return {
             "tier": 1,
             "tier_name": "lightweight_laptop_64bit",
@@ -177,7 +177,7 @@ def build_tier_profile(
             "model": model,
             "fallback_model": "qwen2.5:0.5b",
             "num_threads": 1,
-            "num_ctx": 1024,
+            "num_ctx": 2048,
             "keep_alive": "90s",
             "ollama_timeout_sec": 30,
             "cpu_quota": "50%",
@@ -192,16 +192,16 @@ def build_tier_profile(
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
     if t == 2:
-        # Standard CPU-only workstations (4+ cores, 7-15 GB RAM, no discrete GPU) get fast ~1 GB qwen2.5:1.5b
-        model = model_override or "qwen2.5:1.5b"
+        # Standard CPU-only workstations (4+ cores, 7-15 GB RAM, no discrete GPU) get ~1 GB fritshield-sniper (qwen2.5:1.5b)
+        model = model_override or "fritshield-sniper"
         return {
             "tier": 2,
             "tier_name": "standard_cpu_workstation_64bit",
             "ai_mode": "ollama",
             "model": model,
-            "fallback_model": "qwen2.5:0.5b",
+            "fallback_model": "fritshield-sniper-node",
             "num_threads": max(2, cpu_cores - 2),
-            "num_ctx": 2048,
+            "num_ctx": 4096,
             "keep_alive": "180s",
             "ollama_timeout_sec": 20,
             "cpu_quota": "75%",
@@ -215,17 +215,17 @@ def build_tier_profile(
             "vram_gb": vram_gb,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-    # Tier 3: Discrete GPU (>=4 GB VRAM) or 16 GB+ RAM workstation -> gemma4-fast (or gemma4-smart on 8 GB+ VRAM)
-    default_t3_model = "gemma4-smart" if vram_gb >= 8.0 else "gemma4-fast"
+    # Tier 3: Discrete GPU (>=4 GB VRAM) or 16 GB+ RAM workstation -> fritshield-sniper (or gemma4-smart on 8 GB+ VRAM)
+    default_t3_model = "gemma4-smart" if vram_gb >= 8.0 else "fritshield-sniper"
     model = model_override or default_t3_model
     return {
         "tier": 3,
         "tier_name": "high_spec_or_gpu_64bit",
         "ai_mode": "ollama",
         "model": model,
-        "fallback_model": "qwen2.5:1.5b" if model == "gemma4-fast" else "gemma4-fast",
+        "fallback_model": "fritshield-sniper-node" if model == "fritshield-sniper" else "fritshield-sniper",
         "num_threads": max(2, cpu_cores - 2),
-        "num_ctx": 8192,
+        "num_ctx": 4096 if model == "fritshield-sniper" else 8192,
         "keep_alive": "300s",
         "ollama_timeout_sec": 20,
         "cpu_quota": "90%",

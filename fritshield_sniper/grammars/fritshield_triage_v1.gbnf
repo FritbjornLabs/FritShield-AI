@@ -1,0 +1,10 @@
+# FritShield Sniper EDR Triage v1 strict JSON grammar for llama.cpp
+root ::= "{" ws "\"verdict\"" ws ":" ws verdict ws "," ws "\"risk_level\"" ws ":" ws risk ws "," ws "\"confidence\"" ws ":" ws number ws "," ws "\"summary\"" ws ":" ws string ws "," ws "\"remediation_commands\"" ws ":" ws str-array ws "," ws "\"escalate_to_cloud\"" ws ":" ws boolean ws "}" ws
+
+verdict ::= "\"benign_os_activity\"" | "\"policy_drift\"" | "\"suspicious\"" | "\"malicious\"" | "\"unknown_needs_review\""
+risk ::= "\"low\"" | "\"medium\"" | "\"high\"" | "\"critical\""
+boolean ::= "true" | "false"
+str-array ::= "[" ws ( string ( ws "," ws string )* )? ws "]"
+string ::= "\"" ( [^"\\\x00-\x1f] | "\\" ( ["\\/bfnrt] ) )* "\""
+number ::= ("0" | "1") ("." [0-9]+)?
+ws ::= [ \t\n]*

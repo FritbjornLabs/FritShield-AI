@@ -3,6 +3,14 @@
   "description": "Pinned Ollama base and Sniper model digests (SHA-256 from /api/tags). Populate digests from your verified Host Ollama instance; when a model is pinned here, verify_ollama_model_digest() fails closed on mismatch.",
   "require_pin_for_all_models": false,
   "models": {
+    "fritshield-sniper": {
+      "digest": "",
+      "notes": "Default Host/Fleet low-resource Sniper model (~1.0 GB, qwen2.5:1.5b) built from ollama/Modelfile.fritshield-sniper"
+    },
+    "fritshield-sniper-node": {
+      "digest": "",
+      "notes": "Default ultra-lightweight Node Sniper model (~400 MB, qwen2.5:0.5b) built from ollama/Modelfile.fritshield-sniper-node"
+    },
     "gemma4:e2b": {
       "digest": "",
       "notes": "Base model for gemma4-fast; pin SHA-256 digest after verified pull via `ollama list` or `/api/tags`"

@@ -1347,7 +1347,7 @@ def main() -> int:
     parser.add_argument("--live", action="store_true", help="Disable sandbox dry-run simulation for approved mutations")
     parser.add_argument("--provider", choices=("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto"), default="deterministic")
     parser.add_argument("--use-ollama", action="store_true", help="Shortcut for --provider local_ollama")
-    parser.add_argument("--ollama-model", default="gemma4-fast")
+    parser.add_argument("--ollama-model", default=None, help="Override local AI model (default: fritshield-sniper on Host, fritshield-sniper-node on Node)")
     parser.add_argument("--cloud-model", default="gemini-flash-lite-latest")
     parser.add_argument("--open-browser", action="store_true", help="Launch Unity HUD in local desktop browser")
     args = parser.parse_args()

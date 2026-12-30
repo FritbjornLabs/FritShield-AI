@@ -55,7 +55,7 @@ def record_knowledge_gap(
     topic: str,
     what_was_unknown: str,
     source: str = "self_reported_no_hallucination",
-    model: str = "gemma4-fast",
+    model: str = "fritshield-sniper",
     anomaly_code: str = "",
     component: str = "",
     avoided_guess: Optional[str] = None,

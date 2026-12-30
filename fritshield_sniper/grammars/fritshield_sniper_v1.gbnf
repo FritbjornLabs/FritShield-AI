@@ -1,0 +1,14 @@
+# FritShield Sniper v1 strict JSON grammar for llama.cpp
+root ::= "{" ws "\"schema\"" ws ":" ws "\"fritshield_sniper_v1\"" ws "," ws "\"operation\"" ws ":" ws operation ws "," ws "\"target_node\"" ws ":" ws target-str ws "," ws "\"params\"" ws ":" ws object ws "," ws "\"transport\"" ws ":" ws transport ws "," ws "\"abstain\"" ws ":" ws boolean ws "," ws "\"rationale\"" ws ":" ws string ws "}" ws
+
+operation ::= "\"sniper_telemetry_probe\"" | "\"endpoint_check\"" | "\"hash_lookup\"" | "\"log_triage\"" | "\"attest_integrity\"" | "\"clam_scan\"" | "\"node_update\"" | "\"node_rollback\"" | "\"reapply_tier\"" | "\"enforce_posture\"" | "\"quarantine_node\"" | "\"purge_context\"" | "\"restart_services\"" | "\"bashcraft_tool\"" | "\"abstain\""
+transport ::= "\"hive_c2\"" | "\"hive_task\"" | "\"bashcraft_ssh\"" | "\"none\""
+target-str ::= "\"" [A-Za-z0-9._*-]+ "\""
+boolean ::= "true" | "false"
+object ::= "{" ws ( pair ( ws "," ws pair )* )? ws "}"
+pair ::= string ws ":" ws value
+value ::= string | number | boolean | "null" | array
+array ::= "[" ws ( value ( ws "," ws value )* )? ws "]"
+string ::= "\"" ( [^"\\\x00-\x1f] | "\\" ( ["\\/bfnrt] ) )* "\""
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)?
+ws ::= [ \t\n]*

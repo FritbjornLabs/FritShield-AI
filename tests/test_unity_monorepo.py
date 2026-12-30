@@ -793,7 +793,7 @@ class TestUnityMonorepo(unittest.TestCase):
         rt_node = UnityRuntime(role="node", state_dir=ai_state_dir, sandbox_mode=True)
         st = rt_node.ai_router.engine_status()
         self.assertIn("AS IS", st["third_party_ai_notice"])
-        self.assertIn(st["ollama_model"], ("qwen2.5:1.5b", "qwen2.5:0.5b", "gemma4-fast", "gemma4-smart"))
+        self.assertIn(st["ollama_model"], ("fritshield-sniper-node", "fritshield-sniper", "qwen2.5:1.5b", "qwen2.5:0.5b", "gemma4-fast", "gemma4-smart"))
 
         rt_node.ai_router.configure_engine(provider="local_ollama", ollama_model="llama3.2:1b")
         rt_reloaded = UnityRuntime(role="node", state_dir=ai_state_dir, sandbox_mode=True)

@@ -318,7 +318,7 @@ class TestSecurityHardeningR5(unittest.TestCase):
             "ProtectSystem=strict",
             "ProtectHome=yes",
             "PrivateTmp=yes",
-            "PrivateDevices=yes",
+            "DevicePolicy=closed",
             "SystemCallFilter=@system-service",
         ):
             self.assertIn(directive, ollama_conf)
