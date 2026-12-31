@@ -190,7 +190,11 @@ def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]
     except Exception:
         bc_spec = None
     if bc_spec:
-        argv = ["pkexec", *bc_spec["argv"]]
+        bc_argv = list(bc_spec["argv"])
+        if bc_argv and bc_argv[0] in ("pkexec", "/usr/bin/pkexec", "/usr/bin/sudo", "sudo"):
+            argv = bc_argv
+        else:
+            argv = ["pkexec", *bc_argv]
         return True, clean, argv, shlex.join(argv)
     if any(ch in clean for ch in _SHELL_METACHARS):
         return False, "command contains disallowed shell metacharacters", [], ""
