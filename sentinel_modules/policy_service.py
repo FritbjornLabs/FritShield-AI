@@ -92,6 +92,38 @@ ALLOWED_POLICY_ACTIONS = frozenset({
     "apply_config_rule",
 })
 
+# Server-side minimum risk & mutability catalogue (cannot be downgraded by caller)
+ACTION_RISK_CATALOGUE: Dict[str, Tuple[str, bool]] = {
+    "observe_telemetry": ("low", False),
+    "service_status": ("low", False),
+    "read_file": ("low", False),
+    "git_status": ("low", False),
+    "git_diff": ("low", False),
+    "endpoint_check": ("low", False),
+    "hash_lookup": ("low", False),
+    "sniper_probe": ("low", False),
+    "attest_integrity": ("low", False),
+    "restart_unit": ("low", True),
+    "clam_scan": ("low", True),
+    "reapply_tier": ("medium", True),
+    "restore_vault_file": ("medium", True),
+    "enforce_posture_elevated": ("medium", True),
+    "purge_local_context": ("medium", True),
+    "apply_ufw_rule": ("high", True),
+    "write_sysctl": ("high", True),
+    "quarantine_file": ("high", True),
+    "write_unit_file": ("high", True),
+    "enforce_posture_containment": ("critical", True),
+    "enforce_posture_normal": ("high", True),
+    "quarantine_node": ("critical", True),
+    "revoke_node": ("critical", True),
+    "suite_update": ("high", True),
+    "suite_rollback": ("high", True),
+    "bashcraft_remote_session": ("high", True),
+    "promote_skill_delta": ("high", True),
+    "apply_config_rule": ("high", True),
+}
+
 ALWAYS_OPERATOR_REQUIRED_ACTIONS = frozenset({
     "apply_ufw_rule",
     "write_sysctl",
@@ -107,6 +139,38 @@ ALWAYS_OPERATOR_REQUIRED_ACTIONS = frozenset({
     "promote_skill_delta",
     "apply_config_rule",
 })
+
+# Server-side minimum risk & mutability catalogue (cannot be downgraded by caller)
+ACTION_RISK_CATALOGUE: Dict[str, Tuple[str, bool]] = {
+    "observe_telemetry": ("low", False),
+    "service_status": ("low", False),
+    "read_file": ("low", False),
+    "git_status": ("low", False),
+    "git_diff": ("low", False),
+    "endpoint_check": ("low", False),
+    "hash_lookup": ("low", False),
+    "sniper_probe": ("low", False),
+    "attest_integrity": ("low", False),
+    "restart_unit": ("low", True),
+    "clam_scan": ("low", True),
+    "reapply_tier": ("medium", True),
+    "restore_vault_file": ("medium", True),
+    "enforce_posture_elevated": ("medium", True),
+    "purge_local_context": ("medium", True),
+    "apply_ufw_rule": ("high", True),
+    "write_sysctl": ("high", True),
+    "quarantine_file": ("high", True),
+    "write_unit_file": ("high", True),
+    "enforce_posture_containment": ("critical", True),
+    "enforce_posture_normal": ("high", True),
+    "quarantine_node": ("critical", True),
+    "revoke_node": ("critical", True),
+    "suite_update": ("high", True),
+    "suite_rollback": ("high", True),
+    "bashcraft_remote_session": ("high", True),
+    "promote_skill_delta": ("high", True),
+    "apply_config_rule": ("high", True),
+}
 
 DEFAULT_SAFE_MODE_LOCK = "/run/fritshield/safe_mode.lock"
 
@@ -232,6 +296,7 @@ class PolicyDecision:
     created_at: float
     expires_at: float
     signature: str = ""
+    context_json: str = "{}"
     schema_version: str = POLICY_SCHEMA_VERSION
 
     def to_dict(self) -> Dict[str, Any]:
@@ -259,7 +324,24 @@ class PolicyApprovalService:
         self.safe_mode_lock_path = str(safe_mode_lock_path)
         self.audit_sink = audit_sink
         self._lock = threading.Lock()
-        self._signing_key = (signing_key or secrets.token_hex(32)).encode("utf-8")
+        if signing_key:
+            self._signing_key = str(signing_key).encode("utf-8")
+        else:
+            key_path = Path(self.db_path).with_suffix(".key")
+            if key_path.is_symlink():
+                raise ValueError(f"Refusing symlink policy signing key: {key_path}")
+            if key_path.exists():
+                self._signing_key = key_path.read_bytes().strip()
+            else:
+                key_path.parent.mkdir(parents=True, exist_ok=True)
+                raw_key = secrets.token_hex(32).encode("utf-8")
+                fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(fd, raw_key + b"\n")
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                self._signing_key = raw_key
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -331,6 +413,16 @@ class PolicyApprovalService:
         proposer: str,
         approver: Optional[str],
         expires_at: float,
+        reason: str = "",
+        summary: str = "",
+        command_preview: str = "",
+        diff_preview: str = "",
+        rollback_plan: str = "",
+        context_json: str = "{}",
+        profile: str = "",
+        provenance: str = "",
+        proposer_kind: str = "",
+        created_at: float = 0.0,
     ) -> str:
         canonical = json.dumps(
             {
@@ -339,12 +431,22 @@ class PolicyApprovalService:
                 "approval_id": approval_id,
                 "nonce": nonce,
                 "status": status,
+                "reason": reason,
                 "action": action,
                 "resource": resource,
                 "risk_level": risk_level,
                 "mutating": bool(mutating),
                 "proposer": proposer,
+                "proposer_kind": proposer_kind,
+                "provenance": provenance,
                 "approver": approver,
+                "profile": profile,
+                "summary": summary,
+                "command_preview": command_preview,
+                "diff_preview": diff_preview,
+                "rollback_plan": rollback_plan,
+                "context_json": context_json,
+                "created_at": round(float(created_at), 3),
                 "expires_at": round(float(expires_at), 3),
             },
             sort_keys=True,
@@ -365,6 +467,16 @@ class PolicyApprovalService:
             proposer=dec.proposer,
             approver=dec.approver,
             expires_at=dec.expires_at,
+            reason=dec.reason,
+            summary=dec.summary,
+            command_preview=dec.command_preview,
+            diff_preview=dec.diff_preview,
+            rollback_plan=dec.rollback_plan,
+            context_json=dec.context_json,
+            profile=dec.profile,
+            provenance=dec.provenance,
+            proposer_kind=dec.proposer_kind,
+            created_at=dec.created_at,
         )
         return hmac.compare_digest(str(dec.signature or ""), expected)
 
@@ -412,6 +524,7 @@ class PolicyApprovalService:
             created_at=float(row["created_at"]),
             expires_at=float(row["expires_at"]),
             signature=row["signature"],
+            context_json=row["context_json"] if "context_json" in row.keys() else "{}",
         )
 
     def evaluate(self, proposal: ActionProposal) -> PolicyDecision:
@@ -439,8 +552,31 @@ class PolicyApprovalService:
                 expires_at=expires_at,
             )
 
+        # Server-enforced risk & mutability from ACTION_RISK_CATALOGUE (never trust caller downgrade)
+        cat_risk, cat_mutating = ACTION_RISK_CATALOGUE.get(proposal.action, ("high", True))
+        effective_risk = (
+            cat_risk if RISK_RANK[cat_risk] >= RISK_RANK[proposal.risk_level] else proposal.risk_level
+        )
+        effective_mutating = bool(proposal.mutating or cat_mutating)
+        if effective_risk != proposal.risk_level or effective_mutating != proposal.mutating:
+            proposal = ActionProposal(
+                proposer=proposal.proposer,
+                proposer_kind=proposal.proposer_kind,
+                action=proposal.action,
+                resource=proposal.resource,
+                risk_level=effective_risk,
+                mutating=effective_mutating,
+                provenance=proposal.provenance,
+                summary=proposal.summary,
+                command_preview=proposal.command_preview,
+                diff_preview=proposal.diff_preview,
+                rollback_plan=proposal.rollback_plan,
+                ttl_sec=proposal.ttl_sec,
+                context=proposal.context,
+            )
+
         # 1. Global Safe Mode blocks ALL mutating actions immediately (monitoring stays allowed)
-        if proposal.mutating and is_safe_mode_active(self.safe_mode_lock_path):
+        if effective_mutating and is_safe_mode_active(self.safe_mode_lock_path):
             return self._persist_decision(
                 decision_id=decision_id,
                 approval_id=None,
@@ -487,7 +623,7 @@ class PolicyApprovalService:
             proposal.action in ALWAYS_OPERATOR_REQUIRED_ACTIONS
             or proposal.risk_level in ("high", "critical")
             or self.profile == "recommend_only"
-            or (untrusted_prov and proposal.risk_level != "low")
+            or untrusted_prov
         )
 
         if not needs_human:
@@ -548,6 +684,7 @@ class PolicyApprovalService:
         safe_diff = redact_secrets(str(proposal.diff_preview or ""))[:600]
         safe_rb = redact_secrets(str(proposal.rollback_plan or ""))[:400]
         safe_ctx = redact_secrets_in_obj(proposal.context or {})
+        context_json = json.dumps(safe_ctx, sort_keys=True)
         sig = self._sign_fields(
             decision_id=decision_id,
             approval_id=approval_id,
@@ -560,6 +697,16 @@ class PolicyApprovalService:
             proposer=proposal.proposer,
             approver=approver,
             expires_at=expires_at,
+            reason=reason,
+            summary=safe_summary,
+            command_preview=safe_cmd,
+            diff_preview=safe_diff,
+            rollback_plan=safe_rb,
+            context_json=context_json,
+            profile=self.profile,
+            provenance=proposal.provenance,
+            proposer_kind=proposal.proposer_kind,
+            created_at=created_at,
         )
         with self._lock:
             conn = self._connect()
@@ -594,7 +741,7 @@ class PolicyApprovalService:
                         safe_cmd,
                         safe_diff,
                         safe_rb,
-                        json.dumps(safe_ctx, sort_keys=True),
+                        context_json,
                         created_at,
                         expires_at,
                         sig,
@@ -629,6 +776,7 @@ class PolicyApprovalService:
             created_at=created_at,
             expires_at=expires_at,
             signature=sig,
+            context_json=context_json,
         )
         self._emit_audit(
             "policy_decision",
@@ -645,12 +793,14 @@ class PolicyApprovalService:
         *,
         approver: str,
         approver_kind: str = "human",
+        authenticated_principal: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[PolicyDecision]]:
         """
         Explicitly approves a pending approval_id.
         Enforces:
         - `approver_kind == "human"` (AI/Sniper/node can NEVER approve)
         - `approver != proposer` (proposer cannot self-approve)
+        - `approver == authenticated_principal` when principal is provided
         - Not expired, not already consumed/revoked, and Safe Mode is NOT active
         """
         if approver_kind != "human":
@@ -658,6 +808,10 @@ class PolicyApprovalService:
         clean_approver = str(approver or "").strip()[:64]
         if not clean_approver:
             return False, "missing_approver", None
+        if authenticated_principal is not None:
+            clean_principal = str(authenticated_principal).strip()[:64]
+            if not clean_principal or clean_approver != clean_principal:
+                return False, "approver_principal_mismatch", None
         if is_safe_mode_active(self.safe_mode_lock_path):
             return False, "SAFE_MODE_ACTIVE", None
 
@@ -700,6 +854,16 @@ class PolicyApprovalService:
                     proposer=row["proposer"],
                     approver=clean_approver,
                     expires_at=float(row["expires_at"]),
+                    reason=new_reason,
+                    summary=row["summary"],
+                    command_preview=row["command_preview"],
+                    diff_preview=row["diff_preview"],
+                    rollback_plan=row["rollback_plan"],
+                    context_json=row["context_json"],
+                    profile=row["profile"],
+                    provenance=row["provenance"],
+                    proposer_kind=row["proposer_kind"],
+                    created_at=float(row["created_at"]),
                 )
                 conn.execute(
                     "UPDATE policy_decisions SET status = 'approved', approver = ?, reason = ?, signature = ? WHERE decision_id = ?",

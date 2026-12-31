@@ -480,10 +480,12 @@ class FritnetHiveServer:
 
             def _resolve_host_origin(self) -> str:
                 scheme = "https" if self._is_tls_request() else "http"
+                srv_addr = self.server.server_address
+                if srv_addr and srv_addr[0] not in ("0.0.0.0", "::", ""):
+                    return f"{scheme}://{srv_addr[0]}:{srv_addr[1]}"
                 host_hdr = (self.headers.get("Host") or "").strip()
                 if re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", host_hdr):
                     return f"{scheme}://{host_hdr}"
-                srv_addr = self.server.server_address
                 return f"{scheme}://{srv_addr[0]}:{srv_addr[1]}"
 
             def _render_workstation_install_script(self) -> str:

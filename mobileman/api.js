@@ -148,6 +148,7 @@ export const api = {
     signedJson('GET', `/hive/v1/mobile/events?since=${encodeURIComponent(since)}&wait=${wait}`, undefined, { signal }).then((r) => r.data),
   chatPoll: (room, since, wait, signal) =>
     signedJson('GET', `/hive/v1/chat/poll?room=${encodeURIComponent(room)}&since=${encodeURIComponent(since)}&wait=${wait}`, undefined, { signal }).then((r) => r.data),
+  sshKey: (sshPubkey) => signedJson('POST', '/hive/v1/mobile/ssh_key', { ssh_pubkey: sshPubkey }).then((r) => r.data),
   version: () => publicGet('/hive/v1/mobile/version'),
 };
 

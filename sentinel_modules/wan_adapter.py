@@ -141,9 +141,23 @@ def serialize_wan_events(events: Iterable[Dict[str, Any]], *, limit: int = 30) -
     }
 
 
+def _normalize_canonical_json_value(val: Any) -> Any:
+    """Normalizes Python values to match JS JSON.stringify canonical output (e.g. 100.0 -> 100)."""
+    if isinstance(val, float) and not isinstance(val, bool) and val.is_integer():
+        return int(val)
+    if isinstance(val, dict):
+        return {k: _normalize_canonical_json_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_normalize_canonical_json_value(v) for v in val]
+    return val
+
+
 def _canonical_wan_response(envelope: Dict[str, Any]) -> bytes:
     body = {k: v for k, v in envelope.items() if k != "host_signature_b64"}
-    return WAN_RESP_DOMAIN + json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    norm = _normalize_canonical_json_value(body)
+    return WAN_RESP_DOMAIN + json.dumps(
+        norm, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
 
 
 def sign_wan_response(
@@ -214,7 +228,13 @@ def sign_wan_device_request(
     device_hmac_key: str,
 ) -> str:
     """Computes per-device HMAC-SHA256 request signature for WAN relay requests."""
-    body_json = json.dumps(body_dict or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    body_json = json.dumps(
+        _normalize_canonical_json_value(body_dict or {}),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
     body_sha = hashlib.sha256(body_json.encode("utf-8")).hexdigest()
     msg = (
         WAN_REQ_DOMAIN

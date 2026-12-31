@@ -13,6 +13,8 @@ Architecture:
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import json
 import os
@@ -76,15 +78,21 @@ class WanRelayServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
-    def _check_rate_limit(self, ip: str) -> bool:
+    def _check_rate_limit(self, key: str) -> bool:
         now = time.time()
         with self._lock:
-            hist = [t for t in self._rate_by_ip.get(ip, []) if now - t < 60.0]
+            if len(self._rate_by_ip) > 4096:
+                self._rate_by_ip = {
+                    k: [t for t in v if now - t < 60.0]
+                    for k, v in self._rate_by_ip.items()
+                }
+                self._rate_by_ip = {k: v for k, v in self._rate_by_ip.items() if v}
+            hist = [t for t in self._rate_by_ip.get(key, []) if now - t < 60.0]
             if len(hist) >= self.rate_limit_per_min:
-                self._rate_by_ip[ip] = hist
+                self._rate_by_ip[key] = hist
                 return False
             hist.append(now)
-            self._rate_by_ip[ip] = hist
+            self._rate_by_ip[key] = hist
             return True
 
     def start(self) -> Tuple[str, int]:
@@ -150,13 +158,21 @@ class WanRelayServer:
                 return bool(supplied) and hmac.compare_digest(supplied, relay.host_relay_secret)
 
             def _forward_phone_request(self, method: str) -> None:
+                device_id = (self.headers.get("X-FS-Device-Id") or "").strip()
                 peer_ip = str(self.client_address[0]) if self.client_address else "unknown"
-                if not relay._check_rate_limit(peer_ip):
+                rate_key = f"dev:{device_id}" if device_id else f"ip:{peer_ip}"
+                if not relay._check_rate_limit(rate_key):
                     self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "relay_rate_limited"})
                     return
                 route = self.path.split("?", 1)[0]
                 if (method, route) not in ALLOWED_WAN_ROUTES:
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "zone": "wan", "error": "wan_read_only_zone"})
+                    return
+                raw_ts = (self.headers.get("X-FS-Timestamp") or "").strip()
+                try:
+                    parsed_ts = float(raw_ts) if raw_ts else 0.0
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_timestamp"})
                     return
                 body = self._read_json() if method == "POST" else {}
                 if body is None:
@@ -169,9 +185,9 @@ class WanRelayServer:
                     "req_id": req_id,
                     "method": method,
                     "route": route,
-                    "device_id": (self.headers.get("X-FS-Device-Id") or "").strip(),
+                    "device_id": device_id,
                     "nonce": (self.headers.get("X-FS-Nonce") or "").strip(),
-                    "timestamp": float(self.headers.get("X-FS-Timestamp") or "0") if (self.headers.get("X-FS-Timestamp") or "").strip() else 0.0,
+                    "timestamp": parsed_ts,
                     "signature": (self.headers.get("X-FS-Signature") or "").strip(),
                     "body": body,
                 }
@@ -213,6 +229,10 @@ class WanRelayServer:
             def do_POST(self) -> None:
                 route = self.path.split("?", 1)[0]
                 if route.startswith("/relay/v1/host/"):
+                    peer_ip = str(self.client_address[0]) if self.client_address else "unknown"
+                    if not relay._check_rate_limit(f"host:{peer_ip}"):
+                        self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "relay_rate_limited"})
+                        return
                     if not self._check_host_secret():
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_host"})
                         return
@@ -330,7 +350,10 @@ class HostWanRelayClient:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(MAX_RELAY_BODY_BYTES + 1)
+            if len(raw) > MAX_RELAY_BODY_BYTES:
+                raise ValueError("relay response exceeded MAX_RELAY_BODY_BYTES")
+            return json.loads(raw.decode("utf-8"))
 
     def poll_once(self) -> int:
         res = self._post_relay(
@@ -442,10 +465,28 @@ def start_host_wan_relay_if_configured(hive: Any) -> Optional[HostWanRelayClient
             pass
         return {"posture": {"host_posture": "NORMAL"}, "nodes": {}, "rule_version": 0, "events": []}
 
+    def _events_provider() -> List[Dict[str, Any]]:
+        try:
+            snap = _snapshot_provider()
+            ev = snap.get("events", [])
+            return list(ev) if isinstance(ev, list) else []
+        except Exception:
+            return []
+
+    from cryptography.hazmat.primitives import serialization
+    pub_raw = priv_key.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    host_pubkey_b64 = base64.b64encode(pub_raw).decode("ascii")
+    host_fingerprint = hashlib.sha256(pub_raw).hexdigest()
+
     adapter = HostWanReadOnlyAdapter(
-        host_private_key=priv_key,
-        device_key_lookup=_device_key_lookup,
+        host_privkey=priv_key,
+        host_fingerprint=host_fingerprint,
         snapshot_provider=_snapshot_provider,
+        events_provider=_events_provider,
+        device_key_lookup=_device_key_lookup,
     )
     client = HostWanRelayClient(
         relay_base_url=relay_url,
@@ -455,7 +496,7 @@ def start_host_wan_relay_if_configured(hive: Any) -> Optional[HostWanRelayClient
     client.start()
     print(
         f"[fritnet-host-hive] WAN Read-Only Relay client active (outbound HTTPS -> {relay_url} | "
-        f"host_fp={adapter.host_fingerprint[:16]} | host_pubkey_b64={adapter.host_public_key_b64})",
+        f"host_fp={adapter.host_fingerprint[:16]} | host_pubkey_b64={host_pubkey_b64})",
         flush=True,
     )
     return client

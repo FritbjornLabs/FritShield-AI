@@ -664,7 +664,6 @@ def create_unity_server(
             if path in ("/", "/index.html"):
                 # Authenticated bootstrap: exchange ?token=<ephemeral> for HttpOnly SameSite=Strict session cookie
                 # and redirect to / so the token is never injected into unauthenticated HTML or left in the URL.
-                from urllib.parse import parse_qs
                 qs = parse_qs(parsed_url.query or "")
                 boot_tok = (qs.get("token") or [""])[0].strip()
                 if boot_tok and hmac.compare_digest(boot_tok, rt.token):
@@ -792,7 +791,12 @@ def create_unity_server(
             if path == "/api/v1/chat/room":
                 qs = parse_qs(urlparse(self.path).query)
                 room = (qs.get("room") or ["fleet"])[0]
-                since = int((qs.get("since") or ["0"])[0] or 0)
+                raw_since = (qs.get("since") or ["0"])[0] or "0"
+                try:
+                    since = int(raw_since)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_since_param"})
+                    return
                 self._send_json(HTTPStatus.OK, rt.hive_bus.get_chat_room(room=room, since=since))
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})

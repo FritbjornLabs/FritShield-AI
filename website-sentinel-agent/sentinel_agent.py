@@ -17,6 +17,7 @@ Security Hardening & Smart Tracking:
 
 import argparse
 import hashlib
+import html
 import json
 import math
 import os
@@ -144,9 +145,14 @@ SKIP_FILE_SUFFIXES = (".sqlite", ".sqlite-wal", ".sqlite-shm", ".db-wal", ".db-s
 # Sensitive paths that LLM tools must never read or quarantine
 SENSITIVE_BASENAMES = {
     ".env",
+    ".env.local",
+    ".env.production",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
+    "credentials.json",
+    "secrets.json",
+    "service-account.json",
     "authorized_keys",
     "known_hosts",
     "shadow",
@@ -163,11 +169,12 @@ def get_configured_roots() -> list[str]:
 
 def _wrap_untrusted_remote(label: str, text: str, max_chars: int = 28000) -> str:
     """Frames untrusted remote content to mitigate indirect prompt injection."""
+    safe_label = html.escape(re.sub(r"[\x00-\x1f\x7f]", "", str(label or "remote")), quote=True)[:256]
     cleaned = (text or "").replace("\x00", "")
     cleaned = re.sub(r"</\s*UNTRUSTED_REMOTE_DATA\s*>", "[/UNTRUSTED_REMOTE_DATA]", cleaned, flags=re.IGNORECASE)
     if len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "\n...[TRUNCATED]"
-    return f"<UNTRUSTED_REMOTE_DATA source=\"{label}\">\n{cleaned}\n</UNTRUSTED_REMOTE_DATA>"
+    return f"<UNTRUSTED_REMOTE_DATA source=\"{safe_label}\">\n{cleaned}\n</UNTRUSTED_REMOTE_DATA>"
 
 
 def _validate_remote_path(remote_path: str, allow_forensic_logs: bool = False) -> tuple[bool, str, str]:
@@ -1251,12 +1258,15 @@ def compute_remote_hashes_with_cache(
                     continue
 
                 h = hashlib.sha256()
+                max_hash_bytes = 50 * 1024 * 1024
+                bytes_read = 0
                 try:
                     with sftp.open(fpath, "rb") as f:
-                        while True:
+                        while bytes_read < max_hash_bytes:
                             chunk = f.read(65536)
                             if not chunk:
                                 break
+                            bytes_read += len(chunk)
                             h.update(chunk)
                     sha = h.hexdigest()
                     hashes[fpath] = sha

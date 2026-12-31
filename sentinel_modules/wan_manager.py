@@ -39,13 +39,26 @@ def default_wan_state_dir() -> Path:
 
 
 def _write_json_0600(path: Path, data: Any) -> None:
+    import tempfile
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink path: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(raw)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _read_json(path: Path, default: Any) -> Any:
