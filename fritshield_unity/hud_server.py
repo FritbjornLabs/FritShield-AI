@@ -799,6 +799,17 @@ def create_unity_server(
                     return
                 self._send_json(HTTPStatus.OK, rt.hive_bus.get_chat_room(room=room, since=since))
                 return
+            if path == "/api/v1/chat/history":
+                qs = parse_qs(urlparse(self.path).query)
+                room = (qs.get("room") or ["fleet"])[0]
+                try:
+                    before = int((qs.get("before") or ["0"])[0] or 0)
+                    limit = int((qs.get("limit") or ["200"])[0] or 200)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_history_params"})
+                    return
+                self._send_json(HTTPStatus.OK, rt.hive_bus.get_chat_history(room=room, before=before, limit=limit))
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_DELETE(self) -> None:

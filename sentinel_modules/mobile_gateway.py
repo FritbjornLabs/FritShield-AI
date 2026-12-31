@@ -479,6 +479,7 @@ class MobileGateway:
         self._digest_lock = threading.Lock()
         self._ai_digest_busy = False
         self._last_ai_digest_ts = 0.0
+        self._last_benign_chat_ts: Dict[str, float] = {}
         self._assets_hash_cache: Tuple[float, str] = (0.0, "")
         self._digest_count_since_last: int = 0
         self._digest_total_processed: int = 0
@@ -546,6 +547,14 @@ class MobileGateway:
         node_id = (metadata or {}).get("node_id") or (metadata or {}).get("target_node")
         self.events.emit(kind, sev, description, code, node_id)
         try:
+            # Rate-limit repetitive benign advisory heartbeats in chat (once per 30 min per node)
+            # so they don't flood out real human/AI/security history.
+            if code == "AI_ADVISORY_BENIGN" and sev == "info":
+                now_b = time.time()
+                b_key = str(node_id or "host")
+                if now_b - self._last_benign_chat_ts.get(b_key, 0.0) < 1800.0:
+                    return
+                self._last_benign_chat_ts[b_key] = now_b
             sender = f"node:{node_id}" if node_id else "host-system"
             tag = f"[{sev.upper()}] [{code or event_type}]"
             self.chat.post(
@@ -1204,11 +1213,12 @@ class MobileGateway:
 
         if now - self._last_lan_scan >= 60:
             self._last_lan_scan = now
+            ts_lbl = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now))
             for dev in self.lan.scan():
                 self.events.emit("lan_new_device", "warning", f"New device on LAN: {dev['ip']} ({dev['mac']})",
-                                 f"interface {dev['dev']}")
+                                 f"interface {dev['dev']} at {ts_lbl}")
                 self.hive._record_ledger("lan_new_device", "warning", "LAN_NEW_DEVICE",
-                                         f"New LAN neighbour {dev['ip']} {dev['mac']}", dev)
+                                         f"New LAN neighbour {dev['ip']} {dev['mac']} ({dev['dev']}) at {ts_lbl}", dev)
         if self.tls is not None and now - self._last_cert_check >= 600:
             self._last_cert_check = now
             try:
@@ -1928,6 +1938,15 @@ class MobileGateway:
                                                         since_val,
                                                         wait_val,
                                                         viewer=f"human:{user}@hud"))
+            return True
+        if path == "/hive/v1/chat/local/history" and method == "GET":
+            try:
+                before_val = int((query.get("before") or ["0"])[0] or 0)
+                limit_val = int((query.get("limit") or ["200"])[0] or 200)
+            except ValueError:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_history_params"})
+                return True
+            self._json(h, HTTPStatus.OK, self.chat.history_before((query.get("room") or ["fleet"])[0], before_val, limit_val))
             return True
         if path == "/hive/v1/chat/local/rooms" and method == "GET":
             self._json(h, HTTPStatus.OK, {"ok": True, "rooms": self.chat.rooms(), "participants": self.chat.participants()})

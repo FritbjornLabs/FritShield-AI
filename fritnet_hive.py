@@ -229,6 +229,7 @@ def main() -> int:
     p_pair.add_argument("--tls-port", type=int, default=DEFAULT_MOBILE_TLS_PORT, help="MobileMan HTTPS port (default: 8791)")
     p_pair.add_argument("--port", type=int, default=DEFAULT_HIVE_PORT, help="Host Hive listening port (default: 8790)")
     p_pair.add_argument("--start-if-inactive", action="store_true", help="Start fritnet-host-hive.service if not already active (requires root)")
+    p_pair.add_argument("--force-host", action="store_true", help="Allow starting Host Hive even if fritnet-client-ai.service is active")
     p_pair.add_argument("--qr", "--barcode", action="store_true", dest="qr", help="Print a scannable ANSI QR barcode in the terminal")
     p_pair.add_argument("--ssh-user", default="", help="Prefill SSH username for mobile login (defaults to current desktop user)")
     p_pair.add_argument("--ssh-key", default="", help="Prefill SSH public key (string or path) for mobile login")
@@ -349,6 +350,19 @@ def main() -> int:
 
     if args.mode == "pair":
         if args.start_if_inactive and os.geteuid() == 0:
+            cli_st = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "fritnet-client-ai.service"],
+                capture_output=True,
+                timeout=10,
+            )
+            if cli_st.returncode == 0 and not getattr(args, "force_host", False):
+                print(
+                    "[fritnet-host-hive] Refusing to start Host Hive on a Tier-1 client node "
+                    "(fritnet-client-ai.service is active). Run `fritnet_hive.py pair` on the Host, "
+                    "or pass --force-host to override.",
+                    file=sys.stderr,
+                )
+                return 2
             st = subprocess.run(
                 ["systemctl", "is-active", "--quiet", "fritnet-host-hive.service"],
                 capture_output=True,
