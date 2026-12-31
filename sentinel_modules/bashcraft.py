@@ -852,3 +852,175 @@ def execute_bashcraft_tool(
         return {"ok": False, "tool_id": tid, "error": f"BashCraft tool '{tid}' timed out after {timeout}s."}
     except OSError as exc:
         return {"ok": False, "tool_id": tid, "error": f"Execution failed: {exc}"}
+
+
+_PULL_ONLY_FORBIDDEN_CRAFT = (
+    "release.sh",
+    "sync-all-repos.py",
+    "mirror_sftp.py",
+    "sync-status.sh",
+    "git push",
+    ";rm -rf /",
+    "mkfs",
+    "> /dev/sd",
+)
+
+
+def load_bashcraft_linux_atlas(atlas_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Loads the BashCraft Linux Command Atlas (Specialized, Hybrid, Standard Linux)."""
+    import json
+    from pathlib import Path
+
+    candidates: List[Path] = []
+    if atlas_path:
+        candidates.append(Path(atlas_path))
+    else:
+        here = Path(__file__).resolve().parent.parent
+        candidates.append(here / "knowledgebank" / "skills" / "bashcraft_linux_commands.json")
+        candidates.append(Path("/opt/sentinel-healer/knowledgebank/skills/bashcraft_linux_commands.json"))
+    for p in candidates:
+        if p.is_file() and not p.is_symlink():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                atlas = data.get("command_atlas")
+                if isinstance(atlas, list):
+                    return [dict(item) for item in atlas if isinstance(item, dict)]
+            except Exception:
+                continue
+    return []
+
+
+def craft_command_proposal(
+    intent_text: str,
+    *,
+    target_node: str = "host",
+    atlas_path: Optional[str] = None,
+    ai_crafter: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Stage-1 Natural-Language BashCraft crafter (preview-only, NEVER executes).
+    Matches against the Specialized/Hybrid/Linux Command Atlas and BASHCRAFT_TOOLS,
+    optionally refining with Sniper/AI crafter, and enforces the pull-only boundary.
+    """
+    import shlex
+
+    raw = str(intent_text or "").strip()
+    if not raw or len(raw) > 800:
+        return {"ok": False, "executed": False, "error": "Intent text must be 1..800 characters."}
+    low = raw.lower()
+    for pat in _PULL_ONLY_FORBIDDEN_CRAFT:
+        if pat in low:
+            return {
+                "ok": False,
+                "executed": False,
+                "error": f"Blocked by pull-only/safety boundary ({pat!r} is forbidden).",
+            }
+
+    target = str(target_node or "host").strip() or "host"
+    atlas = load_bashcraft_linux_atlas(atlas_path)
+
+    # Optional AI/Sniper crafter hook (preview-only)
+    if callable(ai_crafter):
+        try:
+            ai_res = ai_crafter(raw, target, atlas)
+            if isinstance(ai_res, dict) and ai_res.get("command_preview"):
+                cmd_prev = str(ai_res["command_preview"])
+                if any(pat in cmd_prev.lower() for pat in _PULL_ONLY_FORBIDDEN_CRAFT):
+                    return {"ok": False, "executed": False, "error": "AI proposal rejected by pull-only/safety boundary."}
+                return {
+                    "ok": True,
+                    "executed": False,
+                    "proposal": {
+                        "command_class": str(ai_res.get("command_class") or "linux"),
+                        "tool_id": ai_res.get("tool_id"),
+                        "command_preview": cmd_prev,
+                        "argv": list(ai_res.get("argv") or []),
+                        "target_node": target,
+                        "risk_level": str(ai_res.get("risk_level") or "medium"),
+                        "mutating": bool(ai_res.get("mutating", True)),
+                        "authority_tier": "operator_only",
+                        "explanation": str(ai_res.get("explanation") or raw),
+                        "flags_explained": dict(ai_res.get("flags_explained") or {}),
+                        "rollback_plan": str(ai_res.get("rollback_plan") or "Review before approving."),
+                        "requires_human_approval": True,
+                        "provider": str(ai_res.get("provider") or "ai_crafter"),
+                    },
+                }
+        except Exception:
+            pass
+
+    # Deterministic scoring against atlas + BASHCRAFT_TOOLS
+    tokens = {t for t in low.replace("-", " ").replace("_", " ").split() if len(t) >= 2}
+    best_item: Optional[Dict[str, Any]] = None
+    best_score = 0
+    for item in atlas:
+        kws = {str(k).lower() for k in (item.get("keywords") or [])}
+        score = len(tokens & kws) * 3
+        if str(item.get("id", "")).lower() in low:
+            score += 5
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item is not None and best_score > 0:
+        return {
+            "ok": True,
+            "executed": False,
+            "proposal": {
+                "command_class": str(best_item.get("class") or "linux"),
+                "tool_id": best_item.get("id"),
+                "command_preview": str(best_item.get("command") or ""),
+                "argv": list(best_item.get("argv") or []),
+                "target_node": target,
+                "risk_level": str(best_item.get("risk_level") or "low"),
+                "mutating": bool(best_item.get("mutating", False)),
+                "authority_tier": str(best_item.get("authority_tier") or "operator_only"),
+                "explanation": str(best_item.get("explanation") or ""),
+                "flags_explained": dict(best_item.get("flags_explained") or {}),
+                "rollback_plan": str(best_item.get("rollback_plan") or "Review before approving."),
+                "requires_human_approval": True,
+                "provider": "bashcraft_atlas_deterministic",
+            },
+        }
+
+    # Fallback: match BASHCRAFT_TOOLS by id/desc/category
+    best_tid: Optional[str] = None
+    best_spec: Optional[Dict[str, Any]] = None
+    best_tscore = 0
+    for tid, spec in BASHCRAFT_TOOLS.items():
+        hay = f"{tid} {spec.get('category', '')} {spec.get('desc', '')}".lower().replace("_", " ")
+        sc = sum(1 for t in tokens if t in hay)
+        if sc > best_tscore:
+            best_tscore = sc
+            best_tid = tid
+            best_spec = spec
+
+    if best_tid and best_spec and best_tscore > 0:
+        argv = list(best_spec.get("argv") or [])
+        return {
+            "ok": True,
+            "executed": False,
+            "proposal": {
+                "command_class": "specialized" if best_spec.get("category") in ("Hive", "Updates", "Autofix", "WebShield") else "hybrid",
+                "tool_id": best_tid,
+                "command_preview": shlex.join(argv),
+                "argv": argv,
+                "target_node": target,
+                "risk_level": "low" if best_spec.get("risk") == "read_only" else "medium",
+                "mutating": best_spec.get("risk") != "read_only",
+                "authority_tier": str(best_spec.get("authority_tier") or "operator_only"),
+                "explanation": str(best_spec.get("desc") or ""),
+                "flags_explained": {},
+                "rollback_plan": "Read-only diagnostic; no rollback needed." if best_spec.get("risk") == "read_only" else "Review before approving.",
+                "requires_human_approval": True,
+                "provider": "bashcraft_tools_deterministic",
+            },
+        }
+
+    return {
+        "ok": False,
+        "executed": False,
+        "error": "No matching command in BashCraft Linux Command Atlas yet. Try naming the target (services, neighbors, disk, firewall, updater, hive).",
+        "atlas_count": len(atlas),
+        "tools_count": len(BASHCRAFT_TOOLS),
+    }

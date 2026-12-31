@@ -202,6 +202,23 @@ class TestDeepSeekAuditFixes(unittest.TestCase):
             benign_msgs = [m for m in gw.chat.recent("fleet", 20) if "AI_ADVISORY_BENIGN" in m.get("text", "")]
             self.assertEqual(len(benign_msgs), 1)
 
+    def test_bashcraft_stage1_craft_preview_only(self) -> None:
+        from sentinel_modules.bashcraft import craft_command_proposal, load_bashcraft_linux_atlas
+
+        atlas = load_bashcraft_linux_atlas()
+        self.assertTrue(len(atlas) >= 5)
+        res = craft_command_proposal("show failed systemd services", target_node="host")
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["executed"])
+        prop = res["proposal"]
+        self.assertEqual(prop["tool_id"], "systemd_failed")
+        self.assertEqual(prop["command_class"], "linux")
+        self.assertTrue(prop["requires_human_approval"])
+
+        bad = craft_command_proposal("run release.sh to push to website", target_node="host")
+        self.assertFalse(bad["ok"])
+        self.assertFalse(bad["executed"])
+
 
 if __name__ == "__main__":
     unittest.main()
