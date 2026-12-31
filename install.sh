@@ -20,20 +20,31 @@ if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
     systemctl stop sentinel-healer.service || true
 fi
 
-apt-get update -qq
-apt-get install -y -qq \
-    python3 \
-    python3-venv \
-    python3-pydantic \
-    python3-cryptography \
-    auditd \
-    ufw \
-    clamav \
-    clamav-daemon \
-    clamav-freshclam \
-    iproute2 \
-    usbutils \
+_REQ_PKGS=(
+    python3
+    python3-venv
+    python3-pydantic
+    python3-cryptography
+    auditd
+    ufw
+    clamav
+    clamav-daemon
+    clamav-freshclam
+    iproute2
+    usbutils
     libnotify-bin
+)
+_NEED_APT=0
+for _pkg in "${_REQ_PKGS[@]}"; do
+    if ! dpkg -s "$_pkg" >/dev/null 2>&1; then
+        _NEED_APT=1
+        break
+    fi
+done
+if [ "$_NEED_APT" -eq 1 ]; then
+    apt-get -o DPkg::Lock::Timeout=30 update -qq
+    apt-get -o DPkg::Lock::Timeout=30 install -y -qq "${_REQ_PKGS[@]}"
+fi
 
 install -m 755 "${SCRIPT_DIR}/self_healer.py" /usr/local/bin/sentinel-healer
 mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer /var/lib/fritshield /etc/fritshield
@@ -592,9 +603,24 @@ systemctl daemon-reload
 systemctl enable sentinel-healer.service
 systemctl reset-failed sentinel-healer.service >/dev/null 2>&1 || true
 systemctl restart sentinel-healer.service
-systemctl enable fritnet-host-hive.service
-systemctl reset-failed fritnet-host-hive.service >/dev/null 2>&1 || true
-systemctl restart fritnet-host-hive.service
+
+IS_CLIENT_NODE=0
+if [ -f /etc/systemd/system/fritnet-client-ai.service ] || [ -f /usr/lib/systemd/system/fritnet-client-ai.service ] || systemctl is-enabled --quiet fritnet-client-ai.service 2>/dev/null || systemctl is-active --quiet fritnet-client-ai.service 2>/dev/null; then
+    IS_CLIENT_NODE=1
+fi
+
+if [ "$IS_CLIENT_NODE" -eq 1 ]; then
+    echo "[INFO] Tier-1 client node detected (fritnet-client-ai.service present); disabling Host Hive service."
+    systemctl stop fritnet-host-hive.service >/dev/null 2>&1 || true
+    systemctl disable fritnet-host-hive.service >/dev/null 2>&1 || true
+    UNITY_ROLE="node"
+else
+    systemctl enable fritnet-host-hive.service
+    systemctl reset-failed fritnet-host-hive.service >/dev/null 2>&1 || true
+    systemctl restart fritnet-host-hive.service
+    UNITY_ROLE="host"
+fi
+
 systemctl enable fritshield-updater.service
 systemctl reset-failed fritshield-updater.service >/dev/null 2>&1 || true
 if [ "${FRITSHIELD_UPDATER_NO_SELF_RESTART:-0}" != "1" ]; then
@@ -605,7 +631,7 @@ if [ "$UNITY_OPTED_OUT" -eq 1 ]; then
 elif [ -n "${TARGET_USER:-}" ] && [ "${TARGET_USER}" != "root" ] && [ -x /opt/sentinel-healer/scripts/install-unity-hud.sh ]; then
     TARGET_UID="$(id -u "${TARGET_USER}" 2>/dev/null || true)"
     if [ -n "${TARGET_UID}" ]; then
-        su - "${TARGET_USER}" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus bash /opt/sentinel-healer/scripts/install-unity-hud.sh --role host" || true
+        su - "${TARGET_USER}" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${TARGET_UID}/bus bash /opt/sentinel-healer/scripts/install-unity-hud.sh --role ${UNITY_ROLE}" || true
     fi
 fi
 echo "Install complete. Kernel EDR (auditd + inotify) is enabled."

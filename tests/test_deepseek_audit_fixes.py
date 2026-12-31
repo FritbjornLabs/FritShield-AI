@@ -182,6 +182,26 @@ class TestDeepSeekAuditFixes(unittest.TestCase):
             WAN_RESP_DOMAIN + '{"label":"café","nested":[1,2.5],"score":100}'.encode("utf-8"),
         )
 
+    def test_chat_history_paging_and_benign_rate_limit(self) -> None:
+        from sentinel_modules.hive_chat import HiveChatRelay
+
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "hive_chat.jsonl"
+            chat = HiveChatRelay(log_path=str(log_p))
+            for i in range(5):
+                chat.post(room="fleet", sender="host", sender_type="ai", text=f"msg-{i}", auth="host-relay", quiet=True)
+            page = chat.history_before(room="fleet", before_seq=4, limit=2)
+            self.assertTrue(page["ok"])
+            self.assertEqual([m["text"] for m in page["messages"]], ["msg-1", "msg-2"])
+            self.assertTrue(page["has_more"])
+
+            hive = FritnetHostHive(token_dir=td, snapshot_path=str(Path(td) / "snap.json"))
+            gw = MobileGateway(hive, static_dir=None, chat_log_path=str(log_p))
+            gw._on_ledger("hive_ai_advisory", "info", "AI_ADVISORY_BENIGN", "ok 1", {"node_id": "ws-01"})
+            gw._on_ledger("hive_ai_advisory", "info", "AI_ADVISORY_BENIGN", "ok 2", {"node_id": "ws-01"})
+            benign_msgs = [m for m in gw.chat.recent("fleet", 20) if "AI_ADVISORY_BENIGN" in m.get("text", "")]
+            self.assertEqual(len(benign_msgs), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

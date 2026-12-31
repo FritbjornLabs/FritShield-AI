@@ -35,7 +35,7 @@ TURN_TIMEOUT_SEC = 240.0  # CPU inference with several tool rounds can take a co
 NODE_GRACE_SEC = 20.0  # a node AI that doesn't pick up its turn by then is answered for by the Host AI
 INBOX_FRESH_SEC = 300.0  # node AIs polling node_inbox within this window answer for themselves
 MAX_TEXT = 2000
-MAX_ROOM_MESSAGES = 1000
+MAX_ROOM_MESSAGES = 5000
 DEFAULT_ROOMS = ("fleet",)
 _MENTION_RE = re.compile(r"(?<![\w@])@([A-Za-z0-9._-]{1,64})")
 
@@ -308,8 +308,16 @@ class HiveChatRelay:
         threading.Thread(target=_work, daemon=True, name=f"hive-chat-ai-{speaker}"[:15]).start()
 
     # ---------------------------------------------------------------- read
-    def poll(self, room: str = "fleet", since: int = 0, wait: float = 0.0, viewer: Optional[str] = None) -> Dict[str, Any]:
+    def poll(
+        self,
+        room: str = "fleet",
+        since: int = 0,
+        wait: float = 0.0,
+        viewer: Optional[str] = None,
+        limit: int = 200,
+    ) -> Dict[str, Any]:
         room = re.sub(r"[^a-z0-9_-]", "", str(room or "fleet").lower())[:32] or "fleet"
+        lim = max(1, min(500, int(limit)))
         deadline = time.time() + max(0.0, min(25.0, float(wait)))
         with self._cond:
             if viewer:
@@ -324,7 +332,34 @@ class HiveChatRelay:
             nxt = msgs[-1]["seq"] if msgs else int(since)
             if not msgs and since > self._seq:
                 nxt = self._seq
-        return {"ok": True, "messages": msgs[-100:], "next": nxt, "floor": self.floor(room)}
+            sliced = msgs[-lim:]
+            oldest_seq = sliced[0]["seq"] if sliced else None
+            has_more = bool(oldest_seq and oldest_seq > 1 and self.log_path and os.path.isfile(self.log_path))
+        return {"ok": True, "messages": sliced, "next": nxt, "floor": self.floor(room), "has_more": has_more}
+
+    def history_before(self, room: str = "fleet", before_seq: int = 0, limit: int = 200) -> Dict[str, Any]:
+        """Pages backward in time through `hive_chat.jsonl` for messages with seq < before_seq."""
+        room = re.sub(r"[^a-z0-9_-]", "", str(room or "fleet").lower())[:32] or "fleet"
+        lim = max(1, min(500, int(limit)))
+        cutoff = int(before_seq) if int(before_seq) > 0 else (self._seq + 1)
+        matched: List[Dict[str, Any]] = []
+        if self.log_path and os.path.isfile(self.log_path):
+            try:
+                with open(self.log_path, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        try:
+                            m = json.loads(line)
+                        except ValueError:
+                            continue
+                        if m.get("room", "fleet") == room and int(m.get("seq", 0)) < cutoff:
+                            matched.append(m)
+            except OSError:
+                matched = []
+        if not matched:
+            with self._lock:
+                matched = [m for m in self._rooms.get(room, []) if int(m.get("seq", 0)) < cutoff]
+        has_more = len(matched) > lim
+        return {"ok": True, "room": room, "messages": matched[-lim:], "has_more": has_more}
 
     def node_inbox(self, node_id: str, since: int = 0) -> Dict[str, Any]:
         """Messages a node AI must answer plus full room feed since `since` for local logging."""

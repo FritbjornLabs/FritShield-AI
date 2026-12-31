@@ -973,6 +973,12 @@ def update_single_repo(
 
     if used_lan_host_git:
         pull_res = _run_git(path, ["merge", "--ff-only", target_ref], timeout=GIT_FETCH_TIMEOUT_SEC)
+        if pull_res.returncode != 0 and _is_workstation_client():
+            err_low = (pull_res.stderr or "").lower()
+            if "diverging branches" in err_low or "not possible to fast-forward" in err_low:
+                # Safe on pull-only workstation when `target_ref` is Ed25519-verified from LAN Host
+                # and tracked working tree was already verified clean.
+                pull_res = _run_git(path, ["reset", "--hard", target_ref], timeout=GIT_FETCH_TIMEOUT_SEC)
     else:
         pull_res = _run_git(path, ["pull", "--ff-only", remote, branch], timeout=GIT_FETCH_TIMEOUT_SEC)
     if pull_res.returncode != 0:

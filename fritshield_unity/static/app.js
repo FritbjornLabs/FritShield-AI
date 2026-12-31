@@ -2577,7 +2577,16 @@
 
     const wasAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 40;
     box.innerHTML = filtered.map((m) => {
-      const timeStr = m.ts ? new Date(m.ts * 1000).toLocaleTimeString() : "--:--:--";
+      const timeStr = m.ts
+        ? new Date(m.ts * 1000).toLocaleString([], {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          })
+        : "--:--:--";
       const isAlert = /\[(?:ALERT|WARN|WARNING|CRITICAL|ERROR|HIGH)\]/i.test(m.text);
       const cls = m.fromType === "human"
         ? "chat-human"

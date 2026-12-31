@@ -2,6 +2,8 @@
 Description=Fritnet Tier-2 Host Hive Orchestrator
 After=network-online.target sentinel-healer.service
 Wants=network-online.target
+ConditionPathExists=!/etc/systemd/system/fritnet-client-ai.service
+ConditionPathExists=!/usr/lib/systemd/system/fritnet-client-ai.service
 StartLimitIntervalSec=300
 StartLimitBurst=5
 

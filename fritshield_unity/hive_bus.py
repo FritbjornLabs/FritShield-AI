@@ -539,6 +539,33 @@ class HubAndSpokeHiveBus:
                 "participants": participants,
             }
 
+    def get_chat_history(self, *, room: str = "fleet", before: int = 0, limit: int = 200) -> Dict[str, Any]:
+        live_hist = self._hive_local_request(
+            "GET", f"/hive/v1/chat/local/history?room={room}&before={int(before)}&limit={int(limit)}"
+        )
+        if isinstance(live_hist, dict) and live_hist.get("ok"):
+            return {"ok": True, "live": True, **live_hist}
+        with self._lock:
+            lim = max(1, min(500, int(limit)))
+            cutoff = int(before) if int(before) > 0 else (len(self._messages) + 1)
+            msgs = [
+                {
+                    "seq": i + 1,
+                    "id": m["id"],
+                    "room": room,
+                    "ts": m["ts_epoch"],
+                    "from": m["from"],
+                    "from_type": m.get("from_type") or ("system" if m["kind"] in ("policy_sync", "alert", "system_log") else "ai"),
+                    "to": m.get("to", "BROADCAST"),
+                    "kind": m.get("kind", "chat"),
+                    "text": m.get("text") or m.get("summary") or "",
+                    "mentions": m.get("mentions") or [],
+                }
+                for i, m in enumerate(self._messages)
+                if (i + 1) < cutoff
+            ]
+            return {"ok": True, "live": False, "room": room, "messages": msgs[-lim:], "has_more": len(msgs) > lim}
+
     def post_chat_message(self, text: str, *, room: str = "fleet", user: str = "operator") -> Dict[str, Any]:
         clean = str(text or "").strip()
         if not clean:
