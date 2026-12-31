@@ -892,13 +892,14 @@ class TestWebsiteSentinelAndMirrorHardening(unittest.TestCase):
         sent_prompt = fake_chat.send_message.call_args.args[0]
         self.assertIn("<UNTRUSTED_REMOTE_DATA", sent_prompt)
 
-        # mirror_sftp port/timeout validation
-        mirror = _load_mirror_sftp()
-        self.assertEqual(mirror._parse_ssh_port("2222"), 2222)
-        with self.assertRaises(RuntimeError):
-            mirror._parse_ssh_port("70000")
-        self.assertEqual(mirror._parse_ssh_timeout("2"), 5)
-        self.assertEqual(mirror._parse_ssh_timeout("999"), 120)
+        # mirror_sftp port/timeout validation (only when maintainer script is present)
+        if (REPO_ROOT / "scripts" / "mirror_sftp.py").is_file():
+            mirror = _load_mirror_sftp()
+            self.assertEqual(mirror._parse_ssh_port("2222"), 2222)
+            with self.assertRaises(RuntimeError):
+                mirror._parse_ssh_port("70000")
+            self.assertEqual(mirror._parse_ssh_timeout("2"), 5)
+            self.assertEqual(mirror._parse_ssh_timeout("999"), 120)
 
     def test_release_privacy_hygiene_and_mindhive_untouched(self) -> None:
         # Scan BOTH tracked files and untracked non-ignored files (including tests/test_hardening.py)

@@ -260,19 +260,28 @@ class UnityAIRouter:
     def _save_prefs(self) -> None:
         if not self.prefs_path or self.prefs_path.is_symlink():
             return
+        import tempfile
+        tmp_path = None
         try:
             self.prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.prefs_path.with_suffix(f".tmp.{os.getpid()}")
             payload = {
                 "provider": self.provider,
                 "ollama_model": self.ollama_model,
                 "cloud_model": self.cloud_model,
             }
-            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.prefs_path)
+            fd, tmp_path = tempfile.mkstemp(prefix=f".{self.prefs_path.name}.", dir=str(self.prefs_path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self.prefs_path)
         except OSError:
-            pass
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     @property
     def use_ollama(self) -> bool:
