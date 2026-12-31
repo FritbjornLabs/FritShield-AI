@@ -18,6 +18,7 @@ import ipaddress
 import os
 import socket
 import ssl
+import tempfile
 from typing import Dict, List, Optional, Tuple
 
 from cryptography import x509
@@ -74,18 +75,45 @@ def detect_lan_ipv4s() -> List[str]:
 def _write_private(path: str, data: bytes) -> None:
     if os.path.islink(path):
         raise ValueError(f"Refusing symlink path: {path}")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-    os.chmod(path, 0o600)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".priv.", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _write_public(path: str, data: bytes) -> None:
     if os.path.islink(path):
         raise ValueError(f"Refusing symlink path: {path}")
-    with open(path, "wb") as fh:
-        fh.write(data)
-    os.chmod(path, 0o644)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".pub.", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _now() -> datetime.datetime:
@@ -107,6 +135,9 @@ class LocalTLSAuthority:
     def ensure_ca(self) -> Tuple[ec.EllipticCurvePrivateKey, x509.Certificate]:
         os.makedirs(self.tls_dir, mode=0o700, exist_ok=True)
         if os.path.isfile(self.ca_key_path) and os.path.isfile(self.ca_crt_path):
+            if os.path.islink(self.ca_key_path) or os.path.islink(self.ca_crt_path):
+                raise ValueError("Refusing symlinked CA key/cert")
+            os.chmod(self.ca_key_path, 0o600)
             with open(self.ca_key_path, "rb") as fh:
                 key = serialization.load_pem_private_key(fh.read(), password=None)
             with open(self.ca_crt_path, "rb") as fh:

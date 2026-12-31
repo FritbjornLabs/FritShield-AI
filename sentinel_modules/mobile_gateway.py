@@ -22,12 +22,15 @@ import base64
 import calendar
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
 import re
 import secrets
 import shlex
+import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -105,6 +108,26 @@ def _utc_iso(ts: Optional[float] = None) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts if ts is not None else time.time()))
 
 
+def _resolve_quarantine_host_ip(hive: Any) -> str:
+    cand = str(getattr(hive, "host_ip", "") or os.environ.get("FRITNET_HOST_IP", "")).strip()
+    if cand:
+        try:
+            ipaddress.ip_address(cand)
+            return cand
+        except ValueError:
+            pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 1))
+            ip = str(s.getsockname()[0] or "").strip()
+            if ip:
+                ipaddress.ip_address(ip)
+                return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
 def _parse_node_timestamp(raw_ts: Any) -> float:
     if isinstance(raw_ts, (int, float)):
         return float(raw_ts)
@@ -123,10 +146,30 @@ def _parse_node_timestamp(raw_ts: Any) -> float:
     return 0.0
 
 
+_ALLOWED_OPERATOR_CLI_BINS = frozenset({
+    "systemctl",
+    "journalctl",
+    "ss",
+    "ip",
+    "nft",
+    "ufw",
+    "df",
+    "free",
+    "uptime",
+    "ps",
+    "ls",
+    "clamscan",
+    "freshclam",
+    "sentinel-healer",
+})
+_SHELL_METACHARS = frozenset({";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\\"})
+
+
 def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]:
     """
-    Validates an operator CLI command for `bashcraft_exec` without shrinking general CLI capability.
-    Rejects empty/hidden text, control bytes, catastrophic disk wipes, and internal push/mirror tools.
+    Validates an operator CLI command for `bashcraft_exec` without invoking a shell.
+    Accepts registered BashCraft tool IDs or allowlisted diagnostic binaries with
+    shell metacharacters strictly rejected.
     Returns `(ok, clean_cmd_or_error, exec_argv, exact_command_preview)`.
     """
     if not isinstance(raw_cmd, str):
@@ -148,8 +191,20 @@ def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]
         bc_spec = None
     if bc_spec:
         argv = ["pkexec", *bc_spec["argv"]]
-    else:
-        argv = ["pkexec", "/bin/bash", "-c", clean]
+        return True, clean, argv, shlex.join(argv)
+    if any(ch in clean for ch in _SHELL_METACHARS):
+        return False, "command contains disallowed shell metacharacters", [], ""
+    try:
+        parts = shlex.split(clean)
+    except ValueError as exc:
+        return False, f"invalid command quoting: {exc}", [], ""
+    if not parts:
+        return False, "missing explicit cmd string", [], ""
+    bin_name = os.path.basename(parts[0])
+    if parts[0] != bin_name or bin_name not in _ALLOWED_OPERATOR_CLI_BINS:
+        return False, f"command binary {parts[0]!r} is not in allowlisted operator CLI tools", [], ""
+    resolved = shutil.which(bin_name) or f"/usr/bin/{bin_name}"
+    argv = ["pkexec", resolved, *parts[1:]]
     return True, clean, argv, shlex.join(argv)
 
 _CSP = (
@@ -422,6 +477,9 @@ class MobileGateway:
         hive.on_digest_ingested = self._on_node_digest_ingested
         self._last_proactive_chat: float = 0.0
         self._digest_lock = threading.Lock()
+        self._ai_digest_busy = False
+        self._last_ai_digest_ts = 0.0
+        self._assets_hash_cache: Tuple[float, str] = (0.0, "")
         self._digest_count_since_last: int = 0
         self._digest_total_processed: int = 0
         self._digest_nodes_since_last: Dict[str, Dict[str, Any]] = {}
@@ -788,7 +846,7 @@ class MobileGateway:
         if action == "suite_rollback":
             return f"hive.enqueue_task('suite_rollback[ed25519]', targets={targets})"
         if action == "lockdown":
-            return f"hive.issue_c2_directive('ENFORCE_CONTAINMENT', targets={targets})"
+            return f"hive.issue_c2_directive('ENFORCE_POSTURE:CONTAINMENT', targets={targets})"
         if action in C2_POSTURE_MAP:
             return f"hive.issue_c2_directive('ENFORCE_POSTURE:{C2_POSTURE_MAP[action]}', targets={targets})"
         if action == "quarantine_node":
@@ -998,17 +1056,30 @@ class MobileGateway:
                     self.hive.enqueue_task("suite_rollback", rb_payload, priority=1, max_runtime_sec=300, assigned_to=nid)
             elif action == "lockdown":
                 for nid in targets:
-                    self.hive.issue_c2_directive(nid, "ENFORCE_CONTAINMENT", {})
+                    self.hive.issue_c2_directive(
+                        nid,
+                        "ENFORCE_POSTURE",
+                        {"posture": "CONTAINMENT", "reason": f"Operator {sender} enforced lockdown"},
+                    )
             elif action in C2_POSTURE_MAP:
                 lvl = C2_POSTURE_MAP[action]
                 for nid in targets:
-                    self.hive.issue_c2_directive(nid, "ENFORCE_POSTURE", {"target_state": lvl, "reason": f"Operator {sender} enforced {lvl}"})
+                    self.hive.issue_c2_directive(nid, "ENFORCE_POSTURE", {"posture": lvl, "reason": f"Operator {sender} enforced {lvl}"})
             elif action == "quarantine_node":
+                q_host_ip = _resolve_quarantine_host_ip(self.hive)
                 for nid in targets:
-                    self.hive.issue_c2_directive(nid, "QUARANTINE_NODE", {"reason": f"Operator {sender} quarantined node", "arm_rollback": True})
+                    self.hive.issue_c2_directive(
+                        nid,
+                        "QUARANTINE_NODE",
+                        {"reason": f"Operator {sender} quarantined node", "host_ip": q_host_ip, "arm_rollback": True},
+                    )
             elif action == "purge_context":
                 for nid in targets:
-                    self.hive.issue_c2_directive(nid, "PURGE_LOCAL_CONTEXT", {"scope": "all"})
+                    self.hive.issue_c2_directive(
+                        nid,
+                        "PURGE_LOCAL_CONTEXT",
+                        {"targets": ["ollama_sessions", "agent_hands_cache", "tmp_triage_cache"], "preserve_forensics": True},
+                    )
             elif action == "bashcraft_exec":
                 # Never execute hidden text or fall back to pending.get("reason").
                 raw_cmd = pending.get("cmd")
@@ -1151,6 +1222,13 @@ class MobileGateway:
     def _rate_ok(self, key: str, limit: int, window: float = 60.0) -> bool:
         now = time.time()
         with self._lock:
+            if len(self._rate) > 4096:
+                for k_old in list(self._rate.keys()):
+                    dq_old = self._rate[k_old]
+                    while dq_old and now - dq_old[0] > window:
+                        dq_old.popleft()
+                    if not dq_old:
+                        self._rate.pop(k_old, None)
             dq = self._rate.setdefault(key, deque())
             while dq and now - dq[0] > window:
                 dq.popleft()
@@ -1521,13 +1599,21 @@ class MobileGateway:
             elif action in C2_POSTURE_MAP:
                 lvl = C2_POSTURE_MAP[action]
                 btarget = "BROADCAST" if target == "*" else target
-                result = self.hive.issue_c2_directive(btarget, "ENFORCE_POSTURE", {"target_state": lvl, "reason": f"{did} enforced {lvl}"})
+                result = self.hive.issue_c2_directive(btarget, "ENFORCE_POSTURE", {"posture": lvl, "reason": f"{did} enforced {lvl}"})
             elif action == "quarantine_node":
                 btarget = "BROADCAST" if target == "*" else target
-                result = self.hive.issue_c2_directive(btarget, "QUARANTINE_NODE", {"reason": f"{did} quarantined node", "arm_rollback": True})
+                result = self.hive.issue_c2_directive(
+                    btarget,
+                    "QUARANTINE_NODE",
+                    {"reason": f"{did} quarantined node", "host_ip": _resolve_quarantine_host_ip(self.hive), "arm_rollback": True},
+                )
             elif action == "purge_context":
                 btarget = "BROADCAST" if target == "*" else target
-                result = self.hive.issue_c2_directive(btarget, "PURGE_LOCAL_CONTEXT", {"scope": "all"})
+                result = self.hive.issue_c2_directive(
+                    btarget,
+                    "PURGE_LOCAL_CONTEXT",
+                    {"targets": ["ollama_sessions", "agent_hands_cache", "tmp_triage_cache"], "preserve_forensics": True},
+                )
             elif action == "bashcraft_exec":
                 proc = subprocess.run(exec_argv, shell=False, capture_output=True, text=True, timeout=120)
                 out = (proc.stdout or "").strip()
@@ -1786,15 +1872,31 @@ class MobileGateway:
             except ValueError as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return True
+            should_run_digest = False
+            now_d = time.time()
             with self._digest_lock:
                 self._digest_count_since_last += 1
                 self._digest_total_processed += 1
-            threading.Thread(
-                target=self._post_host_ai_digest_reaction,
-                kwargs={"room": room_name, "trigger_note": f"Digested chat response from {nid}", "include_local_ai": True},
-                daemon=True,
-                name="host-ai-chat-digest",
-            ).start()
+                if not self._ai_digest_busy and (now_d - self._last_ai_digest_ts >= 30.0):
+                    self._ai_digest_busy = True
+                    self._last_ai_digest_ts = now_d
+                    should_run_digest = True
+            if should_run_digest:
+                def _run_digest() -> None:
+                    try:
+                        self._post_host_ai_digest_reaction(
+                            room=room_name,
+                            trigger_note=f"Digested chat response from {nid}",
+                            include_local_ai=True,
+                        )
+                    finally:
+                        with self._digest_lock:
+                            self._ai_digest_busy = False
+                threading.Thread(
+                    target=_run_digest,
+                    daemon=True,
+                    name="host-ai-chat-digest",
+                ).start()
             self._json(h, HTTPStatus.OK, {"ok": True, "message": msg})
             return True
         self._json(h, HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
@@ -1816,9 +1918,15 @@ class MobileGateway:
         query = urllib.parse.parse_qs(qs)
         user = re.sub(r"[^A-Za-z0-9._-]", "", (h.headers.get("X-FS-Local-User") or "hud"))[:32] or "hud"
         if path == "/hive/v1/chat/local/poll" and method == "GET":
+            try:
+                since_val = int((query.get("since") or ["0"])[0] or 0)
+                wait_val = float((query.get("wait") or ["0"])[0] or 0)
+            except ValueError:
+                self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_poll_params"})
+                return True
             self._json(h, HTTPStatus.OK, self.chat.poll((query.get("room") or ["fleet"])[0],
-                                                        int((query.get("since") or ["0"])[0] or 0),
-                                                        float((query.get("wait") or ["0"])[0] or 0),
+                                                        since_val,
+                                                        wait_val,
                                                         viewer=f"human:{user}@hud"))
             return True
         if path == "/hive/v1/chat/local/rooms" and method == "GET":
@@ -1895,6 +2003,10 @@ class MobileGateway:
     def _assets_hash(self) -> str:
         if not self.static_dir or not os.path.isdir(self.static_dir):
             return ""
+        now = time.time()
+        cached_ts, cached_val = self._assets_hash_cache
+        if cached_val and (now - cached_ts) < 10.0:
+            return cached_val
         h = hashlib.sha256()
         for root, _dirs, files in sorted(os.walk(self.static_dir)):
             for f in sorted(files):
@@ -1905,7 +2017,9 @@ class MobileGateway:
                         h.update(fh.read())
                 except OSError:
                     pass
-        return h.hexdigest()
+        digest = h.hexdigest()
+        self._assets_hash_cache = (now, digest)
+        return digest
 
     def _ca_fp(self) -> str:
         try:

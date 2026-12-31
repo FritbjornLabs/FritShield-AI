@@ -15,6 +15,7 @@ import base64
 import os
 import pwd
 import re
+import tempfile
 import time
 from typing import Optional, Tuple
 
@@ -143,16 +144,18 @@ def install_authorized_ssh_key(
         if line.startswith(key_core):
             return True, "already_authorized"
 
-    eff_comment = comment or parsed_comment or f"MobileMan-{time.strftime('%Y%m%d-%H%M%S')}"
+    eff_comment = re.sub(r"[\x00-\x1f\x7f]", "", str(comment or parsed_comment or f"MobileMan-{time.strftime('%Y%m%d-%H%M%S')}"))[:128]
     new_entry = f"{key_core} {eff_comment}\n"
 
-    tmp_path = f"{auth_path}.tmp.{os.getpid()}"
+    tmp_path = None
     try:
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".authorized_keys.{os.getpid()}.", dir=ssh_dir)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             for l in existing_lines:
                 fh.write(l + "\n")
             fh.write(new_entry)
+            fh.flush()
+            os.fsync(fh.fileno())
 
         if os.geteuid() == 0:
             try:
@@ -164,7 +167,7 @@ def install_authorized_ssh_key(
         return True, "installed"
     except OSError as exc:
         try:
-            if os.path.exists(tmp_path):
+            if tmp_path and os.path.exists(tmp_path):
                 os.unlink(tmp_path)
         except OSError:
             pass

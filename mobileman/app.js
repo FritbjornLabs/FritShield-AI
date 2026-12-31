@@ -1062,6 +1062,7 @@ async function forgetDevice() {
   try { await forgetKey(); } catch (_) { /* ignore */ }
   localStorage.removeItem(CFG_KEY);
   localStorage.removeItem(EVENTS_KEY);
+  localStorage.removeItem('fsmm.wan.v1');
   location.replace(location.pathname);
 }
 
@@ -1375,7 +1376,7 @@ function wire() {
     const val = $('inp-update-ssh-key').value.trim();
     if (!val) { toast('Enter an OpenSSH public key.', 'bad'); return; }
     try {
-      const res = await authedPost('/hive/v1/mobile/ssh_key', { ssh_pubkey: val });
+      const res = await api.sshKey(val);
       S.cfg.ssh_authorized = res.status || 'installed';
       saveCfg();
       toast('SSH public key authorized on Host!', 'ok');
@@ -1429,7 +1430,7 @@ async function boot() {
     if (hs.ssh_user) S.cfg.ssh_user = hs.ssh_user;
     if (hs.ssh_port) S.cfg.ssh_port = hs.ssh_port;
     if (hs.ssh_key && $('inp-ssh-key')) {
-      $('inp-ssh-key').value = decodeURIComponent(hs.ssh_key);
+      $('inp-ssh-key').value = hs.ssh_key;
     }
     const hint = $('ssh-hint-note');
     if (hint) {

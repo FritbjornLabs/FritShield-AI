@@ -68,6 +68,7 @@ class HiveChatRelay:
         # floor state per room
         self._floor: Dict[str, Dict[str, Any]] = {}
         self._seen: Dict[str, float] = {}  # participant -> last activity
+        self._global_ai_busy = False
         self._host_ai_handler: Optional[Callable[[Dict[str, Any], List[Dict[str, Any]]], Optional[str]]] = None
         # Host-side proxy for node AIs that cannot answer themselves (Tier-0 / no chat poller).
         self._proxy_handler: Optional[Callable[[str, Dict[str, Any], List[Dict[str, Any]]], Optional[str]]] = None
@@ -275,7 +276,7 @@ class HiveChatRelay:
         with self._lock:
             fl = self._floor.get(room) or {}
             holder = fl.get("holder")
-            if not holder or fl.get("host_busy"):
+            if not holder or fl.get("host_busy") or self._global_ai_busy:
                 return
             if holder == "host":
                 handler: Optional[Callable[..., Optional[str]]] = self._host_ai_handler
@@ -286,6 +287,7 @@ class HiveChatRelay:
             else:
                 return
             fl["host_busy"] = True
+            self._global_ai_busy = True
             history = list(self._rooms.get(room, []))[-12:]
         trigger = next((m for m in reversed(history) if m.get("from") != speaker), history[-1] if history else {})
 
@@ -299,6 +301,7 @@ class HiveChatRelay:
             finally:
                 with self._lock:
                     (self._floor.get(room) or {})["host_busy"] = False
+                    self._global_ai_busy = False
             self.post(room=room, sender=speaker, sender_type="ai",
                       text=reply or "(no answer)", auth=auth, in_reply_to=trigger.get("id"))
 
@@ -327,6 +330,10 @@ class HiveChatRelay:
         """Messages a node AI must answer plus full room feed since `since` for local logging."""
         with self._lock:
             self._seen[participant_id("ai", node_id)] = time.time()
+        with self._lock:
+            if len(self._inbox_seen) > 2048:
+                cutoff_seen = time.time() - 3600.0
+                self._inbox_seen = {k: v for k, v in self._inbox_seen.items() if v >= cutoff_seen}
             self._inbox_seen[node_id] = time.time()
             out = []
             for room, msgs in self._rooms.items():

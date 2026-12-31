@@ -241,6 +241,7 @@ class FritnetHostHive:
         self.c2_acks: List[Dict[str, Any]] = []
         self.c2_forensic_alerts: List[Dict[str, Any]] = []
         self._quorum_breach_reports: Dict[str, List[Dict[str, Any]]] = {}
+        self._quorum_rate_history: Dict[str, List[float]] = {}
         self.website_sentinel_feed: Dict[str, Any] = {"status": "idle", "targets": []}
         self.host_drives_summary: Dict[str, Any] = {"status": "idle", "anomalies": []}
         self.clam_scan_summary: Dict[str, Any] = {"status": "idle", "infected": []}
@@ -387,28 +388,45 @@ class FritnetHostHive:
                     ts_val = dt.timestamp()
                 except Exception:
                     return False, "invalid_timestamp_format"
-        if ts_val is not None:
-            age_sec = now - ts_val
-            if age_sec > past_limit or (-age_sec) > future_limit:
-                self._record_ledger(
-                    "hive_replay_or_skew",
-                    "high",
-                    "TIMESTAMP_SKEW_EXCEEDED",
-                    f"Rejected stale/skewed {endpoint} payload from {node_id} (age={age_sec:.1f}s)",
-                    {"endpoint": endpoint, "node_id": node_id, "age_sec": round(age_sec, 2)},
-                )
-                return False, f"timestamp_skew_exceeded ({endpoint})"
+        if ts_val is None:
+            self._record_ledger(
+                "hive_replay_or_skew",
+                "high",
+                "MISSING_TIMESTAMP",
+                f"Rejected {endpoint} payload from {node_id} with missing timestamp",
+                {"endpoint": endpoint, "node_id": node_id},
+            )
+            return False, f"missing_timestamp ({endpoint})"
+
+        age_sec = now - ts_val
+        if age_sec > past_limit or (-age_sec) > future_limit:
+            self._record_ledger(
+                "hive_replay_or_skew",
+                "high",
+                "TIMESTAMP_SKEW_EXCEEDED",
+                f"Rejected stale/skewed {endpoint} payload from {node_id} (age={age_sec:.1f}s)",
+                {"endpoint": endpoint, "node_id": node_id, "age_sec": round(age_sec, 2)},
+            )
+            return False, f"timestamp_skew_exceeded ({endpoint})"
 
         # 2. Replay-protection nonce check (uses SQLite NonceLedger when configured + in-memory cache)
         nonce_raw = str(payload.get("nonce") or payload.get("signature") or "").strip()
         if not nonce_raw:
             return False, f"missing_replay_nonce ({endpoint})"
         scoped_nonce = f"hive:{endpoint}:{node_id}:{nonce_raw}"
-        ttl_sec = max(int(future_limit * 2), 600)
+        ttl_sec = max(int(past_limit + future_limit), 600)
 
         c2_ledger = getattr(self, "c2_nonce_ledger", None)
         if c2_ledger is not None and hasattr(c2_ledger, "check_and_record"):
-            if not c2_ledger.check_and_record(scoped_nonce, expires_at_epoch=now + ttl_sec):
+            ok_ledger, _ = c2_ledger.check_and_record(
+                nonce=scoped_nonce,
+                command_id=f"{endpoint}:{node_id}",
+                issued_at_epoch=ts_val,
+                expires_at_epoch=now + ttl_sec,
+                action=endpoint,
+                now_epoch=now,
+            )
+            if not ok_ledger:
                 self._record_ledger(
                     "hive_replay_or_skew",
                     "high",
@@ -424,6 +442,10 @@ class FritnetHostHive:
                 self._hive_seen_nonces = {
                     k: exp for k, exp in self._hive_seen_nonces.items() if exp > now
                 }
+                if len(self._hive_seen_nonces) > 20000:
+                    oldest = sorted(self._hive_seen_nonces.items(), key=lambda kv: kv[1])[: len(self._hive_seen_nonces) - 20000]
+                    for k_old, _ in oldest:
+                        self._hive_seen_nonces.pop(k_old, None)
             prev_exp = self._hive_seen_nonces.get(scoped_nonce)
             if prev_exp is not None and prev_exp > now:
                 self._record_ledger(
@@ -435,6 +457,58 @@ class FritnetHostHive:
                 )
                 return False, f"replay_detected ({endpoint})"
             self._hive_seen_nonces[scoped_nonce] = now + ttl_sec
+        return True, "ok"
+
+    def _check_c2_nonce_replay(
+        self,
+        endpoint: str,
+        node_id: str,
+        nonce: str,
+        *,
+        issued_at_epoch: float,
+        expires_at_epoch: float,
+        now_epoch: float,
+    ) -> Tuple[bool, str]:
+        nonce_clean = str(nonce or "").strip()
+        if not nonce_clean:
+            return False, "MISSING_NONCE"
+        scoped = f"c2:{endpoint}:{node_id}:{nonce_clean}"
+        c2_ledger = getattr(self, "c2_nonce_ledger", None)
+        if c2_ledger is not None and hasattr(c2_ledger, "check_and_record"):
+            ok_ledger, _ = c2_ledger.check_and_record(
+                nonce=scoped,
+                command_id=f"{endpoint}:{node_id}",
+                issued_at_epoch=issued_at_epoch,
+                expires_at_epoch=expires_at_epoch,
+                action=endpoint,
+                now_epoch=now_epoch,
+            )
+            if not ok_ledger:
+                self._record_ledger(
+                    "hive_replay_or_skew",
+                    "high",
+                    "REPLAY_DETECTED",
+                    f"Rejected replayed {endpoint} request from {node_id}",
+                    {"endpoint": endpoint, "node_id": node_id},
+                )
+                return False, "REPLAY_DETECTED"
+            return True, "ok"
+        with self._state_lock:
+            if len(self._hive_seen_nonces) > 4096:
+                self._hive_seen_nonces = {
+                    k: exp for k, exp in self._hive_seen_nonces.items() if exp > now_epoch
+                }
+            prev_exp = self._hive_seen_nonces.get(scoped)
+            if prev_exp is not None and prev_exp > now_epoch:
+                self._record_ledger(
+                    "hive_replay_or_skew",
+                    "high",
+                    "REPLAY_DETECTED",
+                    f"Rejected replayed {endpoint} request from {node_id}",
+                    {"endpoint": endpoint, "node_id": node_id},
+                )
+                return False, "REPLAY_DETECTED"
+            self._hive_seen_nonces[scoped] = float(expires_at_epoch)
         return True, "ok"
 
     def _write_node_token_file(self, node_id: str, token: str) -> None:
@@ -3477,7 +3551,8 @@ class FritnetHostHive:
             t = self.enqueue_task("suite_rollback", rb_payload, priority=1, max_runtime_sec=300, assigned_to=nid)
             dispatched["task_id"] = t["task_id"]
         elif act == "QUARANTINE_NODE" or low_act == "quarantine_node":
-            c2 = self.issue_c2_directive(nid, "QUARANTINE_NODE", {"reason": f"Operator {operator} approved {aid}", "arm_rollback": True})
+            q_ip = str(getattr(self, "host_ip", "") or os.environ.get("FRITNET_HOST_IP", "") or "127.0.0.1").strip()
+            c2 = self.issue_c2_directive(nid, "QUARANTINE_NODE", {"reason": f"Operator {operator} approved {aid}", "host_ip": q_ip, "arm_rollback": True})
             dispatched["command_id"] = c2["command_id"]
         elif act == "ENFORCE_POSTURE" or "posture" in low_act:
             c2 = self.issue_c2_directive(nid, "ENFORCE_POSTURE", {"posture": pos or "CONTAINMENT", "reason": f"Operator {operator} approved {aid}"})
@@ -3976,6 +4051,12 @@ class FritnetHostHive:
         if signer is None:
             return {"ok": False, "error_code": "C2_KEY_UNCONFIGURED", "error": "Host C2 Ed25519 key not configured"}
 
+        nonce_ok, nonce_err = self._check_c2_nonce_replay(
+            "c2_poll", nid, req.nonce, issued_at_epoch=now, expires_at_epoch=now + 120.0, now_epoch=now
+        )
+        if not nonce_ok:
+            return {"ok": False, "error_code": nonce_err, "error": f"Rejected C2PollRequest: {nonce_err}"}
+
         with self._state_lock:
             node_entry = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
             node_entry["last_seen_epoch"] = round(now, 3)
@@ -4051,6 +4132,13 @@ class FritnetHostHive:
                     {"node_id": nid},
                 )
             return {"ok": False, "error_code": err.split(":", 1)[0], "error": err}
+
+        ack_nonce = getattr(ack, "nonce", None) or f"{ack.command_id}:{ack.issued_at_utc}"
+        nonce_ok, nonce_err = self._check_c2_nonce_replay(
+            "c2_ack", nid, ack_nonce, issued_at_epoch=now, expires_at_epoch=now + 120.0, now_epoch=now
+        )
+        if not nonce_ok:
+            return {"ok": False, "error_code": nonce_err, "error": f"Rejected C2AckEnvelope: {nonce_err}"}
 
         node_entry = self.nodes.setdefault(nid, {"node_id": nid, "hostname": nid})
         node_entry["last_seen_epoch"] = round(now, 3)
@@ -4179,6 +4267,25 @@ class FritnetHostHive:
         if signer is None:
             return {"ok": False, "error_code": "C2_KEY_UNCONFIGURED", "error": "Host C2 Ed25519 key not configured"}
 
+        with self._state_lock:
+            hist = [ts for ts in self._quorum_rate_history.get(nid, []) if now - ts < 60.0]
+            if len(hist) >= 10:
+                self._quorum_rate_history[nid] = hist
+                return {"ok": False, "error_code": "RATE_LIMITED", "error": f"Quorum check rate limit exceeded for {nid}"}
+            hist.append(now)
+            self._quorum_rate_history[nid] = hist
+
+        nonce_ok, nonce_err = self._check_c2_nonce_replay(
+            "c2_quorum",
+            nid,
+            f"{req.request_id}:{req.challenge_nonce}",
+            issued_at_epoch=now,
+            expires_at_epoch=now + max(120.0, float(self.quorum_window_sec)),
+            now_epoch=now,
+        )
+        if not nonce_ok:
+            return {"ok": False, "error_code": nonce_err, "error": f"Rejected QuorumCheckRequest: {nonce_err}"}
+
         self._record_ledger(
             "hive_quorum_check",
             "high",
@@ -4207,12 +4314,22 @@ class FritnetHostHive:
         critical_trigger = req.trigger in ("HASH_DRIFT", "LOCAL_PRIVESC_INDICATOR")
         quorum_reached = len(active_nodes) >= self.quorum_breach_threshold
         already_contained = self.host_posture == "CONTAINMENT"
-        breach_confirmed = bool(critical_trigger or quorum_reached or already_contained)
+        breach_confirmed = bool(quorum_reached or already_contained)
 
         if breach_confirmed:
             status = "containment"
             self.issue_broadcast_breach_alert(
                 reason=f"Collective breach confirmed ({req.trigger} from {nid}, active_nodes={len(active_nodes)})",
+            )
+        elif critical_trigger:
+            status = "quorum_healthy"
+            self.issue_c2_directive(
+                nid,
+                "ENFORCE_POSTURE",
+                {
+                    "posture": "CONTAINMENT",
+                    "reason": f"Single-node critical trigger {req.trigger} from {nid} (awaiting quorum or Host confirmation)",
+                },
             )
         else:
             status = "quorum_healthy"

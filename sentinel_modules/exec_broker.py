@@ -237,6 +237,27 @@ class PrivilegedExecutionBroker:
             content = str(params.get("content") or "")
             if not content or len(content) > 16384 or "\x00" in content:
                 return False, "invalid_unit_content", {}
+            # Schema-validate systemd drop-in lines: forbid Exec* command injection and LD_PRELOAD
+            _ALLOWED_DROPIN_KEYS = frozenset({
+                "Environment", "LimitNOFILE", "LimitNPROC", "MemoryMax", "MemoryHigh",
+                "CPUQuota", "Nice", "Restart", "RestartSec", "TimeoutStartSec", "TimeoutStopSec",
+                "Description", "After", "Wants", "Requires",
+            })
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith(";"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if line not in ("[Service]", "[Unit]", "[Install]"):
+                        return False, f"disallowed_unit_section:{line}", {}
+                    continue
+                if "=" not in line:
+                    return False, "invalid_unit_line", {}
+                key, val = [x.strip() for x in line.split("=", 1)]
+                if key not in _ALLOWED_DROPIN_KEYS:
+                    return False, f"disallowed_unit_key:{key}", {}
+                if key == "Environment" and any(bad in val.upper() for bad in ("LD_PRELOAD", "LD_LIBRARY_PATH", "PATH=")):
+                    return False, "disallowed_unit_environment_var", {}
             dest = Path(self.systemd_unit_dir) / res
             if dest.is_symlink():
                 return False, f"refusing_symlink_unit_dest:{dest}", {}

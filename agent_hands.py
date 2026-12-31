@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -79,6 +80,16 @@ MAX_BASH_TIMEOUT_SECONDS = 120
 MAX_BASH_OUTPUT_CHARS = 4000
 AUTO_ESCALATE_STALL_LIMIT = int(os.getenv("AGENT_AUTO_ESCALATE_STALLS", "2"))
 AUTO_APPROVE_BASH = os.getenv("AGENT_AUTO_APPROVE_BASH", "0").strip().lower() in ("1", "true", "yes")
+AUTO_APPROVE_GUI = os.getenv("AGENT_AUTO_APPROVE_GUI", "0").strip().lower() in ("1", "true", "yes")
+
+
+def _is_safe_mode_fail_closed() -> bool:
+    """Fail-closed Global Safe Mode check for all mutating/GUI/Telegram actions."""
+    try:
+        from sentinel_modules.policy_service import is_safe_mode_active as _is_safe_mode
+        return bool(_is_safe_mode())
+    except Exception:
+        return True
 AUDIT_LOG_PATH = os.path.expanduser(
     os.getenv("AGENT_AUDIT_LOG", "~/.local/state/sentinel-hands/audit.jsonl")
 )
@@ -262,6 +273,7 @@ def _log_audit(
     rollback_or_recovery: str = "none",
 ) -> None:
     if os.path.islink(AUDIT_LOG_PATH):
+        print(f"[audit-warning] Refusing to write symlinked audit log: {AUDIT_LOG_PATH}", file=sys.stderr, flush=True)
         return
     try:
         parent = os.path.dirname(os.path.abspath(AUDIT_LOG_PATH))
@@ -299,8 +311,8 @@ def _log_audit(
                 os.close(fd)
             except OSError:
                 pass
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"[audit-warning] Failed to write audit log {AUDIT_LOG_PATH}: {exc}", file=sys.stderr, flush=True)
 
 
 def is_bash_command_allowed(command: str) -> tuple[bool, str]:
@@ -491,8 +503,27 @@ def _roi_coords(x: int, y: int) -> tuple[int, int]:
     return real_x, real_y
 
 
+def _confirm_gui_input(summary: str) -> Optional[str]:
+    """Gates sensitive GUI keyboard/hotkey input against prompt injection."""
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
+    if AUTO_APPROVE_GUI:
+        return None
+    if not sys.stdin.isatty():
+        return f"BLOCKED: Non-interactive session without AGENT_AUTO_APPROVE_GUI=1 for {summary}."
+    try:
+        reply = input(f"[APPROVE GUI?] {summary} [y/N]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return "BLOCKED: Operator cancelled GUI input."
+    if reply not in ("y", "yes"):
+        return "BLOCKED: Operator declined GUI input."
+    return None
+
+
 def click_screen(x: int, y: int, button: str = "left", double: bool = False) -> str:
     """Click at normalized coordinates (x: 0-1000, y: 0-1000) within the ROI display."""
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
     real_x, real_y = _roi_coords(x, y)
     pyautogui.moveTo(real_x, real_y, duration=0.08)
     if double:
@@ -504,6 +535,9 @@ def click_screen(x: int, y: int, button: str = "left", double: bool = False) -> 
 
 def type_text(text: str, press_enter: bool = True) -> str:
     """Type text on the keyboard."""
+    gate_err = _confirm_gui_input(f"type_text(len={len(text)}, enter={press_enter})")
+    if gate_err:
+        return gate_err
     pyautogui.write(text, interval=0.015)
     if press_enter:
         pyautogui.press("enter")
@@ -514,6 +548,9 @@ def press_hotkey(keys: list[str]) -> str:
     """Press a keyboard shortcut or key, e.g. ['ctrl', 't'] or ['Return']."""
     if not keys:
         return "No keys provided."
+    gate_err = _confirm_gui_input(f"press_hotkey({keys})")
+    if gate_err:
+        return gate_err
     if len(keys) == 1:
         pyautogui.press(keys[0])
     else:
@@ -523,6 +560,8 @@ def press_hotkey(keys: list[str]) -> str:
 
 def scroll_screen(clicks: int, x: int = 500, y: int = 500) -> str:
     """Scroll at normalized ROI coordinates (0-1000). Positive = up, Negative = down."""
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
     real_x, real_y = _roi_coords(x, y)
     pyautogui.scroll(int(clicks), x=real_x, y=real_y)
     return f"Scrolled {clicks} at ({real_x}, {real_y})"
@@ -549,7 +588,8 @@ _FORBIDDEN_SHELL_METACHARS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "
 _SECRET_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE")
 _ALLOWED_GIT_READ_SUBCMDS = frozenset({"status", "diff", "log", "branch", "rev-parse", "show"})
 _ALLOWED_SYSTEMCTL_READ_SUBCMDS = frozenset({"status", "is-active", "is-enabled", "list-units", "show"})
-_FORBIDDEN_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprintf"})
+_FORBIDDEN_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
+_TRUSTED_BIN_PREFIXES = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/usr/sbin/", "/sbin/")
 _ALLOWED_SAFE_READ_ROOTS = (
     os.path.realpath(os.path.expanduser("~/sentinel-stack")),
     "/opt/sentinel-healer",
@@ -592,8 +632,13 @@ def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
     if not argv:
         return False, [], "Empty command."
     exe = os.path.basename(argv[0])
-    if exe not in ALLOWED_BASH_EXECUTABLES:
-        return False, [], f"Executable '{exe}' is not in ALLOWED_BASH_EXECUTABLES."
+    if argv[0] != exe or exe not in ALLOWED_BASH_EXECUTABLES:
+        return False, [], f"Executable '{argv[0]}' is not in ALLOWED_BASH_EXECUTABLES."
+    search_path = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
+    resolved_exe = shutil.which(exe, path=search_path)
+    if not resolved_exe or not os.path.realpath(resolved_exe).startswith(_TRUSTED_BIN_PREFIXES):
+        return False, [], f"Executable '{exe}' does not resolve to a trusted system binary path."
+    argv[0] = resolved_exe
 
     # Argument-level capability restrictions for multi-purpose utilities
     args = argv[1:]
@@ -601,10 +646,25 @@ def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
         for a in args:
             if a in _FORBIDDEN_FIND_FLAGS:
                 return False, [], f"Flag '{a}' is forbidden in find."
+    elif exe == "rg":
+        for a in args:
+            if a == "--pre" or a.startswith("--pre=") or a == "--pre-glob" or a.startswith("--pre-glob="):
+                return False, [], f"Flag '{a}' is forbidden in rg."
     elif exe == "git":
+        for a in args:
+            if a == "--output" or a.startswith("--output=") or a == "--ext-diff":
+                return False, [], f"Flag '{a}' is forbidden in git."
         sub = next((a for a in args if not a.startswith("-")), "")
         if sub not in _ALLOWED_GIT_READ_SUBCMDS:
             return False, [], f"git subcommand '{sub}' is not in read-only allowlist."
+        if sub == "branch":
+            for a in args:
+                if a in ("-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy"):
+                    return False, [], f"Flag '{a}' is forbidden in git branch."
+    elif exe == "journalctl":
+        for a in args:
+            if any(a == p or a.startswith(p + "=") for p in ("--vacuum-time", "--vacuum-size", "--vacuum-files", "--rotate", "--flush", "--relinquish-var")):
+                return False, [], f"Flag '{a}' is forbidden in journalctl."
     elif exe == "systemctl":
         sub = next((a for a in args if not a.startswith("-")), "")
         if sub not in _ALLOWED_SYSTEMCTL_READ_SUBCMDS:
@@ -700,12 +760,8 @@ def git_diff(repo_path: str = "~/sentinel-stack") -> str:
 
 def run_bash(command: str, timeout: int = 20) -> str:
     """Run an allowlisted Linux command via strict argv execution (`shell=False`), scrubbed env, clamped timeout (1..120s), and operator approval."""
-    try:
-        from sentinel_modules.policy_service import is_safe_mode_active as _is_safe_mode
-        if _is_safe_mode():
-            return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
-    except Exception:
-        pass
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active (kill switch engaged)."
     allowed, reason = is_bash_command_allowed(command)
     if not allowed:
         return f"BLOCKED: {reason}"
@@ -735,7 +791,7 @@ def run_bash(command: str, timeout: int = 20) -> str:
             text=True,
             timeout=clamped_timeout,
         )
-        output = (res.stdout + res.stderr).strip()
+        output = redact_secrets((res.stdout + res.stderr).strip())
         if res.returncode != 0:
             detail = output[: MAX_BASH_OUTPUT_CHARS - 50] if output else "Command failed with no output."
             return f"ERROR (exit {res.returncode}): {detail}"
@@ -754,6 +810,8 @@ def _execute_telegram_post(
     label: str = "manual",
 ) -> str:
     """Focus Telegram Desktop, click the message box, and post exact verbatim text."""
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active — Telegram posting suspended."
     if _abort_if_containment_locked(
         "execute_telegram_post",
         step=telegram_session.posts_sent,
@@ -767,7 +825,7 @@ def _execute_telegram_post(
     if focus_window:
         focused, detail = focus_telegram_window(telegram_session.window_title)
         if not focused:
-            focus_note = f" (focus note: {detail})"
+            return f"BLOCKED: Could not verify Telegram window focus ({detail}); refusing blind click/type."
 
     real_x, real_y = _roi_coords(input_x, input_y)
     pyautogui.moveTo(real_x, real_y, duration=0.08)
@@ -823,6 +881,12 @@ def telegram_configure_schedule(
     window_title: str = "Telegram",
 ) -> str:
     """Configure the Telegram channel admin repeating schedule with exact message and input box."""
+    if _is_safe_mode_fail_closed():
+        return "BLOCKED: Global Safe Mode is active — schedule mutation suspended."
+    if telegram_session.message_locked and telegram_session.active:
+        return "BLOCKED: Telegram message/schedule is operator-locked and cannot be modified by the model."
+    if int(interval_seconds) > 0 and int(interval_seconds) < 30:
+        return "BLOCKED: Minimum Telegram schedule interval is 30 seconds."
     # If operator locked schedule via CLI, preserve their post_immediately choice
     effective_immediate: Optional[bool] = (
         telegram_session.post_immediately
@@ -873,7 +937,7 @@ def telegram_post_message(
     else:
         return "ERROR (telegram_post_message): Missing input_x/input_y and no saved Telegram input box."
 
-    if telegram_session.message_locked and telegram_session.message and not message:
+    if telegram_session.message_locked and telegram_session.message:
         effective_msg = telegram_session.message
     else:
         effective_msg = message if message else telegram_session.message
@@ -1306,6 +1370,48 @@ def _validate_tool_call_args(name: str, args: Any) -> tuple[bool, dict[str, Any]
             return False, {}, "wait_seconds 'seconds' must be an integer in 1..300."
         return True, {"seconds": seconds}, "OK"
 
+    if name == "read_safe_file":
+        err = _reject_unknown({"path", "max_lines"})
+        if err:
+            return False, {}, err
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip() or "\x00" in path or len(path) > 512:
+            return False, {}, "read_safe_file 'path' must be a non-empty string (<= 512 chars)."
+        max_lines = args.get("max_lines", 120)
+        if not _is_strict_int(max_lines) or not (1 <= max_lines <= 500):
+            return False, {}, "read_safe_file 'max_lines' must be an integer in 1..500."
+        return True, {"path": path, "max_lines": max_lines}, "OK"
+
+    if name == "service_status":
+        err = _reject_unknown({"unit"})
+        if err:
+            return False, {}, err
+        unit = args.get("unit")
+        if not isinstance(unit, str) or not unit.strip() or len(unit) > 128 or "\x00" in unit:
+            return False, {}, "service_status 'unit' must be a non-empty string."
+        return True, {"unit": unit.strip()}, "OK"
+
+    if name == "git_status":
+        err = _reject_unknown({"repo_dir"})
+        if err:
+            return False, {}, err
+        repo_dir = args.get("repo_dir", "~/sentinel-stack")
+        if not isinstance(repo_dir, str) or len(repo_dir) > 256 or "\x00" in repo_dir:
+            return False, {}, "git_status 'repo_dir' must be a string."
+        return True, {"repo_dir": repo_dir}, "OK"
+
+    if name == "git_diff":
+        err = _reject_unknown({"repo_dir", "max_lines"})
+        if err:
+            return False, {}, err
+        repo_dir = args.get("repo_dir", "~/sentinel-stack")
+        if not isinstance(repo_dir, str) or len(repo_dir) > 256 or "\x00" in repo_dir:
+            return False, {}, "git_diff 'repo_dir' must be a string."
+        max_lines = args.get("max_lines", 120)
+        if not _is_strict_int(max_lines) or not (1 <= max_lines <= 500):
+            return False, {}, "git_diff 'max_lines' must be an integer in 1..500."
+        return True, {"repo_dir": repo_dir, "max_lines": max_lines}, "OK"
+
     if name == "run_bash":
         err = _reject_unknown({"command", "timeout"})
         if err:
@@ -1595,20 +1701,23 @@ def _build_gemini_contents(
     from google.genai import types
 
     recent = history[-MAX_HISTORY_TURNS:]
+    image_cutoff = max(0, len(recent) - 2)
     tg_banner = (
         "\n" + _wrap_untrusted_tag("UNTRUSTED_TELEGRAM_MESSAGE", telegram_session.status_summary(), max_chars=1000)
         if telegram_session.active
         else ""
     )
+    first_parts: list[Any] = [
+        types.Part.from_text(
+            text=f"Mission: {mission_prompt}\n[Local time: {time.strftime('%H:%M:%S')} | elapsed: 0s]{tg_banner}"
+        )
+    ]
+    if not recent:
+        first_parts.append(types.Part.from_bytes(data=_downscale_jpeg_for_ollama(initial_jpeg), mime_type="image/jpeg"))
     contents: list[Any] = [
         types.Content(
             role="user",
-            parts=[
-                types.Part.from_text(
-                    text=f"Mission: {mission_prompt}\n[Local time: {time.strftime('%H:%M:%S')} | elapsed: 0s]{tg_banner}"
-                ),
-                types.Part.from_bytes(data=initial_jpeg, mime_type="image/jpeg"),
-            ],
+            parts=first_parts,
         )
     ]
 
@@ -1632,16 +1741,18 @@ def _build_gemini_contents(
             resp_payload["telegram_admin_status"] = _wrap_untrusted_tag(
                 "UNTRUSTED_TELEGRAM_MESSAGE", telegram_session.status_summary(), max_chars=1000
             )
+        resp_parts: list[Any] = [
+            types.Part.from_function_response(
+                name=rec.action_name,
+                response=resp_payload,
+            )
+        ]
+        if idx >= image_cutoff:
+            resp_parts.append(types.Part.from_bytes(data=_downscale_jpeg_for_ollama(rec.after_jpeg), mime_type="image/jpeg"))
         contents.append(
             types.Content(
                 role="user",
-                parts=[
-                    types.Part.from_function_response(
-                        name=rec.action_name,
-                        response=resp_payload,
-                    ),
-                    types.Part.from_bytes(data=rec.after_jpeg, mime_type="image/jpeg"),
-                ],
+                parts=resp_parts,
             )
         )
 
@@ -1942,14 +2053,15 @@ def run_mission(
 
         step_stalled = False
         for call in decision.calls:
-            print(f"Executing: {call.name}({call.args})", flush=True)
+            safe_print_args = redact_secrets_in_obj(call.args)
+            print(f"Executing: {call.name}({safe_print_args})", flush=True)
 
             valid_args, clean_args, arg_err = _validate_tool_call_args(call.name, call.args)
             if not valid_args:
                 result = f"Tool error ({call.name}): {arg_err}"
                 step_stalled = True
                 consecutive_errors += 1
-                print(f"Result: {result}", flush=True)
+                print(f"Result: {redact_secrets(str(result))}", flush=True)
                 _log_audit(
                     call.name,
                     call.args if isinstance(call.args, dict) else {"raw_args": call.args},
@@ -1988,7 +2100,7 @@ def run_mission(
                         f"({telegram_session.status_summary()}). Do NOT finish — continue calling "
                         f"telegram_watch_and_wait until the operator stops you with Ctrl+C."
                     )
-                    print(f"Result: {result}", flush=True)
+                    print(f"Result: {redact_secrets(str(result))}", flush=True)
                     _log_audit(
                         "finish_mission_blocked",
                         clean_args,
@@ -2058,7 +2170,7 @@ def run_mission(
                     step_stalled = True
                     consecutive_errors += 1
 
-            print(f"Result: {result}", flush=True)
+            print(f"Result: {redact_secrets(str(result))}", flush=True)
             _log_audit(
                 f"dry_run:{call.name}" if dry_run else call.name,
                 clean_args,

@@ -514,7 +514,21 @@ def main() -> int:
                 tls_port_arg = None
         srv = FritnetHiveServer(hive, bind_host=args.bind, port=args.port, gateway=gw, tls_port=tls_port_arg, ssl_context=ssl_ctx)
         host, port = srv.start()
-        wan_client = start_host_wan_relay_if_configured(hive)
+        wan_client = None
+        try:
+            wan_client = start_host_wan_relay_if_configured(hive)
+        except Exception as exc:
+            print(f"[fritnet-host-hive] WARNING: WAN Read-Only Relay disabled: {exc}", file=sys.stderr, flush=True)
+            try:
+                hive._record_ledger(
+                    "wan_relay_startup_failed",
+                    "warning",
+                    "WAN_RELAY_STARTUP_FAILED",
+                    f"WAN Read-Only Relay failed to start: {exc}",
+                    {"error": str(exc)},
+                )
+            except Exception:
+                pass
         hive.export_hud_snapshot()
         print(f"[fritnet-host-hive] Listening on {host}:{port} (snapshot: {args.snapshot_path})", flush=True)
         if srv.tls_address is not None and gw is not None and gw.tls is not None:

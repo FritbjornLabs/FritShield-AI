@@ -417,7 +417,9 @@ class TestMobileGateway(unittest.TestCase):
         )
         self.assertEqual(st1, 202, r1)
         self.assertTrue(r1["confirm_required"])
-        self.assertIn("pkexec /bin/bash -c 'systemctl status ssh.service'", r1["command_preview"])
+        self.assertIn("pkexec", r1["command_preview"])
+        self.assertIn("systemctl status ssh.service", r1["command_preview"])
+        self.assertNotIn("/bin/bash", r1["command_preview"])
 
         events_recorded = []
         orig_rec = self.hive._record_ledger
@@ -442,7 +444,9 @@ class TestMobileGateway(unittest.TestCase):
             )
             self.assertEqual(st2, 200, r2)
             m_run.assert_called_once()
-            self.assertEqual(m_run.call_args.args[0], ["pkexec", "/bin/bash", "-c", "systemctl status ssh.service"])
+            self.assertEqual(m_run.call_args.args[0][0], "pkexec")
+            self.assertEqual(os.path.basename(m_run.call_args.args[0][1]), "systemctl")
+            self.assertEqual(m_run.call_args.args[0][2:], ["status", "ssh.service"])
 
         self.assertTrue(
             any(
