@@ -838,8 +838,8 @@ def run_full_malware_hunt() -> None:
         inventory = list_remote_files(".")
         persistence = check_remote_persistence()
 
-        print("\n" + inventory)
-        print("\n" + persistence)
+        print("\n" + redact_secrets(inventory, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x]))
+        print("\n" + redact_secrets(persistence, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x]))
 
         client = genai.Client(api_key=GEMINI_API_KEY)
         prompt = (
@@ -883,7 +883,7 @@ def run_full_malware_hunt() -> None:
             state_change=f"quarantines={_RUN_QUARANTINE_COUNT}",
         )
         print("\n=== GEMINI SENTINEL FULL HUNT REPORT ===")
-        print(report_text)
+        print(redact_secrets(report_text, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x]))
 
 
 _OLLAMA_WEB_TRIAGE_SCHEMA = {
@@ -1094,7 +1094,7 @@ def audit_suspicious_path(flagged_path: str, verbose: bool = True, is_locked: bo
         )
         if verbose:
             print(f"\n=== LOCAL OLLAMA ({OLLAMA_MODEL}, $0.00) AUDIT REPORT ===")
-            print(local_result["report"])
+            print(redact_secrets(str(local_result["report"]), extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x]))
         return {
             "path": norm_path,
             "verdict": local_result["verdict"],
@@ -1182,7 +1182,7 @@ def audit_suspicious_path(flagged_path: str, verbose: bool = True, is_locked: bo
 
     if verbose:
         print("\n=== GEMINI SENTINEL AUDIT REPORT ===")
-        print(report_text)
+        print(redact_secrets(report_text, extra_secrets=[x for x in (HOST_PASSWORD, GEMINI_API_KEY) if x]))
 
     return {
         "path": norm_path,

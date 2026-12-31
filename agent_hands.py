@@ -2077,6 +2077,10 @@ def run_mission(
                         flush=True,
                     )
                     return
+                _NO_SETTLE_TOOLS = ("wait_seconds", "telegram_watch_and_wait", "telegram_schedule_status", "read_safe_file", "service_status", "git_status", "git_diff")
+            if dry_run or call.name in _NO_SETTLE_TOOLS:
+                settled_img = grab_roi_pil()
+            else:
                 settled_img = capture_settled_roi()
                 last_img = settled_img
                 history.append(
@@ -2110,7 +2114,11 @@ def run_mission(
                         step,
                         policy_decision="deny_active_schedule",
                     )
-                    settled_img = capture_settled_roi()
+                    _NO_SETTLE_TOOLS = ("wait_seconds", "telegram_watch_and_wait", "telegram_schedule_status", "read_safe_file", "service_status", "git_status", "git_diff")
+            if dry_run or call.name in _NO_SETTLE_TOOLS:
+                settled_img = grab_roi_pil()
+            else:
+                settled_img = capture_settled_roi()
                     last_img = settled_img
                     history.append(
                         StepRecord(
@@ -2187,7 +2195,11 @@ def run_mission(
                 )
                 return
 
-            settled_img = capture_settled_roi()
+            _NO_SETTLE_TOOLS = ("wait_seconds", "telegram_watch_and_wait", "telegram_schedule_status", "read_safe_file", "service_status", "git_status", "git_diff")
+            if dry_run or call.name in _NO_SETTLE_TOOLS:
+                settled_img = grab_roi_pil()
+            else:
+                settled_img = capture_settled_roi()
             screen_delta = _mean_diff(last_img, settled_img)
             action_sig = (call.name, json.dumps(clean_args, sort_keys=True, default=str))
             if call.name not in non_stalling_tools:
