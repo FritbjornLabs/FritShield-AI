@@ -6,14 +6,45 @@ if ! command -v curl >/dev/null 2>&1; then
     exit 1
 fi
 
+_run_verified_vendor_installer() {
+    local name="$1"
+    local url="$2"
+    local expected_sha256="${3:-}"
+    local tmp_script
+    tmp_script="$(mktemp /tmp/fritshield-vendor-XXXXXX.sh)"
+    trap 'rm -f "$tmp_script"' RETURN
+    chmod 0700 "$tmp_script"
+    curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$tmp_script"
+    local actual_sha256
+    actual_sha256="$(sha256sum "$tmp_script" | awk '{print $1}')"
+    echo "[bootstrap] Downloaded ${name} installer (sha256=${actual_sha256})"
+    if [ -n "$expected_sha256" ] && [ "$actual_sha256" != "$expected_sha256" ]; then
+        echo "ERROR: ${name} installer SHA-256 mismatch (expected ${expected_sha256}, got ${actual_sha256})." >&2
+        return 1
+    fi
+    if [ "${FRITSHIELD_BOOTSTRAP_AUTO_INSTALL:-0}" != "1" ]; then
+        if [ -t 0 ]; then
+            read -r -p "Verify & run ${name} installer (sha256=${actual_sha256})? [y/N]: " reply
+            case "$reply" in
+                [yY]|[yY][eE][sS]) ;;
+                *) echo "Skipped ${name} installer. Re-run with FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 to auto-confirm."; return 1 ;;
+            esac
+        else
+            echo "ERROR: Refusing non-interactive vendor install for ${name} without FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 or SHA-256." >&2
+            return 1
+        fi
+    fi
+    bash "$tmp_script"
+}
+
 if ! command -v ollama >/dev/null 2>&1; then
     echo "Installing Ollama..."
-    curl -fsSL https://ollama.com/install.sh | sh
+    _run_verified_vendor_installer "Ollama" "https://ollama.com/install.sh" "${OLLAMA_INSTALL_SHA256:-}"
 fi
 
 if ! command -v opencode >/dev/null 2>&1 && [ ! -x "$HOME/.opencode/bin/opencode" ]; then
     echo "Installing OpenCode CLI..."
-    curl -fsSL https://opencode.ai/install | bash
+    _run_verified_vendor_installer "OpenCode" "https://opencode.ai/install" "${OPENCODE_INSTALL_SHA256:-}"
 fi
 
 RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo)
