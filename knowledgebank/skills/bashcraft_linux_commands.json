@@ -1,0 +1,188 @@
+{
+  "id": "bashcraft_linux_commands",
+  "version": "1.0.0",
+  "title": "BashCraft Linux Command Atlas (Specialized, Hybrid & Standard Linux CLI)",
+  "prompt_block": "BASHCRAFT COMMAND CRAFTING SKILL (v1.0):\nWhen an operator asks in plain English for a command to inspect, diagnose, or remediate a Host or workstation node:\n1. Classify the command into one of three classes:\n   - 'specialized': FritShield/Sentinel/Hive/Updater/BashCraft native tools (e.g., sentinel-healer status, suite_updater --check-now, fritnet_hive.py).\n   - 'hybrid': Standard Linux CLI applied directly to FritShield units, logs, sockets, or LAN state (e.g., journalctl -u fritnet-host-hive.service, ip neigh show, ss -tulnp, ufw status).\n   - 'linux': General Ubuntu 24.04 Linux CLI commands (systemctl, journalctl, df, du, ps, lsof, find, rg, ip, nft, chmod, tar).\n2. NEVER execute commands automatically during crafting; return a preview-only proposal with exact command_preview, argv, flag-by-flag explanation, risk_level, mutating flag, and rollback_plan.\n3. Enforce the pull-only security boundary: NEVER craft maintainer push/mirror/release commands (release.sh, sync-all-repos.py, mirror_sftp.py, git push).",
+  "valid_commands": [
+    "systemctl status <unit> --no-pager",
+    "systemctl --failed --no-pager",
+    "systemctl restart <unit>",
+    "journalctl -u <unit> -n 30 --no-pager",
+    "journalctl -p err -n 25 --no-pager",
+    "ip -brief addr",
+    "ip neigh show",
+    "ss -tulnp",
+    "ss -tunap state established",
+    "ufw status verbose",
+    "nft list ruleset",
+    "df -hT",
+    "df -i",
+    "du -sh /var/log/* | sort -h",
+    "ps -eo pid,ppid,comm,%mem,%cpu --sort=-%mem | head -n 20",
+    "find /tmp /var/tmp /dev/shm -maxdepth 2 -type f -executable -ls",
+    "pkexec /usr/local/bin/sentinel-healer status",
+    "pkexec /usr/bin/python3 /opt/sentinel-healer/updater/suite_updater.py --check-now"
+  ],
+  "valid_config_rules": [],
+  "never_do": [
+    "Never craft maintainer push/mirror/release commands (release.sh, sync-all-repos.py, mirror_sftp.py, git push).",
+    "Never execute a crafted command without explicit human operator approval.",
+    "Never emit unquoted destructive wildcards like 'rm -rf /' or raw disk overwrites (mkfs, dd of=/dev/*)."
+  ],
+  "command_atlas": [
+    {
+      "id": "sentinel_status",
+      "class": "specialized",
+      "category": "Security",
+      "command": "pkexec /usr/local/bin/sentinel-healer status",
+      "argv": ["pkexec", "/usr/local/bin/sentinel-healer", "status"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "operator_only",
+      "keywords": ["sentinel", "healer", "status", "edr", "vault", "baseline"],
+      "explanation": "Inspect local Sentinel Healer daemon health, forensic ledger, and Golden-Master vault status.",
+      "flags_explained": {
+        "pkexec": "Prompts for desktop operator authorization",
+        "status": "Read-only status summary"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "updater_check_now",
+      "class": "specialized",
+      "category": "Updates",
+      "command": "pkexec /usr/bin/python3 /opt/sentinel-healer/updater/suite_updater.py --check-now",
+      "argv": ["pkexec", "/usr/bin/python3", "/opt/sentinel-healer/updater/suite_updater.py", "--check-now"],
+      "risk_level": "medium",
+      "mutating": true,
+      "authority_tier": "operator_only",
+      "keywords": ["update", "updater", "pull", "upgrade", "sync", "check now"],
+      "explanation": "Trigger an immediate pull-only suite update check and deploy verified changes.",
+      "flags_explained": {
+        "--check-now": "Runs one immediate poll/update cycle outside the 15-minute timer"
+      },
+      "rollback_plan": "Use suite_rollback or git reset to previous commit if needed."
+    },
+    {
+      "id": "hive_journal",
+      "class": "hybrid",
+      "category": "Hive",
+      "command": "journalctl -u fritnet-host-hive.service -n 30 --no-pager",
+      "argv": ["journalctl", "-u", "fritnet-host-hive.service", "-n", "30", "--no-pager"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["hive", "journal", "logs", "handshake", "node"],
+      "explanation": "Show the 30 most recent Host Hive orchestrator log entries.",
+      "flags_explained": {
+        "-u": "Filter by systemd unit",
+        "-n 30": "Show last 30 lines",
+        "--no-pager": "Print directly without interactive pager"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "lan_neighbors",
+      "class": "hybrid",
+      "category": "Network",
+      "command": "ip neigh show",
+      "argv": ["ip", "neigh", "show"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["neighbor", "neighbors", "arp", "lan", "mac", "wifi", "devices"],
+      "explanation": "List current kernel ARP/NDP neighbor entries (IP, interface, MAC, state).",
+      "flags_explained": {
+        "neigh show": "Display neighbor/ARP cache entries"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "net_sockets",
+      "class": "hybrid",
+      "category": "Network",
+      "command": "ss -tulnp",
+      "argv": ["ss", "-tulnp"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["ports", "listening", "sockets", "tcp", "udp", "8790", "8791"],
+      "explanation": "List all listening TCP/UDP sockets and their owning processes.",
+      "flags_explained": {
+        "-t": "TCP sockets",
+        "-u": "UDP sockets",
+        "-l": "Listening only",
+        "-n": "Numeric ports",
+        "-p": "Show owning process"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "systemd_failed",
+      "class": "linux",
+      "category": "Services",
+      "command": "systemctl --failed --no-pager",
+      "argv": ["systemctl", "--failed", "--no-pager"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["failed", "service", "services", "systemd", "crashed", "unit"],
+      "explanation": "List any failed systemd units on the system.",
+      "flags_explained": {
+        "--failed": "Show only units in failed state",
+        "--no-pager": "Print directly"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "df_health",
+      "class": "linux",
+      "category": "Storage",
+      "command": "df -hT",
+      "argv": ["df", "-hT"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["disk", "space", "storage", "filesystem", "full", "df"],
+      "explanation": "Show mounted filesystem sizes, free space, and filesystem types.",
+      "flags_explained": {
+        "-h": "Human-readable sizes",
+        "-T": "Include filesystem type"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "mem_top",
+      "class": "linux",
+      "category": "Compute",
+      "command": "ps -eo pid,ppid,comm,%mem,%cpu --sort=-%mem",
+      "argv": ["ps", "-eo", "pid,ppid,comm,%mem,%cpu", "--sort=-%mem"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["memory", "ram", "cpu", "process", "processes", "top", "ps"],
+      "explanation": "List running processes sorted by memory usage descending.",
+      "flags_explained": {
+        "-eo": "Custom output columns",
+        "--sort=-%mem": "Sort by memory percentage descending"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    },
+    {
+      "id": "ufw_status",
+      "class": "linux",
+      "category": "Firewall",
+      "command": "ufw status verbose",
+      "argv": ["ufw", "status", "verbose"],
+      "risk_level": "low",
+      "mutating": false,
+      "authority_tier": "host_ai_auto",
+      "keywords": ["firewall", "ufw", "rules", "ports", "blocked"],
+      "explanation": "Display active UFW firewall status, default policies, and rules.",
+      "flags_explained": {
+        "verbose": "Include default policies and logging level"
+      },
+      "rollback_plan": "Read-only diagnostic; no rollback needed."
+    }
+  ]
+}

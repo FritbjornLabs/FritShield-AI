@@ -810,6 +810,18 @@ def create_unity_server(
                     return
                 self._send_json(HTTPStatus.OK, rt.hive_bus.get_chat_history(room=room, before=before, limit=limit))
                 return
+            if path == "/api/v1/bashcraft/atlas":
+                from sentinel_modules.bashcraft import BASHCRAFT_TOOLS, load_bashcraft_linux_atlas
+                atlas = load_bashcraft_linux_atlas()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "atlas": atlas,
+                        "tools": {k: {"category": v["category"], "risk": v["risk"], "authority_tier": v["authority_tier"], "desc": v["desc"]} for k, v in BASHCRAFT_TOOLS.items()},
+                    },
+                )
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_DELETE(self) -> None:
@@ -1238,6 +1250,18 @@ def create_unity_server(
                     new_prof = str(body.get("profile") or "").strip()
                     rt.policy_service.set_profile(new_prof, actor="hud_operator")
                     self._send_json(HTTPStatus.OK, {"ok": True, "profile": rt.policy_service.profile})
+                    return
+
+                if path == "/api/v1/bashcraft/craft":
+                    from sentinel_modules.bashcraft import craft_command_proposal
+                    intent = str(body.get("intent") or "").strip()
+                    target_node = str(body.get("target_node") or "host").strip() or "host"
+                    crafted = craft_command_proposal(intent, target_node=target_node)
+                    rt.audit.append(
+                        "bashcraft_command_crafted",
+                        {"target_node": target_node, "ok": crafted.get("ok"), "tool_id": (crafted.get("proposal") or {}).get("tool_id")},
+                    )
+                    self._send_json(HTTPStatus.OK if crafted.get("ok") else HTTPStatus.BAD_REQUEST, crafted)
                     return
 
                 if path == "/api/v1/policy/approve":

@@ -267,6 +267,30 @@
           "website-sentinel"
         ]
       }
+    },
+    {
+      "id": "bashcraft_linux_commands",
+      "file": "skills/bashcraft_linux_commands.json",
+      "manual": "domains/06_sentinel_stack_schema_and_tools.md",
+      "always_load": false,
+      "approx_tokens": 480,
+      "routes": {
+        "anomaly_codes": [],
+        "component_prefixes": [
+          "bashcraft:"
+        ],
+        "keywords": [
+          "bashcraft",
+          "craft",
+          "command",
+          "systemctl",
+          "journalctl",
+          "neighbor",
+          "disk",
+          "firewall",
+          "update"
+        ]
+      }
     }
   ],
   "drills": [
