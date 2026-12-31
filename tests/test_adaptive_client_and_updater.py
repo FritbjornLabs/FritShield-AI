@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -35,8 +36,19 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
+        self._git_env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "GIT_AUTHOR_NAME": "FritShield Test",
+                "GIT_AUTHOR_EMAIL": "fritbjorn@fritbjornlabs.com",
+                "GIT_COMMITTER_NAME": "FritShield Test",
+                "GIT_COMMITTER_EMAIL": "fritbjorn@fritbjornlabs.com",
+            },
+        )
+        self._git_env_patch.start()
 
     def tearDown(self) -> None:
+        self._git_env_patch.stop()
         self.tmpdir.cleanup()
 
     def test_64bit_arch_gate_and_tier_matrix(self) -> None:
@@ -240,14 +252,15 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         # 3. Clean working tree pulls v2, logs to ledger, reconciles, and restarts unit
         restarted = []
         reconciled = []
-        res3 = run_update_cycle(
-            manifest_path=manifest_path,
-            conf_path=conf_path,
-            status_path=status_path,
-            ledger=ledger,
-            reconciler=lambda r: reconciled.append(r["name"]),
-            service_restarter=lambda u: restarted.extend(u),
-        )
+        with mock.patch("updater.suite_updater.verify_repo_commit_integrity", return_value=(True, "test_approved", "0" * 40)):
+            res3 = run_update_cycle(
+                manifest_path=manifest_path,
+                conf_path=conf_path,
+                status_path=status_path,
+                ledger=ledger,
+                reconciler=lambda r: reconciled.append(r["name"]),
+                service_restarter=lambda u: restarted.extend(u),
+            )
         self.assertEqual(res3["repos"][0]["status"], "updated")
         self.assertTrue((local_repo / "custom_untracked_helper.py").is_file())
         self.assertEqual(reconciled, ["sentinel-stack"])
@@ -588,14 +601,15 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
             return 1
 
         # 1. Successful self-update sets restart_self_required=True and sends desktop notification
-        res = run_update_cycle(
-            manifest_path=str(manifest),
-            conf_path=str(conf),
-            status_path=str(status_p),
-            reconciler=lambda _r: None,
-            service_restarter=lambda _u: None,
-            notifier=_fake_notify,
-        )
+        with mock.patch("updater.suite_updater.verify_repo_commit_integrity", return_value=(True, "test_approved", "0" * 40)):
+            res = run_update_cycle(
+                manifest_path=str(manifest),
+                conf_path=str(conf),
+                status_path=str(status_p),
+                reconciler=lambda _r: None,
+                service_restarter=lambda _u: None,
+                notifier=_fake_notify,
+            )
         self.assertTrue(res["restart_self_required"])
         self.assertEqual(res["repos"][0]["status"], "updated")
         self.assertTrue(status_p.is_file())
@@ -607,14 +621,15 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         subprocess.run(["git", "-C", str(pusher), "commit", "-m", "v3"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(pusher), "push", "origin", "main"], check=True, capture_output=True)
         notifs.clear()
-        res_err = run_update_cycle(
-            manifest_path=str(manifest),
-            conf_path=str(conf),
-            status_path=str(status_p),
-            reconciler=lambda _r: (_ for _ in ()).throw(RuntimeError("boom install failed")),
-            service_restarter=lambda _u: None,
-            notifier=_fake_notify,
-        )
+        with mock.patch("updater.suite_updater.verify_repo_commit_integrity", return_value=(True, "test_approved", "0" * 40)):
+            res_err = run_update_cycle(
+                manifest_path=str(manifest),
+                conf_path=str(conf),
+                status_path=str(status_p),
+                reconciler=lambda _r: (_ for _ in ()).throw(RuntimeError("boom install failed")),
+                service_restarter=lambda _u: None,
+                notifier=_fake_notify,
+            )
         self.assertEqual(res_err["repos"][0]["status"], "reconcile_error")
         self.assertIn("boom install failed", res_err["repos"][0]["error"])
         self.assertTrue(any(kw.get("urgency") == "critical" for _, _, kw in notifs))
@@ -824,17 +839,18 @@ class TestAdaptiveClientAndUpdater(unittest.TestCase):
         (unity_seed / "install.sh").write_text("#!/usr/bin/env bash\necho v2\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(unity_seed), "commit", "-am", "v2"], check=True, capture_output=True)
         subprocess.run(["git", "-C", str(unity_seed), "push", "origin", "main"], check=True, capture_output=True)
-        res3 = run_update_cycle(
-            manifest_path=manifest_path,
-            conf_path=conf_path,
-            status_path=status_path,
-            ledger=ledger,
-            reconciler=_fake_reconcile,
-            service_restarter=lambda u: restarted.extend(u),
-            ensure_unity_upgrade=True,
-            unity_home_dir=str(fake_home),
-            unity_remote_urls=(str(unity_bare),),
-        )
+        with mock.patch("updater.suite_updater.verify_repo_commit_integrity", return_value=(True, "test_approved", "0" * 40)):
+            res3 = run_update_cycle(
+                manifest_path=manifest_path,
+                conf_path=conf_path,
+                status_path=status_path,
+                ledger=ledger,
+                reconciler=_fake_reconcile,
+                service_restarter=lambda u: restarted.extend(u),
+                ensure_unity_upgrade=True,
+                unity_home_dir=str(fake_home),
+                unity_remote_urls=(str(unity_bare),),
+            )
         by_name3 = {r["name"]: r for r in res3["repos"]}
         self.assertEqual(by_name3["fritshield-unity"]["status"], "updated")
         self.assertEqual(reconciled, ["fritshield-unity"])
