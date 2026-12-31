@@ -4052,7 +4052,41 @@ class AIAdvisorEngine:
             knowledge_gap=None,
         ).model_dump()
 
-    def _consult_ollama(self, prompt: str) -> Optional[Dict[str, Any]]:
+    def _resolve_installed_ollama_fallback(self, chat_url: str, missing_model: str) -> Optional[str]:
+        """Queries loopback Ollama /api/tags to fall back to an installed model when configured model is 404."""
+        try:
+            tags_url = urllib.parse.urljoin(chat_url, "/api/tags")
+            if not is_loopback_ollama_url(tags_url):
+                return None
+            with urllib.request.urlopen(tags_url, timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            installed = [
+                str(m.get("name") or "").strip()
+                for m in (data.get("models") or [])
+                if isinstance(m, dict) and str(m.get("name") or "").strip()
+            ]
+            if not installed:
+                return None
+            preferred = (
+                "fritshield-sniper",
+                "fritshield-sniper-node",
+                "gemma4-fast",
+                "gemma4-smart",
+                "qwen2.5:1.5b",
+                "qwen2.5:0.5b",
+            )
+            for cand in preferred:
+                for inst in installed:
+                    if (inst == cand or inst.split(":", 1)[0] == cand) and inst != missing_model:
+                        return inst
+            for inst in installed:
+                if inst != missing_model:
+                    return inst
+        except Exception:
+            return None
+        return None
+
+    def _consult_ollama(self, prompt: str, *, _allow_fallback_retry: bool = True) -> Optional[Dict[str, Any]]:
         """
         Sends query to local loopback Ollama instance with structured JSON output schema,
         circuit breaker protection, markdown-fence stripping, and safe abstention on truncation.
@@ -4129,12 +4163,20 @@ class AIAdvisorEngine:
                 self._reset_ollama_circuit_breaker()
                 return validated.model_dump()
         except urllib.error.HTTPError as e:
-            self._record_ollama_failure()
             err_body = ""
             try:
                 err_body = redact_secrets(e.read().decode("utf-8", errors="replace").strip()[:300])
             except Exception:
                 pass
+            if e.code == 404 and _allow_fallback_retry and "not found" in err_body.lower():
+                fallback_model = self._resolve_installed_ollama_fallback(target_url, self.ollama_model)
+                if fallback_model:
+                    self.logger.warning(
+                        f"Ollama model '{self.ollama_model}' not found locally; falling back to installed model '{fallback_model}'."
+                    )
+                    self.ollama_model = fallback_model
+                    return self._consult_ollama(prompt, _allow_fallback_retry=False)
+            self._record_ollama_failure()
             detail = f" ({err_body})" if err_body else ""
             self.logger.warning(f"Ollama HTTP error {e.code} at {target_url}{detail}")
             return None
