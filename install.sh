@@ -20,20 +20,31 @@ if systemctl is-active --quiet sentinel-healer.service 2>/dev/null; then
     systemctl stop sentinel-healer.service || true
 fi
 
-apt-get update -qq
-apt-get install -y -qq \
-    python3 \
-    python3-venv \
-    python3-pydantic \
-    python3-cryptography \
-    auditd \
-    ufw \
-    clamav \
-    clamav-daemon \
-    clamav-freshclam \
-    iproute2 \
-    usbutils \
+_REQ_PKGS=(
+    python3
+    python3-venv
+    python3-pydantic
+    python3-cryptography
+    auditd
+    ufw
+    clamav
+    clamav-daemon
+    clamav-freshclam
+    iproute2
+    usbutils
     libnotify-bin
+)
+_NEED_APT=0
+for _pkg in "${_REQ_PKGS[@]}"; do
+    if ! dpkg -s "$_pkg" >/dev/null 2>&1; then
+        _NEED_APT=1
+        break
+    fi
+done
+if [ "$_NEED_APT" -eq 1 ]; then
+    apt-get -o DPkg::Lock::Timeout=30 update -qq
+    apt-get -o DPkg::Lock::Timeout=30 install -y -qq "${_REQ_PKGS[@]}"
+fi
 
 install -m 755 "${SCRIPT_DIR}/self_healer.py" /usr/local/bin/sentinel-healer
 mkdir -p /etc/sentinel-healer /var/lib/sentinel-healer /var/log/sentinel-healer /opt/sentinel-healer /var/lib/fritshield /etc/fritshield
