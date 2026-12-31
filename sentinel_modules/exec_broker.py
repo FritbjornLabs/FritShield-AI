@@ -242,6 +242,10 @@ class PrivilegedExecutionBroker:
                 "Environment", "LimitNOFILE", "LimitNPROC", "MemoryMax", "MemoryHigh",
                 "CPUQuota", "Nice", "Restart", "RestartSec", "TimeoutStartSec", "TimeoutStopSec",
                 "Description", "After", "Wants", "Requires",
+                "NoNewPrivileges", "PrivateTmp", "ProtectSystem", "ProtectHome",
+                "CapabilityBoundingSet", "RestrictAddressFamilies", "MemoryDenyWriteExecute",
+                "LockPersonality", "ReadWritePaths", "ReadOnlyPaths", "SystemCallFilter",
+                "ProtectKernelTunables", "ProtectKernelModules", "ProtectControlGroups",
             })
             for raw_line in content.splitlines():
                 line = raw_line.strip()

@@ -589,7 +589,7 @@ _SECRET_ENV_SUBSTRINGS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDE
 _ALLOWED_GIT_READ_SUBCMDS = frozenset({"status", "diff", "log", "branch", "rev-parse", "show"})
 _ALLOWED_SYSTEMCTL_READ_SUBCMDS = frozenset({"status", "is-active", "is-enabled", "list-units", "show"})
 _FORBIDDEN_FIND_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"})
-_TRUSTED_BIN_PREFIXES = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/usr/sbin/", "/sbin/")
+_TRUSTED_BIN_PREFIXES = ("/usr/bin/", "/bin/", "/usr/local/bin/", "/usr/sbin/", "/sbin/", "/usr/lib/cargo/bin/")
 _ALLOWED_SAFE_READ_ROOTS = (
     os.path.realpath(os.path.expanduser("~/sentinel-stack")),
     "/opt/sentinel-healer",
@@ -634,11 +634,10 @@ def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
     exe = os.path.basename(argv[0])
     if argv[0] != exe or exe not in ALLOWED_BASH_EXECUTABLES:
         return False, [], f"Executable '{argv[0]}' is not in ALLOWED_BASH_EXECUTABLES."
-    search_path = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
-    resolved_exe = shutil.which(exe, path=search_path)
+    trusted_path = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    resolved_exe = shutil.which(exe, path=trusted_path)
     if not resolved_exe or not os.path.realpath(resolved_exe).startswith(_TRUSTED_BIN_PREFIXES):
         return False, [], f"Executable '{exe}' does not resolve to a trusted system binary path."
-    argv[0] = resolved_exe
 
     # Argument-level capability restrictions for multi-purpose utilities
     args = argv[1:]
@@ -2077,11 +2076,7 @@ def run_mission(
                         flush=True,
                     )
                     return
-                _NO_SETTLE_TOOLS = ("wait_seconds", "telegram_watch_and_wait", "telegram_schedule_status", "read_safe_file", "service_status", "git_status", "git_diff")
-            if dry_run or call.name in _NO_SETTLE_TOOLS:
-                settled_img = grab_roi_pil()
-            else:
-                settled_img = capture_settled_roi()
+                settled_img = grab_roi_pil() if dry_run else capture_settled_roi()
                 last_img = settled_img
                 history.append(
                     StepRecord(
@@ -2114,11 +2109,7 @@ def run_mission(
                         step,
                         policy_decision="deny_active_schedule",
                     )
-                    _NO_SETTLE_TOOLS = ("wait_seconds", "telegram_watch_and_wait", "telegram_schedule_status", "read_safe_file", "service_status", "git_status", "git_diff")
-            if dry_run or call.name in _NO_SETTLE_TOOLS:
-                settled_img = grab_roi_pil()
-            else:
-                settled_img = capture_settled_roi()
+                    settled_img = grab_roi_pil() if dry_run else capture_settled_roi()
                     last_img = settled_img
                     history.append(
                         StepRecord(
