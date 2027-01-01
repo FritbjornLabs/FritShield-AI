@@ -914,10 +914,47 @@ def create_unity_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            if path == "/auth/bootstrap":
+                # Single-use POST ticket exchange from a user-private 0600 local launcher HTML form:
+                # neither the session token NOR the one-time ticket ever appears in browser argv/URL.
+                if not self._check_host_header():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "invalid_host_header"})
+                    return
+                origin = (self.headers.get("Origin") or "").strip()
+                if origin and origin != "null":
+                    parsed_o = urlparse(origin)
+                    if (parsed_o.hostname or "").lower() not in ALLOWED_LOOPBACK_HOSTS:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "bad_origin"})
+                        return
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    clen = -1
+                if clen <= 0 or clen > 512:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_bootstrap_body"})
+                    return
+                raw_form = self.rfile.read(clen).decode("utf-8", errors="ignore")
+                form_qs = parse_qs(raw_form)
+                boot_ticket = (form_qs.get("ticket") or [""])[0].strip()
+                cookie_val = rt.consume_bootstrap_ticket(boot_ticket)
+                if not cookie_val:
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "invalid_or_expired_ticket"})
+                    return
+                self.send_response(HTTPStatus.SEE_OTHER)
+                self.send_header("Location", "/")
+                self.send_header(
+                    "Set-Cookie",
+                    f"fritshield_unity_session={cookie_val}; HttpOnly; SameSite=Strict; Path=/",
+                )
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
             if not self._check_mutating_auth():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized_or_bad_origin"})
                 return
-            path = urlparse(self.path).path
             try:
                 if path == "/api/v1/transfer/stage":
                     clen = int(self.headers.get("Content-Length") or "0")
@@ -951,7 +988,7 @@ def create_unity_server(
                     if not supplied_hdr or not hmac.compare_digest(supplied_hdr, rt.token):
                         self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "x_unity_token_required"})
                         return
-                    ticket, ttl = rt.issue_bootstrap_ticket(ttl_sec=30.0)
+                    ticket, ttl = rt.issue_bootstrap_ticket(ttl_sec=15.0)
                     self._send_json(HTTPStatus.OK, {"ok": True, "ticket": ticket, "expires_in": ttl})
                     return
 

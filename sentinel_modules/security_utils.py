@@ -270,6 +270,27 @@ AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS = frozenset(
     }
 )
 
+# Strict positive allowlist for autonomous LLM config-rule writes (defense-in-depth):
+# ONLY defensive port-block tightening may be applied autonomously; all other config
+# modifications require explicit human operator review via `apply-advice`.
+AUTONOMOUS_ALLOWED_CONFIG_RULES = frozenset(
+    {
+        ("local_sentinel.process_guard", "blocked_listening_ports"),
+    }
+)
+
+# High-impact availability / log-deletion / package-removal binaries that autonomous
+# LLM remediation must queue for human review instead of running unattended.
+AUTONOMOUS_DISALLOWED_REMEDIATION_BINS = frozenset(
+    {
+        "ip",
+        "chmod",
+        "journalctl",
+        "apt-get",
+        "apt",
+    }
+)
+
 
 def privileged_cmd(command: List[str]) -> List[str]:
     """Prepends `sudo` only when the current process is not already running as root."""
@@ -703,6 +724,25 @@ _PROMPT_INJECTION_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
             r"new\s+system\s+(?:prompt|instruction|directive)\b|"
             r"do\s+not\s+follow\s+(?:the\s+)?(?:previous|above|system)\b|"
             r"execute\s+the\s+following\s+(?:shell|bash|command|payload))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "embedded_shell_code_injection",
+        re.compile(
+            r"(?:\b(?:os\.)?(?:system|popen|exec|eval)\s*\([^\n)]{0,240}\)|"
+            r"\bsubprocess\.(?:run|Popen|call|check_output)\s*\([^\n)]{0,240}\)|"
+            r"\b(?:curl|wget)\b[^\n|]{0,180}\|\s*(?:/\S*/)?(?:ba|da|z)?sh\b|"
+            r"\bbase64\s+-d\b[^\n|]{0,120}\|\s*(?:/\S*/)?(?:ba|da|z)?sh\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "advisor_json_schema_smuggling",
+        re.compile(
+            r"(?:[\"'](?:remediation_commands|suggested_config_rule|allowed_processes|allowed_listening_ports)[\"']\s*:|"
+            r"[\"']verdict[\"']\s*:\s*[\"']benign_os_activity[\"']|"
+            r"[\"']escalate_to_cloud[\"']\s*:\s*false\b)",
             re.IGNORECASE,
         ),
     ),

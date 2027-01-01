@@ -675,6 +675,17 @@ def _parse_allowlisted_argv(command: str) -> tuple[bool, list[str], str]:
         sub = next((a for a in args if not a.startswith("-")), "")
         if sub != "status":
             return False, [], f"ufw subcommand '{sub}' is not allowed (status only)."
+    elif exe == "ip":
+        pos_args = [a for a in args if not a.startswith("-")]
+        sub = pos_args[0] if pos_args else ""
+        if sub not in ("addr", "address", "a", "route", "r", "neigh", "neighbour", "link"):
+            return False, [], f"ip subcommand '{sub}' is not in read-only allowlist."
+        if len(pos_args) >= 2 and pos_args[1] not in ("show", "list"):
+            return False, [], f"ip action '{pos_args[1]}' is not in read-only allowlist."
+    elif exe == "ollama":
+        sub = args[0] if args else ""
+        if sub not in ("list", "ps", "show", "--version", "-v"):
+            return False, [], f"ollama subcommand '{sub}' is not in read-only allowlist."
 
     return True, argv, "ok"
 
@@ -773,6 +784,59 @@ def run_bash(command: str, timeout: int = 20) -> str:
         return f"BLOCKED: {argv_reason}"
 
     clamped_timeout = max(1, min(MAX_BASH_TIMEOUT_SECONDS, int(timeout)))
+    eff_bin = os.path.basename(argv[0]) if argv else ""
+
+    # PolicyApprovalService gate when configured (L-03 hardening)
+    policy_db = os.getenv("FRITSHIELD_POLICY_DB", "").strip()
+    if policy_db and os.path.isfile(policy_db):
+        try:
+            from sentinel_modules.policy_service import ActionProposal, PolicyApprovalService
+
+            _readonly_telemetry_bins = frozenset({
+                "pwd", "ps", "ss", "ip", "df", "free", "uptime", "uname",
+                "whoami", "id", "date", "which", "systemctl", "ufw", "true", "false",
+            })
+            is_readonly_telemetry = eff_bin in _readonly_telemetry_bins
+            psvc = PolicyApprovalService(policy_db)
+            proposal = ActionProposal(
+                proposer="agent_hands",
+                proposer_kind="ai",
+                action="observe_telemetry" if is_readonly_telemetry else "bashcraft_remote_session",
+                resource=eff_bin or "bash",
+                risk_level="low" if is_readonly_telemetry else "high",
+                mutating=not is_readonly_telemetry,
+                provenance="llm_proposal",
+                summary=f"agent_hands run_bash: {eff_bin}",
+                command_preview=command[:240],
+            )
+            dec = psvc.evaluate(proposal)
+            if getattr(dec, "status", "denied") != "approved":
+                return (
+                    f"BLOCKED: PolicyApprovalService status={getattr(dec, 'status', 'denied')} "
+                    f"({getattr(dec, 'reason', 'policy_denied')}) "
+                    f"[approval_id={getattr(dec, 'approval_id', None)}]."
+                )
+        except Exception as exc:
+            return f"BLOCKED: PolicyApprovalService check failed closed: {redact_secrets(str(exc))}"
+
+    # Under unattended AGENT_AUTO_APPROVE_BASH=1, block arbitrary file-content scraping outside
+    # approved read roots (use capability-scoped `read_safe_file` instead) and transfer tools.
+    _auto_approve_blocked_bins = frozenset({"curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "rsync"})
+    if AUTO_APPROVE_BASH and eff_bin in _auto_approve_blocked_bins:
+        return f"BLOCKED: '{eff_bin}' cannot be auto-approved under AGENT_AUTO_APPROVE_BASH=1 (requires interactive approval)."
+    _file_reader_bins = frozenset({"cat", "head", "tail", "grep", "rg", "find", "sha256sum"})
+    if AUTO_APPROVE_BASH and eff_bin in _file_reader_bins:
+        for arg in argv[1:]:
+            if arg.startswith("-"):
+                continue
+            cand = os.path.expanduser(arg)
+            if os.path.isabs(cand) or os.path.exists(cand):
+                resolved = os.path.realpath(cand)
+                if not any(resolved == r or resolved.startswith(r + os.sep) for r in _ALLOWED_SAFE_READ_ROOTS):
+                    return (
+                        f"BLOCKED: '{eff_bin}' targeting '{resolved}' outside approved read roots cannot be "
+                        "auto-approved under AGENT_AUTO_APPROVE_BASH=1 (use read_safe_file or interactive approval)."
+                    )
 
     if not AUTO_APPROVE_BASH:
         if not sys.stdin.isatty():
