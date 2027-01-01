@@ -6,7 +6,7 @@
 > **Live Telemetry Companion:** [FritShield HUD](https://fritbjornlabs.com/fritshield-hud.html) (`sentinel-console`)  
 > *Note: Existing `sentinel-stack` git URLs, `sentinel-healer` CLI/systemd service, and installed paths remain unchanged for 100% seamless backward compatibility.*
 
-It combines the **AutoHeal Engine** (deterministic host defense, Golden-Master configuration rollback, and active ClamAV malware containment), **KernelShield EDR** (real-time `auditd` + `inotify`), **WebShield Agent** (SFTP multi-root website integrity orchestration), the **Fritnet Two-Tier Native AI Hive** (64-bit hardware-adaptive Tier-1 `FritnetClientAI` via `client/hardware_profiler.py` & `install-client.sh` with `qwen2.5:0.5b`/`1.5b` optimization on 2-core workstations, SQLite outbox ring-buffering, deterministic fallback, and Host-proxied Cloud AI escalation + Tier-2 `FritnetHostHive` orchestrator with cross-node correlation, HMAC-signed `host_rule_broadcast`, Host-controlled idle & red-flag ClamAV orchestration with non-destructive SHA-256 quarantine, and zero-`scp` single-use `--pair` enrollment), **Suite Auto-Update Daemon** (`fritshield-updater.service` for clean-tree updates, installer reconciliation, and service restarts), cost-capped hybrid AI diagnostics (`$0.00` local Ollama Gemma 4 + optional Google Gemini cloud escalation), an AI operator console (`OpenCode`), and vision-guided desktop automation (`agent-hands`) into a single modular platform.
+It combines the **AutoHeal Engine** (deterministic host defense, Golden-Master configuration rollback, and active ClamAV malware containment), **KernelShield EDR** (real-time `auditd` + `inotify` + optional `fanotify` pre-exec gate), **WebShield Agent** (SFTP multi-root website integrity orchestration), the **Fritnet Two-Tier Native AI Hive** (64-bit hardware-adaptive Tier-1 `FritnetClientAI` with `qwen2.5:0.5b`/`1.5b` optimization on laptops/CPU workstations, SQLite WAL hash-chained outbox, deterministic fallback, and Host-proxied Cloud AI escalation + Tier-2 `FritnetHostHive` orchestrator with Ed25519-signed C2, mandatory HMAC-SHA256 task & replay verification, cross-node correlation, Host-controlled ClamAV orchestration, and TLS + Ed25519-verified LAN/APT `.deb` deployment), **FritShield Unity HUD** (`127.0.0.1:8797` zero-argv `POST /auth/bootstrap` GenUI operator console with **Sniper Local AI** & the **3-Class IT Command Atlas** — 49 `specialized`, `hybrid`, and `linux` commands with auto-run safe diagnostics, 1-click Approval Cards, and privacy-scrubbed daily chat-digest LoRA continual training), **Knowledgebank v2.2.0** (9 Host skills + 4 workstation `SKILL.md` packs), **Suite Auto-Update Daemon** (`fritshield-updater.service`), cost-capped hybrid AI diagnostics (`$0.00` local Ollama Gemma 4 & Sniper profiles + optional BYOK cloud escalation), an AI operator console (`OpenCode`), and policy-gated vision desktop automation (`agent-hands`) into a single modular platform.
 
 While Sentinel Stack already delivers broad autonomous endpoint and perimeter protection today, its architecture is intentionally modular so it can expand well beyond its current scope—into network-share/NAS protection, multi-host fleet supervision, automated incident response playbooks, SIEM ingestion, and specialized autonomous agent workflows.
 
@@ -120,11 +120,12 @@ Installed automatically by `install.sh` from pinned version ranges in `requireme
 
 | Direction | Endpoint / Port | Purpose | Required? |
 |---|---|---|---|
-| **Localhost** | `127.0.0.1:11434` (TCP) | Ollama local LLM API for AI Advisor & OpenCode | Yes (for local AI) |
+| **Localhost** | `127.0.0.1:11434` (TCP) | Ollama local LLM API for AI Advisor, Sniper AI & OpenCode | Yes (for local AI) |
+| **Localhost** | `127.0.0.1:8797` (TCP) | FritShield Unity HUD (loopback-only GenUI & IT Command Deck) | Optional (Desktop HUD) |
+| **LAN (Host Hive)** | `8790/TCP` (CA bootstrap/LAN) & `8791/TCP` (TLS Hive/C2) | Fritnet Host Hive TLS pairing, Ed25519-signed workstation bootstrap & C2 | Optional (Multi-node Hive) |
 | **Outbound** | `443/TCP` (HTTPS) | APT updates, Ollama model pulls, ClamAV `freshclam` updates, OpenCode install | Yes (setup & updates) |
 | **Outbound** | `generativelanguage.googleapis.com:443` | Optional Gemini Flash-Lite cloud escalation & `agent-hands` | Optional (cloud features only) |
 | **Outbound** | `22/TCP` (SSH/SFTP) | Optional Website Sentinel remote server integrity & forensic hunts | Optional |
-| **Mesh / LAN** | `tailscale0` (`41641/UDP`), RFC1918 & `100.64.0.0/10` | Supported out-of-the-box via `allowed_subnets` and `allowed_interfaces` | Optional |
 
 ### Privileges, Credentials & Display Requirements
 
@@ -196,26 +197,32 @@ Installed automatically by `install.sh` from pinned version ranges in `requireme
 6. **Process, Fileless Execution, SSH Brute-Force & Listening-Port Guard**
    - Audits `/proc/<pid>/exe` and `/proc/<pid>/cmdline` for compiled binaries AND interpreted scripts (`python3 /tmp/x.py`, `bash /dev/shm/drop.sh`) running out of temp paths, plus fileless `memfd:` processes. Captures a `/proc` forensic snapshot (`forensics_dir`), terminates with `SIGTERM` escalating to `SIGKILL` (`-9`) if stubborn, and quarantines temp payloads with `chmod 000`.
    - Uses a **sustained consecutive-cycle streak** (`high_resource_consecutive_cycles: 3`, `auto_kill_high_resource_processes: false` by default) to avoid false-positive kills during legitimate builds or CPU spikes.
-   - **SSH Brute-Force Guard (`auth_guard`)**: Audits `sshd` journal entries over a sliding 15-minute window, flags external IPs exceeding `max_failed_attempts` (respecting RFC1918, Tailscale CGNAT, and `trusted_cidrs`), and optionally inserts UFW deny rules.
+   - **SSH Brute-Force Guard (`auth_guard`)**: Audits `sshd` journal entries over a sliding 15-minute window, flags external IPs exceeding `max_failed_attempts` (respecting RFC1918 LAN and `trusted_cidrs`), and optionally inserts UFW deny rules.
    - Parses `ss -tulnp` with process attribution (`exe_path`, `cmdline`), honoring loopback, private/mesh subnets, ephemeral UDP ports, `allowed_listening_ports`, and UFW-verified `blocked_listening_ports`.
 
 7. **Network Perimeter, Peripheral & Network Share Sentinel**
    - Enforces `ufw` default-deny, audits active network interfaces via `ip -j link show`, enforces kernel hardening `sysctl` parameters, audits USB devices / `usbguard`, and automates root disk hygiene (`max_disk_percent: 85%`).
    - **Network & NAS Share Sentinel (`NetworkSentinelEngine`)**: Non-blocking bounded `stat` checks for mounted SMB/NFS shares, fast mtime/size baselines + periodic SHA-256 deep hashing (catches timestomped tampering), suspicious extension/permission audits, and ClamAV scanning of new or modified files.
 
-8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`)**
+8. **Hardened Hybrid Local-First AI Advisor (`AIAdvisorEngine`) & Knowledgebank v2.2.0**
    - Invoked **only** when deterministic remediation leaves unresolved anomalies (zero tokens spent on healthy or auto-healed cycles).
-   - Wraps raw `journalctl` excerpts inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters, queries local Ollama (`gemma4-fast`, `num_ctx 4096`, `num_predict 512`, `timeout_seconds 180`) at **$0.00** using strict Pydantic JSON schema enforcement, and supports severity/confidence/daily-capped cloud fallback (`gemini-flash-lite-latest` -> `gemini-3.5-flash-lite`) with per-anomaly cloud escalation backoff (`cloud_escalation_cooldown_seconds: 3600`) so persistent anomalies cannot drain the daily cloud budget.
-   - **Safe-by-Default Advisory Queue (`auto_execute_advice: false`, `auto_execute_max_risk: "low"`, `auto_apply_config_rules: false` in `config/sentinel_config.example.json`)**: By default, unresolved diagnoses are queued to `/var/lib/sentinel-healer/pending_advice.json` for explicit operator review (`sudo sentinel-healer advice` / `apply-advice`). Operators who explicitly opt in to autonomous execution (`auto_execute_advice: true`) remain guarded by confidence floors (`auto_execute_min_confidence: 0.70`), risk caps, strict single-binary command allowlists (`validate_remediation_command`), dynamic destructive-action confirmation checks, Golden-Master Vault backups before config rule updates, and protected OS daemon / protected config key guards.
+   - Recursively sanitizes and wraps **all** untrusted telemetry (both `journalctl` excerpts and every anomaly field such as `description`, `process_name`, `cmdline`, `exe_path`, and `raw_ss`) inside `<UNTRUSTED_SYSTEM_LOGS>` prompt-injection delimiters via `scan_and_sanitize_prompt_injection()` (including embedded shell-code and JSON schema smuggling detection), immediately suppressing autonomous execution whenever injection patterns are detected.
+   - Queries local Ollama (`fritshield-sniper` / `gemma4-fast`, backed by **Knowledgebank v2.2.0** with 9 modular Host skills + 4 workstation `SKILL.md` packs, `num_ctx 4096`, `num_predict 512`, `timeout_seconds 180`) at **$0.00** using strict Pydantic JSON schema enforcement, with optional severity/confidence/daily-capped cloud fallback (`cloud_escalation_cooldown_seconds: 3600`).
+   - **Safe-by-Default Advisory Queue (`auto_execute_advice: false`, `auto_execute_low_risk_advice: false`, `auto_apply_config_rules: false`, `auto_execute_max_risk: "low"`)**: Unresolved diagnoses are queued to `/var/lib/sentinel-healer/pending_advice.json` for explicit human review (`pkexec /usr/local/bin/sentinel-healer advice` / `apply-advice`). Even when autonomous execution is explicitly enabled, high-impact binaries (`ip`, `chmod`, `journalctl`, `apt-get`, `apt`) are always queued for human approval and autonomous config-rule writes are strictly limited to the defensive positive allowlist (`local_sentinel.process_guard.blocked_listening_ports` only — never detection-relaxation allowlists).
    - Per-anomaly local cooldown is **optional** (`cooldown_enabled: false` by default; opt in anytime with `cooldown_enabled: true` and `cooldown_seconds_per_anomaly`), and repeated consultations refresh active `pending` advice entries in place with a `consult_count` counter while preserving applied/executed history.
    - Validates all remediation commands (`validate_remediation_command`) before `apply-advice` or autonomous execution to reject shell pipes, command chaining, firewall opening commands, and dangerous binaries, and supports dot-path nested configuration updates with automatic integer list coercion.
 
-9. **Bundled Hardened SFTP Website Sentinel (`website-sentinel-agent/` v3.2 + Bridge)**
-   - Ships a standalone SFTP-native multi-root integrity & forensic scanner (`website-sentinel-agent/sentinel_agent.py`) supporting SFTP-only (`rssh`) shared hosting and full SSH hosts with strict `known_hosts` verification, webroot path containment, zero-token clean SHA-256 baseline scans, optional Gemini forensic hunts (`--scan`, `--hunt`, `--audit-file`), and a 5-minute `systemd --user` timer (`website-sentinel.timer`), plus the `WebsiteSentinelBridge` daemon orchestrator with redacted `.env` injection and retries.
+9. **FritShield Unity HUD, Sniper 3-Class IT Command Atlas & Continual Local Training**
+   - Consolidated directly into `sentinel-stack` (`fritshield_unity/`), serving a loopback-only (`127.0.0.1:8797`) GenUI dashboard and IT Command Console authenticated via a zero-argv `POST /auth/bootstrap` single-use 15-second ticket flow (`0600` local launcher HTML → `HttpOnly; SameSite=Strict` cookie; neither session tokens nor tickets ever appear in browser `/proc/<pid>/cmdline`).
+   - **Sniper 3-Class IT Command Atlas (`bashcraft_linux_commands`, 49 commands)**: Classifies operator requests into `specialized` (FritShield-native diagnostics), `hybrid` (FritShield + Linux administration), and `linux` (general Ubuntu/Debian system operations) so IT professionals never have to drop out of the HUD for routine administration while maintaining non-IT/non-security refusal guardrails. Safe read-only diagnostics auto-run directly in the HUD; mutating or custom commands render 1-click Approval Cards.
+   - **Privacy-Scrubbed Daily Chat Digestion & Local LoRA Pipeline (`sentinel_modules/sniper_digest.py`, `scripts/train_sniper_local.sh`)**: Continuously digests privacy-scrubbed daily HUD interactions into SFT datasets, recompiles local Ollama Sniper/Gemma Modelfiles, and optionally fine-tunes Qwen2.5 `0.5b`/`1.5b` LoRA adapters inside an isolated out-of-repo venv (`~/.local/share/fritshield-sniper-train/.venv`) with zero PyTorch bloat in production `.deb` packages.
 
-10. **Autonomous Desktop Hands (`agent-hands`), Telegram Channel Admin & OpenCode Console**
-    - `agent_hands.py` provides unified vision-guided GUI + bash automation with **unlimited steps by default** (`--max-steps 0`, overridable via `AGENT_MAX_STEPS`), supporting **local Ollama (`gemma4-fast`, `$0.00` default)**, **Auto hybrid mode** (local Ollama first with automatic Gemini escalation on errors/stalls), and **cloud Gemini (`gemini-flash-lite-latest`)**. Includes automatic primary-monitor ROI detection (`xrandr`, `--monitor primary|all|index|name`), `ImageGrab` + `scrot 1.10+` capture fallback, frame-settle detection, `wait_seconds`, rolling history trimming, bash safety denylist + approval prompt, stall guardrails, local JSONL audit logging, and PyAutoGUI corner failsafe.
-    - **Built-In Telegram Channel Admin & Visual Awareness Scheduler (`sentinel_modules/telegram_admin_tool.py`)**: Launch via `hands-tg` or `agent-hands --telegram-admin` to monitor an open Telegram Desktop channel continuously using only the local Gemma 4 agent (`$0.00`) or hybrid `auto` mode. Focuses Telegram Desktop (`xdotool`), keeps X11 awake (`xset`), posts exact verbatim UTF-8 / emoji / multi-line messages deterministically (clipboard paste with safe typing fallbacks, never paraphrased), supports repeating intervals (`--tg-every`), specific 24h local clock times (`--tg-at`), or both combined, and wakes immediately on visible screen activity (`telegram_watch_and_wait`).
+10. **Bundled Hardened SFTP Website Sentinel (`website-sentinel-agent/` v3.4 + Bridge)**
+    - Ships a standalone SFTP-native multi-root integrity & forensic scanner (`website-sentinel-agent/sentinel_agent.py`) supporting SFTP-only (`rssh`) shared hosting and full SSH hosts with strict `known_hosts` verification, webroot path containment, zero-token clean SHA-256 baseline scans, optional local Gemma 4 / Gemini forensic hunts (`--scan`, `--hunt`, `--audit-file`), secret redaction prior to cloud egress, and a 5-minute `systemd --user` timer (`website-sentinel.timer`), plus the `WebsiteSentinelBridge` daemon orchestrator with redacted `.env` injection and retries.
+
+11. **Policy-Gated Autonomous Desktop Hands (`agent-hands`), Telegram Channel Admin & OpenCode Console**
+    - `agent_hands.py` provides unified vision-guided GUI + strict `shell=False` allowlisted bash automation with **unlimited steps by default** (`--max-steps 0`, overridable via `AGENT_MAX_STEPS`), supporting **local Ollama (`gemma4-fast`, `$0.00` default)**, **Auto hybrid mode**, and **cloud Gemini (`gemini-flash-lite-latest`)**. Hardened with secret-path / `/proc/*/cmdline` denylists, read-only argument locks for `ip`/`ollama`/`git`/`systemctl`/`ufw`, optional `PolicyApprovalService` evaluation (`FRITSHIELD_POLICY_DB`), outside-root file-read restrictions under `AGENT_AUTO_APPROVE_BASH=1`, primary-monitor ROI detection (`xrandr`), frame-settle detection, stall guardrails, containment-lock suspension, local JSONL audit logging, and PyAutoGUI corner failsafe.
+    - **Built-In Telegram Channel Admin & Visual Awareness Scheduler (`sentinel_modules/telegram_admin_tool.py`)**: Launch via `hands-tg` or `agent-hands --telegram-admin` to monitor an open Telegram Desktop channel continuously using only local Ollama (`$0.00`) or hybrid `auto` mode, posting exact verbatim UTF-8/emoji/multi-line messages on repeating intervals (`--tg-every`) and/or 24h local clock times (`--tg-at`).
     - `opencode/opencode.json` and `opencode/tools/agent_hands.ts` configure local Ollama profiles (`gemma4-fast`, `gemma4-smart`) with tool calling enabled alongside `cloudbrain`, `webbrain`, and `AGENTS.md` workspace guardrails.
 
 ---
@@ -251,19 +258,25 @@ sentinel-stack/
 ├── deb_builder/
 │   ├── build_debs.py                   # Builds fritshield-unity, fritshield-unity-host & fritshield-unity-node .debs
 │   └── build_apt_repo.py               # Builds static HTTPS APT repo (Packages.gz, Release & install-workstation.sh)
-├── fritshield_unity/                   # Loopback (127.0.0.1:8797) Zero-CLI HUD, CLI dropdown & Composable GenUI engine
+├── knowledgebank/                      # Knowledgebank v2.2.0 (9 Host skills, drills & 4 workstation SKILL.md packs)
+├── fritshield_sniper/                  # Sniper AI dataset builder & isolated local LoRA training helpers
+├── fritshield_unity/                   # Loopback (127.0.0.1:8797) Zero-CLI Unity HUD, IT Command Chat & GenUI engine
 ├── scripts/
-│   ├── install-unity-hud.sh            # Self-service Unity HUD installer (clears /etc/fritshield-unity/disabled opt-out)
+│   ├── install-unity-hud.sh            # Self-service Unity HUD installer (zero-argv POST /auth/bootstrap launcher)
 │   ├── uninstall-unity-hud.sh          # Self-service Unity HUD uninstaller (--dry-run, --purge, opt-out & verification)
 │   ├── post-install-check.sh           # Read-only Host Post-Install Doctor & single-pkexec auto-fixer
-│   ├── sync-status.sh                  # Read-only 3-layer drift check (Repo vs Live PC vs Remote)
-│   ├── release.sh                      # Resumable test -> pkexec install -> SFTP mirror -> verify
-│   └── mirror_sftp.py                  # Idempotent SFTP bare-repo mirror publisher (objects-first)
+│   ├── train_gemma_from_gaps.py        # Automated knowledge-gap trainer & Ollama profile rebuilder
+│   ├── train_sniper_local.sh           # Local Sniper SFT dataset + Ollama rebuild + isolated LoRA pipeline
+│   ├── pre_deploy_sec_scan.sh          # Deterministic static security gate (Bandit + Semgrep + Trivy; dev-only)
+│   └── sync-status.sh                  # Read-only 3-layer drift check (Repo vs Live PC vs Remote)
 ├── systemd/
-│   └── sentinel-healer.service         # Hardened systemd daemon unit file
-├── website-sentinel-agent/             # Hardened SFTP-native multi-root Website Sentinel (v3.2) + user timer (uses pinned requirements.txt)
-└── tests/
-    └── test_sentinel_stack.py          # Automated unit & integration test suite (unittest)
+│   ├── sentinel-healer.service         # Hardened Host daemon unit file
+│   ├── fritnet-host-hive.service       # Hardened Host Hive orchestrator unit (:8790/:8791)
+│   ├── fritnet-client-ai.service       # Unprivileged workstation client unit (User=fritshield)
+│   ├── fritshield-updater.service      # Fail-closed 15-minute Suite Auto-Updater unit
+│   └── ollama-hardening.conf           # Systemd drop-in sandbox for ollama.service
+├── website-sentinel-agent/             # Hardened SFTP-native multi-root Website Sentinel (v3.4) + user timer
+└── tests/                              # Automated unit, security-audit (F-01..F-05/L-01..L-04) & integration tests
 ```
 
 ---
@@ -275,11 +288,21 @@ sentinel-stack/
 Client workstations and laptops do **not** need to clone the full `sentinel-stack` repository into `$HOME` or install Host-only daemons (`sentinel-healer`, `clamav-daemon`, Host Hive `:8790`). Deploy the role-locked `fritshield-unity-node` package directly from the official HTTPS APT repository or from your local Host Hive over LAN:
 
 ```bash
-# 1a. Public HTTPS APT deployment (zero git clone in $HOME, auto-tiered lightweight AI)
-curl -fsSL https://fritbjornlabs.com/apt/install-workstation.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX
+# 1a. Verified LAN bootstrap from your local Host Hive (TLS :8791 + pinned Host CA + Ed25519 signature)
+# Open http://<host-lan-ip>:8790/workstation (or check your Host HUD) for the out-of-band CA SHA-256 & C2 pubkey:
+sudo install -d -m 0755 /etc/fritshield
+curl -fsSL http://<host-lan-ip>:8790/workstation/host-ca.pem -o /tmp/host-ca.pem
+echo "<HOST_CA_SHA256>  /tmp/host-ca.pem" | sha256sum -c -
+sudo install -m 0644 /tmp/host-ca.pem /etc/fritshield/host-ca.pem
+curl -fsSL --cacert /etc/fritshield/host-ca.pem https://<host-lan-ip>:8791/workstation/install.sh -o /tmp/fritshield-install.sh
+curl -fsSL --cacert /etc/fritshield/host-ca.pem https://<host-lan-ip>:8791/workstation/install.sh.sig -o /tmp/fritshield-install.sh.sig
+# Verify Ed25519 signature (exact command shown on the Host /workstation page), then run:
+sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX
 
-# 1b. Or bootstrap directly over LAN from your local Host Hive (:8790) with auto-pinned Ed25519 C2 key
-curl -fsSL http://<host-lan-ip>:8790/workstation/install.sh | sudo bash -s -- --pair FRIT-XXXX-XXXX-XXXX
+# 1b. Or download & inspect the public HTTPS APT installer (pins APT keyring SHA-256; never pipe curl to sudo bash)
+curl -fsSL https://fritbjornlabs.com/apt/install-workstation.sh -o /tmp/install-workstation.sh
+less /tmp/install-workstation.sh
+sudo bash /tmp/install-workstation.sh --pair FRIT-XXXX-XXXX-XXXX
 
 # 1c. Or direct 1-file .deb install
 curl -fLO https://fritbjornlabs.com/apt/fritshield-unity-node_latest_amd64.deb
@@ -317,7 +340,7 @@ Installs Ollama, OpenCode CLI, pulls Gemma 4 (`gemma4:e2b`, plus `gemma4:e4b` wh
 
 ### 3. Install the Sentinel Stack System Daemon & Tooling (Root / Sudo)
 
-Installs APT dependencies, `/usr/local/bin/sentinel-healer`, `/opt/sentinel-healer/venv`, `/usr/local/bin/agent-hands`, `/etc/sentinel-healer/sentinel_config.json` (auto-detecting your default network interface and Tailscale if active), initializes the Golden-Master baseline, configures OpenCode & shell aliases, and starts `sentinel-healer.service`:
+Installs APT dependencies, `/usr/local/bin/sentinel-healer`, `/opt/sentinel-healer/venv`, `/usr/local/bin/agent-hands`, `/etc/sentinel-healer/sentinel_config.json` (auto-detecting your default network interface), initializes the Golden-Master baseline, configures OpenCode & shell aliases, and starts `sentinel-healer.service`:
 
 ```bash
 sudo ./install.sh
@@ -439,10 +462,18 @@ sudo apt remove fritshield-unity      # or: sudo apt purge fritshield-unity
 | **User Config & Audit State** | `~/.config/fritshield-unity`, `~/.local/state/fritshield-unity`, `~/.local/state/fritshield-unity-sandbox` | Preserved by default; deleted only when `--purge` (or `apt purge fritshield-unity`) is passed. |
 | **Local Source Checkouts** | `~/sentinel-stack` (`~/sentinel-stack/fritshield_unity`), `~/fritshield-unity`, `~/bashcraft` | **Strictly protected — NEVER modified or deleted.** `uninstall-unity-hud.sh` checks `git status` and warns if uncommitted work is present while leaving all source checkouts untouched. |
 
-### Automated Test Suite
+### Automated Test Suite & Static Security Gate
 
 ```bash
-python3 -m unittest discover -s tests -v
+# Full automated test suite
+/opt/sentinel-healer/venv/bin/python3 -m unittest discover -s tests -v
+
+# Deterministic local static security gate (Bandit + Semgrep + custom rules + Trivy)
+./scripts/pre_deploy_sec_scan.sh .
+
+# Sniper AI continual local training (3-Class Atlas + scrubbed HUD chat digest + Ollama rebuild + optional LoRA)
+./scripts/train_sniper_local.sh --skip-lora            # Fast SFT dataset + Ollama profile refresh
+./scripts/train_sniper_local.sh --size 0.5b --epochs 3 # Full isolated CPU LoRA fine-tune
 ```
 
 ### Live Telemetry & Logs
@@ -494,6 +525,8 @@ Sentinel Stack is designed around **defense-in-depth safety controls**:
 - **Human-in-the-Loop AI Actions**: `auto_execute_advice`, `auto_apply_config_rules`, and `auto_execute_low_risk_advice` are all `false` by default in `config/sentinel_config.example.json` (with `auto_execute_max_risk: "low"`). AI diagnoses are queued to `pending_advice.json`; escalating to cloud (`escalate`) or applying advice (`apply-advice`) requires explicit operator approval and automatically backs up `sentinel_config.json` to the Golden-Master Vault first.
 - **Service Circuit Breakers**: Stops restarting flapping units after 3 attempts within 15 minutes to avoid cascading failures.
 - **Zero-Cost Local Priority**: Healthy scans consume zero LLM tokens. Unresolved anomalies hit local Ollama (`$0.00`) first; cloud escalation is gated by severity, confidence, optional per-anomaly cooldowns (`cooldown_enabled`), and a hard daily budget.
+- **Zero-Trust Control Plane & Verified Bootstrap**: All delegated Hive tasks enforce fail-closed HMAC-SHA256 verification, target-node binding, and nonce replay checks; Host→Workstation C2 uses Ed25519 signatures with SQLite WAL nonce ledgers; LAN workstation bootstrap uses pinned Host TLS CA (`X-CA-SHA256`) + Ed25519-signed `install.sh.sig` and `.deb` manifests; Unity HUD authenticates via zero-argv `POST /auth/bootstrap` single-use tickets; and local Hive chat tokens are strictly `0600 root:root`.
+- **Deterministic Static Security Gate**: Version-controlled `./scripts/pre_deploy_sec_scan.sh` (Bandit + Semgrep `p/default` + custom rules in `scripts/.semgrep.yml` + Trivy `vuln,misconfig,secret`) enforced automatically via `.githooks/pre-push` (dev tooling excluded from production `.deb` packages). See [docs/SECURITY_AUDIT_SUMMARY.md](docs/SECURITY_AUDIT_SUMMARY.md) for the complete R1–R6 audit trail.
 - **Secret Redaction & Zero-Secret Repository Discipline**: `redact_secrets` strips API keys, bot tokens, Authorization headers, PEM private keys, and credential assignments from off-box alerts and tamper-evident `ForensicLedger` entries before writing/dispatching, while `.env`, `sentinel_config.json`, `state.json`, `pending_advice.json`, and backup files are excluded via `.gitignore`.
 
 ---
@@ -503,7 +536,7 @@ Sentinel Stack is designed around **defense-in-depth safety controls**:
 Sentinel Stack is built as a long-term AI security agent foundation. Beyond current local endpoint defense, remote website scanning, and desktop hands, the architecture is structured to grow into:
 
 - **Network & NAS Share Sentinel Engine**: Activating the `network_sentinel` config schema for mounted SMB/NFS integrity hashing, suspicious extension detection, world-writable/permission-lock auditing, and ClamAV scanning of shared storage.
-- **Multi-Host / Mesh Fleet Defense**: Extending Sentinel agents across Tailscale/LAN nodes with centralized status aggregation and coordinated remediation.
+- **Multi-Host / LAN Fleet Compute Offload**: Extending Fritnet LAN nodes with authenticated read-only inference offload routing (see [docs/ROADMAP.md](docs/ROADMAP.md)) alongside centralized status aggregation and coordinated remediation.
 - **SIEM & Alerting Integrations**: Streaming `--json` structured telemetry and journald priority logs into external SIEMs, webhooks, or mobile incident dashboards.
 - **Pluggable OpenCode Security Skills & Tools**: Adding specialized local/hybrid diagnostic tools, forensic playbooks, log hunters, and automated compliance checks accessible through `brain` / `webbrain`.
 - **Policy-as-Code & Drift Hardening**: Expanded CIS/Linux benchmark checks, container/Docker runtime guards, and automated threat-intel feed integration.
@@ -513,7 +546,7 @@ Sentinel Stack is built as a long-term AI security agent foundation. Beyond curr
 ## Troubleshooting
 
 - **ClamAV warnings on `/tmp` sockets (`Not supported file type`)**: Normal when `clamdscan` encounters X11/D-Bus/Chrome Unix domain sockets in `/tmp`. Sentinel detects that `clamd` is healthy via `--ping` and logs a non-fatal warning without falling back to slow `clamscan`.
-- **Tailscale or LAN ports flagged as unauthorized**: Ensure `process_guard.allow_local_subnet_ports` is `true`, `100.64.0.0/10` is in `allowed_subnets`, `"tailscaled"` is in `allowed_processes`, `41641` is in `allowed_listening_ports`, and `"tailscale0"` is in `network_perimeter.allowed_interfaces`.
+- **LAN or Host Hive ports flagged as unauthorized**: Ensure `process_guard.allow_local_subnet_ports` is `true`, your LAN CIDR is listed in `allowed_subnets`, and expected Hive ports (`8790`, `8791`) or interfaces are listed in `allowed_listening_ports` / `network_perimeter.allowed_interfaces`.
 - **After editing a watched file (`/etc/ssh/sshd_config`, `/etc/hosts`, etc.)**: Immediately re-run `sudo sentinel-healer --config /etc/sentinel-healer/sentinel_config.json --init-baseline` so the daemon does not treat your authorized edit as tampering and revert it from the Golden-Master Vault.
 - **Ollama unreachable (`127.0.0.1:11434`)**: Verify `systemctl status ollama.service` and confirm models exist with `ollama list`. Re-run `./bootstrap.sh` if `gemma4-fast` or `gemma4-smart` is missing.
 - **Upgrading an existing installation**: Pull the latest git commits and re-run `sudo ./install.sh` (your existing `/etc/sentinel-healer/sentinel_config.json` and `/etc/sentinel-healer/.env` are preserved).
