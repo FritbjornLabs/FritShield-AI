@@ -121,7 +121,8 @@ def main() -> int:
     ap.add_argument("--cloud-provider", choices=("gemini", "claude", "openai", "auto"), default="gemini", help="Cloud provider for --escalate cloud (default: gemini; 'auto' cascades across configured Gemini/Claude/OpenAI keys)")
     ap.add_argument("--cloud-model", default="gemini-flash-lite-latest", help="Cloud model for --escalate cloud (default: gemini-flash-lite-latest)")
     ap.add_argument("--apply", action="store_true", help="Apply validated cloud patches into knowledgebank/skills/*.json")
-    ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles and rebuild local Ollama Sniper & Gemma profiles")
+    ap.add_argument("--build-sniper-dataset", action="store_true", help="Rebuild Sniper SFT dataset from 3-Class Command Atlas, Drills, and daily HUD chat digest")
+    ap.add_argument("--rebuild-ollama", action="store_true", help="Compile Modelfiles, refresh Sniper SFT dataset, and rebuild local Ollama Sniper & Gemma profiles")
     ap.add_argument("--run-drills", action="store_true", help="Run scripts/run_gemma_drills.py after training/rebuild")
     ap.add_argument("--drill-model", default="fritshield-sniper", help="Ollama model to evaluate with --run-drills (default: fritshield-sniper)")
     ap.add_argument("--archive-gaps", action="store_true", help="Archive processed entries into knowledge_gaps.resolved.jsonl")
@@ -222,6 +223,21 @@ def main() -> int:
                 print(f"[OK] Applied {len(apply_res['applied'])} validated skill patch(es) to {kb_dir}/skills/.")
 
     exit_code = 0
+    if args.build_sniper_dataset or args.rebuild_ollama:
+        try:
+            from fritshield_sniper.dataset_builder import build_datasets
+
+            ds_out = out_dir / "sniper_datasets"
+            ds_summary = build_datasets(out_dir=ds_out, mode="sniper_host")
+            summary["sniper_dataset"] = ds_summary
+            if not args.json_output:
+                print(
+                    f"[OK] Built Sniper SFT dataset ({ds_summary['total_count']} examples, "
+                    f"{ds_summary['chat_digest_ingested']} from daily HUD chat) -> {ds_out}"
+                )
+        except Exception as exc:
+            print(f"[WARN] Could not rebuild Sniper SFT dataset: {exc}", file=sys.stderr)
+
     if args.rebuild_ollama:
         if not rebuild_ollama_profiles(REPO_ROOT):
             exit_code = 1

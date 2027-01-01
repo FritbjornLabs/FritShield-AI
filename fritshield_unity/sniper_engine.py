@@ -157,6 +157,14 @@ SNIPER_OPERATION_SPECS: Dict[str, Dict[str, Any]] = {
         "requires_approval": False,
         "description": "Execute an allowlisted zero-shell BashCraft diagnostic or logical self-healing tool on the remote node.",
     },
+    "craft_command": {
+        "title": "Sniper 3-Class IT & FritShield Command Crafter",
+        "transport": "hive_task",
+        "task_type": "bashcraft_tool",
+        "risk_tier": "read_only",
+        "requires_approval": False,
+        "description": "Provide or run a specialized FritShield, hybrid, or Linux IT sysadmin command (read-only auto-runs; mutating stages 1-click HUD approval).",
+    },
     "abstain": {
         "title": "Sniper Safe Abstention",
         "transport": "none",
@@ -497,6 +505,21 @@ class SniperEngine:
             if tid not in allowed_bc:
                 return None
             clean["tool_id"] = tid
+        elif op == "craft_command":
+            from sentinel_modules.bashcraft import craft_command_proposal
+
+            tid = str(params.get("tool_id") or "").strip()
+            intent_q = str(params.get("intent") or tid or "").strip()
+            crafted = craft_command_proposal(intent_q, target_node="host")
+            if not crafted.get("ok"):
+                return None
+            prop = crafted["proposal"]
+            clean["tool_id"] = prop["tool_id"]
+            clean["command_class"] = prop["command_class"]
+            clean["command_preview"] = prop["command_preview"]
+            clean["mutating"] = bool(prop["mutating"])
+            clean["explanation"] = prop["explanation"]
+            clean["rollback_plan"] = prop["rollback_plan"]
         return {
             "operation": op,
             "params": clean,
@@ -693,7 +716,7 @@ class SniperEngine:
             )
 
         # 12.5 Remote BashCraft diagnostic tool (`bashcraft <tool_id>` or exact node tool ID)
-        from sentinel_modules.bashcraft import list_node_bashcraft_tool_ids
+        from sentinel_modules.bashcraft import craft_command_proposal, list_node_bashcraft_tool_ids
 
         allowed_node_bc = list_node_bashcraft_tool_ids(include_logical=True)
         for bc_tid in allowed_node_bc:
@@ -703,6 +726,37 @@ class SniperEngine:
                     {"tool_id": bc_tid},
                     f"Run allowlisted zero-shell BashCraft tool `{bc_tid}` on `{target_node}` over Hive.",
                     0.97,
+                )
+
+        # 12.7 Specific 3-Class IT / FritShield / Hybrid / Linux command request (before generic probe fallback)
+        _explicit_probe = bool(
+            re.search(r"\b(?:sniper_telemetry_probe|probe|telemetry|vitals|rollback\s+status|update\s+status)\b", low)
+            or low in ("status", "health", "version", "check")
+        )
+        if not _explicit_probe:
+            crafted = craft_command_proposal(instruction, target_node=target_node)
+            if crafted.get("ok") and isinstance(crafted.get("proposal"), dict):
+                prop = crafted["proposal"]
+                ptool = str(prop.get("tool_id") or "")
+                if ptool in allowed_node_bc and target_node not in ("local", "host"):
+                    return (
+                        "bashcraft_tool",
+                        {"tool_id": ptool},
+                        f"Run allowlisted BashCraft `{ptool}` (`{prop.get('command_preview')}`) on `{target_node}`.",
+                        0.95,
+                    )
+                return (
+                    "craft_command",
+                    {
+                        "tool_id": ptool,
+                        "command_class": prop.get("command_class", "linux"),
+                        "command_preview": prop.get("command_preview", ""),
+                        "mutating": bool(prop.get("mutating", True)),
+                        "explanation": prop.get("explanation", ""),
+                        "rollback_plan": prop.get("rollback_plan", ""),
+                    },
+                    f"[{str(prop.get('command_class', 'linux')).upper()}] `{prop.get('command_preview')}` — {prop.get('explanation')}",
+                    0.94,
                 )
 
         # 13. Read-only deep telemetry / health / version / rollback probe
@@ -906,6 +960,70 @@ class SniperEngine:
                 "reply": f"[DRY-RUN] {plan_obj['rationale']}",
                 "output": json.dumps(plan_obj, indent=2),
             }
+
+        # 3-Class IT / FritShield / Linux command execution (auto-run read-only locally; stage 1-click Approval Card if mutating/remote)
+        if op == "craft_command":
+            cmd_prev = str(params.get("command_preview") or "").strip()
+            ptool = str(params.get("tool_id") or "").strip()
+            mutating = bool(params.get("mutating", True))
+            expl = str(params.get("explanation") or plan_obj["rationale"])
+            rb_plan = str(params.get("rollback_plan") or "Review before approving.")
+            if resolved_target in ("local", "host", "*") and not mutating and ptool:
+                outcome = self.executor.request_skill(
+                    "bashcraft_readonly_diag",
+                    {"tool_id": ptool},
+                    requested_by=f"sniper:{user}",
+                    reason=expl,
+                )
+                steps.append({"step": "2. Read-Only Auto-Diagnostic", "status": "done", "detail": cmd_prev})
+                rec = self._record_execution(exec_id=exec_id, plan_obj=plan_obj, status="executed", steps=steps, result=outcome)
+                return {
+                    **plan_obj,
+                    "ok": bool(outcome.get("ok", True)),
+                    "exec_id": exec_id,
+                    "intent": "skill_executed",
+                    "status": "executed",
+                    "execution": outcome,
+                    "execution_record": rec,
+                    "reply": f"Ran `{cmd_prev}`: {expl}",
+                    "output": str(outcome.get("output") or ""),
+                }
+            if resolved_target not in ("local", "host", "*") and self.executor.role == "host":
+                outcome = self.executor.request_skill(
+                    "bashcraft_remote_terminal",
+                    {
+                        "node_id": resolved_target,
+                        "remote_cmd": cmd_prev,
+                        "reason": f"{expl} | Rollback: {rb_plan}",
+                    },
+                    requested_by=f"sniper:{user}",
+                    reason=expl,
+                )
+            else:
+                outcome = self.executor.request_skill(
+                    "bashcraft_exec",
+                    {
+                        "cmd": cmd_prev,
+                        "reason": f"{expl} | Rollback: {rb_plan}",
+                    },
+                    requested_by=f"sniper:{user}",
+                    reason=expl,
+                )
+            if outcome.get("status") == "approval_required":
+                apr = outcome["approval"]
+                steps.append({"step": "2. Operator Approval Card", "status": "pending", "detail": apr["approval_id"]})
+                rec = self._record_execution(exec_id=exec_id, plan_obj=plan_obj, status="approval_required", steps=steps, result={"approval_id": apr["approval_id"]})
+                return {
+                    **plan_obj,
+                    "ok": True,
+                    "exec_id": exec_id,
+                    "intent": "approval_required",
+                    "status": "approval_required",
+                    "approval": apr,
+                    "execution_record": rec,
+                    "reply": f"Prepared `{cmd_prev}` ({params.get('command_class', 'linux')}). {expl} — Rollback: {rb_plan}. Click Approve & Run in the HUD.",
+                    "output": f"[APPROVAL REQUIRED] {apr['approval_id']} -> {apr['command_preview']}",
+                }
 
         # BashCraft SSH fallback for single-node systemd service recovery
         if op == "restart_services" and transport == "bashcraft_ssh_fallback":

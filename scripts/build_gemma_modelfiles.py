@@ -35,7 +35,7 @@ PROFILES = (
 ALLOWED_SNIPER_OPS_DOC = (
     "sniper_telemetry_probe, endpoint_check, hash_lookup, log_triage, attest_integrity, "
     "clam_scan, node_update, node_rollback, reapply_tier, enforce_posture, "
-    "quarantine_node, purge_context, restart_services, bashcraft_tool, abstain"
+    "quarantine_node, purge_context, restart_services, bashcraft_tool, craft_command, abstain"
 )
 
 

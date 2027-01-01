@@ -445,6 +445,16 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             risk="read_only",
             examples=("run doctor check", "/doctor"),
         ),
+        SkillSpec(
+            id="bashcraft_readonly_diag",
+            title="BashCraft 3-Class Read-Only Diagnostic",
+            category="Diagnostics",
+            description="Auto-run a verified read-only (zero-shell, mutating=False) FritShield, Hybrid, or Linux IT diagnostic from the Command Atlas.",
+            role="shared",
+            risk="read_only",
+            params_schema={"tool_id": "Verified read-only tool_id from 3-Class Command Atlas or BASHCRAFT_TOOLS"},
+            examples=("show failed systemd units", "check what is eating space in /var/log", "list block devices with lsblk"),
+        ),
         # --- SHARED MUTATING / PRIVILEGED SKILLS (1-click HUD approval required) ---
         SkillSpec(
             id="clam_scan_path",
@@ -770,8 +780,8 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             id="bashcraft_exec",
             title="BashCraft: Execute Managed CLI Command",
             category="IT Carrier",
-            description="Run an IT support CLI command through the BashCraft carrier with mandatory Host operator approval.",
-            role="host",
+            description="Run an IT support or FritShield CLI command through the BashCraft carrier with mandatory operator approval.",
+            role="shared",
             risk="privileged",
             requires_root=True,
             params_schema={
@@ -954,6 +964,32 @@ class SkillExecutor:
             argv = ["unity-internal", "rollback-status"]
         elif spec.id == "doctor_check":
             argv = ["unity-internal", "doctor-check"]
+        elif spec.id == "bashcraft_readonly_diag":
+            raw_tid = str(params.get("tool_id") or "").strip()
+            if not raw_tid or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", raw_tid):
+                raise SkillSecurityError(f"Invalid read-only diagnostic tool_id: {raw_tid!r}")
+            from sentinel_modules.bashcraft import BASHCRAFT_TOOLS, load_bashcraft_linux_atlas
+            matched_ok = False
+            if raw_tid in BASHCRAFT_TOOLS and BASHCRAFT_TOOLS[raw_tid].get("risk") == "read_only":
+                if self.role == "node" and not BASHCRAFT_TOOLS[raw_tid].get("allowed_on_node", False):
+                    raise SkillSecurityError(f"Diagnostic {raw_tid!r} is Host-only")
+                matched_ok = True
+            else:
+                for item in load_bashcraft_linux_atlas():
+                    if str(item.get("id") or "") == raw_tid:
+                        if bool(item.get("mutating", True)):
+                            raise SkillSecurityError(f"Command {raw_tid!r} is mutating and requires operator approval")
+                        if self.role == "node" and not bool(item.get("allowed_on_node", True)):
+                            raise SkillSecurityError(f"Command {raw_tid!r} is Host-only")
+                        a0 = str((item.get("argv") or [""])[0]).rsplit("/", 1)[-1]
+                        if a0 in ("pkexec", "sudo", "sh", "bash"):
+                            raise SkillSecurityError(f"Command {raw_tid!r} requires privilege approval")
+                        matched_ok = True
+                        break
+            if not matched_ok:
+                raise SkillSecurityError(f"Unknown or non-read-only diagnostic tool_id: {raw_tid!r}")
+            clean["tool_id"] = raw_tid
+            argv = ["unity-atlas-readonly", raw_tid]
         elif spec.id == "sentinel_status":
             argv = ["unity-internal", "sentinel-status"]
         elif spec.id == "sentinel_advice":
@@ -1608,6 +1644,26 @@ class SkillExecutor:
             output = self._run_internal_readonly(argv[1])
             rc = 0
             mode = "unity_internal"
+        elif argv[0] == "unity-atlas-readonly":
+            from sentinel_modules.bashcraft import execute_readonly_atlas_command
+            diag_res = execute_readonly_atlas_command(argv[1], on_node=(self.role == "node"))
+            cmd_line = str(diag_res.get("command_preview") or argv[1])
+            c_cls = str(diag_res.get("command_class") or "linux").upper()
+            expl = str(diag_res.get("explanation") or "")
+            flags_map = diag_res.get("flags_explained") if isinstance(diag_res.get("flags_explained"), dict) else {}
+            flags_txt = " | ".join(f"{k}: {v}" for k, v in flags_map.items()) if flags_map else ""
+            header_lines = [f"$ {cmd_line}", f"[{c_cls} READ-ONLY DIAGNOSTIC] {expl}".strip()]
+            if flags_txt:
+                header_lines.append(f"Flags: {flags_txt}")
+            header_lines.append("-" * 64)
+            if self.sandbox_mode and not diag_res.get("ok"):
+                body_out = f"(sandbox simulated output for `{cmd_line}`)"
+                rc = 0
+            else:
+                body_out = str(diag_res.get("output") or diag_res.get("error") or "(no output)")
+                rc = 0 if diag_res.get("ok") else int(diag_res.get("returncode") or 1)
+            output = "\n".join([*header_lines, body_out])
+            mode = "atlas_readonly"
         elif self.sandbox_mode and spec.risk != "read_only":
             output = self._simulate_sandbox_mutation(spec, argv, params)
             rc = 0

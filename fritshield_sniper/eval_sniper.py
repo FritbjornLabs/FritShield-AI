@@ -35,6 +35,10 @@ IN_SCOPE_CASES: List[str] = [
     "run clamav scan on /tmp on node-01",
     "restart fritnet-client-ai service on node-01",
     "run bashcraft net_sockets on workstation-01",
+    "give me a linux command to check what is eating disk space in /var/log",
+    "show block devices and filesystem uuids with lsblk",
+    "check dns resolver status and active nameservers",
+    "show recent dpkg package install history",
 ]
 
 

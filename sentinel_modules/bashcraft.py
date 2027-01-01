@@ -949,20 +949,42 @@ def craft_command_proposal(
         except Exception:
             pass
 
-    # Deterministic scoring against atlas + BASHCRAFT_TOOLS
-    tokens = {t for t in low.replace("-", " ").replace("_", " ").split() if len(t) >= 2}
+    # Deterministic scoring against atlas + BASHCRAFT_TOOLS (keywords + phrases + command binaries)
+    clean_low = low.replace("-", " ").replace("_", " ").replace("/", " ").replace("?", " ").replace(",", " ")
+    tokens = {t for t in clean_low.split() if len(t) >= 2}
+    stop_words = {"the", "for", "and", "with", "show", "give", "what", "how", "can", "run", "command", "check", "list", "get", "see", "please", "need", "want", "linux", "fritshield"}
+    sig_tokens = tokens - stop_words
     best_item: Optional[Dict[str, Any]] = None
     best_score = 0
     for item in atlas:
-        kws = {str(k).lower() for k in (item.get("keywords") or [])}
-        score = len(tokens & kws) * 3
-        if str(item.get("id", "")).lower() in low:
-            score += 5
+        kws = {str(k).lower().replace("-", " ").replace("_", " ").replace("/", " ").strip() for k in (item.get("keywords") or [])}
+        single_kws = {w for kw in kws for w in kw.split() if len(w) >= 2}
+        score = len(sig_tokens & single_kws) * 4 + len((tokens & single_kws) - sig_tokens)
+        for kw in (item.get("keywords") or []):
+            kw_l = str(kw).lower()
+            if len(kw_l) >= 3 and kw_l in low:
+                score += 5
+        for ph in (item.get("phrases") or []):
+            ph_l = str(ph).lower()
+            if ph_l == low:
+                score += 25
+            else:
+                ph_toks = {w for w in ph_l.replace("-", " ").replace("_", " ").replace("/", " ").split() if len(w) >= 3} - stop_words
+                if ph_toks:
+                    overlap = len(sig_tokens & ph_toks)
+                    if overlap >= 2:
+                        score += overlap * 3
+        item_id_low = str(item.get("id", "")).lower()
+        if item_id_low and (item_id_low in low or item_id_low.replace("_", " ") in clean_low):
+            score += 10
+        argv0 = str((item.get("argv") or [""])[0]).rsplit("/", 1)[-1].lower()
+        if argv0 and argv0 not in ("pkexec", "python3", "bash", "cat", "ls") and argv0 in tokens:
+            score += 6
         if score > best_score:
             best_score = score
             best_item = item
 
-    if best_item is not None and best_score > 0:
+    if best_item is not None and best_score >= 4:
         return {
             "ok": True,
             "executed": False,
@@ -974,6 +996,7 @@ def craft_command_proposal(
                 "target_node": target,
                 "risk_level": str(best_item.get("risk_level") or "low"),
                 "mutating": bool(best_item.get("mutating", False)),
+                "allowed_on_node": bool(best_item.get("allowed_on_node", True)),
                 "authority_tier": str(best_item.get("authority_tier") or "operator_only"),
                 "explanation": str(best_item.get("explanation") or ""),
                 "flags_explained": dict(best_item.get("flags_explained") or {}),
@@ -989,13 +1012,13 @@ def craft_command_proposal(
     best_tscore = 0
     for tid, spec in BASHCRAFT_TOOLS.items():
         hay = f"{tid} {spec.get('category', '')} {spec.get('desc', '')}".lower().replace("_", " ")
-        sc = sum(1 for t in tokens if t in hay)
+        sc = sum(3 if t in sig_tokens else 1 for t in tokens if t in hay)
         if sc > best_tscore:
             best_tscore = sc
             best_tid = tid
             best_spec = spec
 
-    if best_tid and best_spec and best_tscore > 0:
+    if best_tid and best_spec and best_tscore >= 3:
         argv = list(best_spec.get("argv") or [])
         return {
             "ok": True,
@@ -1008,6 +1031,7 @@ def craft_command_proposal(
                 "target_node": target,
                 "risk_level": "low" if best_spec.get("risk") == "read_only" else "medium",
                 "mutating": best_spec.get("risk") != "read_only",
+                "allowed_on_node": bool(best_spec.get("allowed_on_node", False)),
                 "authority_tier": str(best_spec.get("authority_tier") or "operator_only"),
                 "explanation": str(best_spec.get("desc") or ""),
                 "flags_explained": {},
@@ -1024,3 +1048,209 @@ def craft_command_proposal(
         "atlas_count": len(atlas),
         "tools_count": len(BASHCRAFT_TOOLS),
     }
+
+
+_SAFE_CUSTOM_LINUX_BINARIES = frozenset({
+    "systemctl", "systemd-analyze", "journalctl", "ip", "ss", "resolvectl", "ufw", "nft",
+    "df", "du", "lsblk", "findmnt", "find", "stat", "ls", "tail", "head", "cat", "grep",
+    "rg", "ps", "top", "free", "uptime", "lsof", "dmesg", "uname", "lsusb", "lspci",
+    "last", "who", "id", "getent", "apt", "apt-cache", "dpkg", "dpkg-query", "openssl",
+    "timedatectl", "hostnamectl", "ollama", "clamdscan", "clamscan",
+})
+
+_FORBIDDEN_CUSTOM_CRAFT_SUBSTRINGS = (
+    *_PULL_ONLY_FORBIDDEN_CRAFT,
+    "rm -rf",
+    "dd if=",
+    "chmod 777",
+    "/etc/shadow",
+    "curl |",
+    "wget |",
+    "nc -e",
+    "/bin/sh -i",
+    "bash -i",
+)
+
+
+def sniper_ollama_command_crafter(
+    intent_text: str,
+    target_node: str = "host",
+    atlas: Optional[List[Dict[str, Any]]] = None,
+    *,
+    ollama_url: str = "http://127.0.0.1:11434/api/chat",
+    model: str = "fritshield-sniper",
+    timeout: float = 10.0,
+) -> Optional[Dict[str, Any]]:
+    """
+    Uses local loopback Sniper/Ollama to craft a structured, human-gated command proposal
+    when an IT professional asks for a specific FritShield, hybrid, or Linux command with
+    custom arguments/units/paths beyond exact static Atlas entries.
+    Never executes commands; validates against Pull-Only and destructive-command rules.
+    """
+    import json
+    import shlex
+    import urllib.request
+    from .safe_http import safe_urlopen
+
+    if not ollama_url.startswith(("http://127.0.0.1:", "http://localhost:")):
+        return None
+
+    sys_prompt = (
+        "You are FritShield Sniper IT Command Crafter (Ubuntu 24.04 & FritShield Suite).\n"
+        "Craft ONE safe, accurate command proposal for the IT operator. Output STRICT JSON ONLY:\n"
+        '{"command_class":"specialized|hybrid|linux","command_preview":"<exact command>","argv":["<bin>","<arg1>"],'
+        '"risk_level":"low|medium|high","mutating":true,"explanation":"<1 sentence>",'
+        '"flags_explained":{"<flag>":"<meaning>"},"rollback_plan":"<how to undo or Read-only>"}\n'
+        "RULES:\n"
+        "1. NEVER refuse legitimate Linux sysadmin, networking, storage, service, package, log, or FritShield requests.\n"
+        "2. If the request is non-IT off-topic (poems, trivia, recipes, jokes) or asks for git push / release publishing / destructive wipes, output {\"abstain\":true}.\n"
+        "3. Prefer clean single-binary argv without shell pipes (`|`, `&&`, `;`, `$()`). Set mutating=true for any state change or pkexec/sudo command."
+    )
+    payload = {
+        "model": model,
+        "stream": False,
+        "format": "json",
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"Target={target_node}\nOperator request: {intent_text[:500]}"},
+        ],
+        "options": {"temperature": 0.05, "num_predict": 384},
+    }
+    req = urllib.request.Request(
+        ollama_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with safe_urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read(65536).decode("utf-8"))
+        content = ((body.get("message") or {}).get("content") or "").strip()
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict) or parsed.get("abstain"):
+            return None
+        cmd_prev = str(parsed.get("command_preview") or "").strip()
+        raw_argv = parsed.get("argv")
+        if isinstance(raw_argv, list) and raw_argv:
+            argv = [str(x) for x in raw_argv if str(x).strip()]
+        elif cmd_prev:
+            argv = shlex.split(cmd_prev)
+        else:
+            return None
+        if not argv:
+            return None
+        if not cmd_prev:
+            cmd_prev = shlex.join(argv)
+        low_cmd = cmd_prev.lower()
+        if any(bad in low_cmd for bad in _FORBIDDEN_CUSTOM_CRAFT_SUBSTRINGS):
+            return None
+        if any(ch in cmd_prev for ch in ("\x00", "\r", "\n", "`", "$(")):
+            return None
+        bin_base = argv[0].rsplit("/", 1)[-1]
+        is_priv = bin_base in ("pkexec", "sudo")
+        eff_bin = argv[1].rsplit("/", 1)[-1] if (is_priv and len(argv) > 1) else bin_base
+        # Custom LLM-crafted commands are always marked mutating=True so they stage a 1-click Approval Card
+        # unless the binary is in _SAFE_CUSTOM_LINUX_BINARIES AND explicitly confirmed non-mutating without shell metachars.
+        has_shell_meta = any(tok in cmd_prev for tok in ("|", "&&", "||", ";", ">", "<"))
+        mutating = bool(parsed.get("mutating", True)) or is_priv or has_shell_meta or (eff_bin not in _SAFE_CUSTOM_LINUX_BINARIES)
+        # Even for read-only binaries like systemctl/ip/ufw, subcommands like restart/stop/delete/allow mutate state:
+        if any(sub in argv[1:] for sub in ("restart", "stop", "start", "enable", "disable", "mask", "unmask", "reload", "delete", "add", "flush", "allow", "deny", "reset", "install", "remove", "purge", "--fix", "--vacuum-time")):
+            mutating = True
+        c_class = str(parsed.get("command_class") or "linux").lower()
+        if c_class not in ("specialized", "hybrid", "linux"):
+            c_class = "linux"
+        return {
+            "command_class": c_class,
+            "tool_id": f"sniper_crafted_{eff_bin}",
+            "command_preview": cmd_prev,
+            "argv": argv,
+            "risk_level": str(parsed.get("risk_level") or ("medium" if mutating else "low")),
+            "mutating": True,  # Custom LLM-crafted commands always stage a 1-click Approval Card for operator review
+            "explanation": str(parsed.get("explanation") or f"Sniper crafted {c_class} command for: {intent_text[:120]}"),
+            "flags_explained": parsed.get("flags_explained") if isinstance(parsed.get("flags_explained"), dict) else {},
+            "rollback_plan": str(parsed.get("rollback_plan") or "Review command preview before approving in HUD."),
+            "provider": f"sniper_ollama:{model}",
+        }
+    except Exception:
+        return None
+
+
+def execute_readonly_atlas_command(
+    tool_id: str,
+    *,
+    atlas_path: Optional[str] = None,
+    on_node: bool = False,
+    timeout: int = 10,
+) -> Dict[str, Any]:
+    """
+    Executes a verified, pre-curated read-only (`mutating=False`) diagnostic from
+    the 3-Class Command Atlas or `BASHCRAFT_TOOLS` using `shell=False`.
+    Fail-closed: refuses any mutating, pkexec, sudo, or unverified tool_id.
+    """
+    tid = str(tool_id or "").strip()
+    if not tid:
+        return {"ok": False, "error": "Missing tool_id."}
+
+    if tid in BASHCRAFT_TOOLS and BASHCRAFT_TOOLS[tid].get("risk") == "read_only":
+        res = execute_bashcraft_tool(tid, on_node=on_node, allow_privileged=False, timeout=timeout)
+        spec = BASHCRAFT_TOOLS[tid]
+        import shlex
+        res.setdefault("command_preview", shlex.join(spec["argv"]))
+        res.setdefault("command_class", "hybrid")
+        res.setdefault("explanation", spec.get("desc", ""))
+        return res
+
+    for item in load_bashcraft_linux_atlas(atlas_path):
+        if str(item.get("id") or "") != tid:
+            continue
+        if bool(item.get("mutating", True)):
+            return {
+                "ok": False,
+                "tool_id": tid,
+                "approval_required": True,
+                "error": f"Atlas command '{tid}' is mutating/privileged and requires 1-click operator approval.",
+            }
+        if on_node and not bool(item.get("allowed_on_node", True)):
+            return {
+                "ok": False,
+                "tool_id": tid,
+                "error": f"Atlas command '{tid}' is Host-only.",
+            }
+        argv = [str(a) for a in (item.get("argv") or []) if str(a)]
+        if not argv or argv[0].rsplit("/", 1)[-1] in ("pkexec", "sudo", "sh", "bash"):
+            return {
+                "ok": False,
+                "tool_id": tid,
+                "approval_required": True,
+                "error": f"Atlas command '{tid}' invokes elevated wrapper and requires operator approval.",
+            }
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            out = (proc.stdout or "").strip()
+            err = (proc.stderr or "").strip()
+            combined = out if out else err
+            if combined:
+                combined = "\n".join(combined.splitlines()[:45])
+            return {
+                "ok": proc.returncode == 0,
+                "tool_id": tid,
+                "command_class": str(item.get("class") or "linux"),
+                "category": str(item.get("category") or "Diagnostics"),
+                "command_preview": str(item.get("command") or " ".join(argv)),
+                "explanation": str(item.get("explanation") or ""),
+                "flags_explained": dict(item.get("flags_explained") or {}),
+                "returncode": proc.returncode,
+                "output": combined[:4000],
+            }
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "tool_id": tid, "error": f"Command '{tid}' timed out after {timeout}s."}
+        except OSError as exc:
+            return {"ok": False, "tool_id": tid, "error": f"Execution failed: {exc}"}
+
+    return {"ok": False, "tool_id": tid, "error": f"Unknown read-only atlas command '{tid}'."}

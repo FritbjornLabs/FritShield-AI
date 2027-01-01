@@ -554,7 +554,7 @@ class TestUnityMonorepo(unittest.TestCase):
         src_checkout = fake_home / "fritshield-unity"
         src_checkout.mkdir(parents=True)
         subprocess.run(["git", "init", "-b", "main", str(src_checkout)], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(src_checkout), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(src_checkout), "config", "user.email", "fritbjorn@fritbjornlabs.com"], check=True)
         subprocess.run(["git", "-C", str(src_checkout), "config", "user.name", "Test"], check=True)
         (src_checkout / "README.md").write_text("tracked\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(src_checkout), "add", "README.md"], check=True)
