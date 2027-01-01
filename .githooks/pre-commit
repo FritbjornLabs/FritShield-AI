@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Delegates to the global privacy/secret pre-commit guard, which a repo-local
+# core.hooksPath would otherwise shadow. (Scanning happens at pre-push.)
+GLOBAL_HOOK="${HOME}/.config/git/hooks/pre-commit"
+[[ -x "$GLOBAL_HOOK" ]] && exec "$GLOBAL_HOOK" "$@"
+exit 0

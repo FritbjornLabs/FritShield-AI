@@ -134,7 +134,8 @@ def _copy_tree(src: Path, dst: Path) -> None:
         src,
         dst,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".env", "*.key", "*.pem",
-                                       "pre_deploy_sec_scan.sh", ".semgrep.yml", "bandit.yaml"),
+                                       "pre_deploy_sec_scan.sh", ".semgrep.yml", "bandit.yaml",
+                                       "install-githooks.sh", ".githooks"),
     )
 
 
