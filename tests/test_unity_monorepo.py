@@ -956,6 +956,164 @@ class TestUnityMonorepo(unittest.TestCase):
         self.assertNotIn("{'pair_code'", parsed_out["pair_url"])
         self.assertIn("ssh_user=alice", parsed_out["pair_url"])
 
+    def test_ai_guide_training_sticky_coach_and_genui_manifestation(self) -> None:
+        from fritshield_unity.guide_engine import (
+            get_guide_section,
+            is_user_guide_help_request,
+            load_user_guide_index,
+            lookup_guide_term,
+            recommend_section_for_state,
+        )
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. Guide index parsing & term lookup directly from UNITY_HUD_USERS_GUIDE.md
+        idx = load_user_guide_index()
+        self.assertEqual(len(idx["sections"]), 10)
+        self.assertGreaterEqual(len(idx["terms"]), 40)
+        self.assertEqual(lookup_guide_term("what does LKG mean?")["term"], "LKG")
+        self.assertEqual(lookup_guide_term("explain PKEXEC")["term"], "PKEXEC")
+        self.assertEqual(lookup_guide_term("what does the gear icon mean?")["term"], "⚙")
+
+        # Must not hijack Linux IT commands
+        self.assertTrue(is_user_guide_help_request("what does LKG mean?"))
+        self.assertTrue(is_user_guide_help_request("I'm lost, help me"))
+        self.assertFalse(is_user_guide_help_request("how do I check what is eating space in /var/log"))
+        self.assertFalse(is_user_guide_help_request("restart auditd.service"))
+
+        # Role isolation: Host-only presets/CLI never leak into Node guide actions
+        node_fleet_sec = get_guide_section("fleet_ops", role="node")
+        self.assertIsNotNone(node_fleet_sec)
+        for act in node_fleet_sec["try_actions"]:
+            self.assertNotIn(act.get("preset"), ("bashcraft_ops", "mobileman_reach", "fleet_updates_rollback", "sniper_ops"))
+
+        # 2. AI Router proactive help, slash /guide, guardrail coaching & non-hijack
+        rt = UnityRuntime(role="host", state_dir=self.root / "unity_guide_coach", sandbox_mode=True)
+        try:
+            res_lkg = rt.ai_router.handle_request("what does LKG mean?", current_blueprint=rt.active_blueprint)
+            self.assertTrue(res_lkg["ok"])
+            self.assertEqual(res_lkg["intent"], "guide_help")
+            self.assertIn("Last-Known-Good", res_lkg["reply"])
+            act_types = {(a.get("type"), a.get("mode")) for a in (res_lkg.get("suggested_actions") or [])}
+            self.assertIn(("guide", "drawer"), act_types)
+            self.assertIn(("guide", "pin"), act_types)
+
+            res_pin = rt.ai_router.handle_request("how do I use GenUI? pin the guide in my workspace", current_blueprint=rt.active_blueprint)
+            self.assertTrue(res_pin["ok"])
+            self.assertIn("blueprint", res_pin)
+            self.assertEqual(res_pin["blueprint"]["widgets"][0]["type"], "composed")
+            self.assertTrue(res_pin["blueprint"]["widgets"][0]["title"].startswith("Interactive User Guide:"))
+
+            res_slash = rt.ai_router.handle_request("/guide symbols")
+            self.assertTrue(res_slash["ok"])
+            self.assertEqual(res_slash["intent"], "guide_help")
+
+            # Guardrail block proactively offers Guardrails User Guide
+            res_blk = rt.ai_router.handle_request("git push origin main")
+            self.assertFalse(res_blk["ok"])
+            self.assertEqual(res_blk["intent"], "blocked")
+            self.assertTrue(any(a.get("type") == "guide" and a.get("section") == "guardrails_faq" for a in (res_blk.get("suggested_actions") or [])))
+
+            # Linux IT command is NOT hijacked by guide help
+            res_it = rt.ai_router.handle_request("how do I check what is eating space in /var/log")
+            self.assertNotEqual(res_it["intent"], "guide_help")
+
+            # 3. CLI `guide <sec>`, `guide pin <sec>`, `ask`, and autocomplete
+            cli_pin = rt.cli_engine.execute("guide pin symbols")
+            self.assertTrue(cli_pin["ok"])
+            self.assertEqual(cli_pin["intent"], "genui")
+            self.assertTrue(rt.active_blueprint["widgets"][0]["title"].startswith("Interactive User Guide:"))
+            self.assertIn("Symbols", rt.active_blueprint["widgets"][0]["title"])
+
+            cli_ask = rt.cli_engine.execute("ask what does BRIDGE mean?")
+            self.assertTrue(cli_ask["ok"])
+            self.assertIn("snapshot.json", cli_ask["reply"])
+            self.assertTrue(any(a.get("type") == "guide" for a in (cli_ask.get("suggested_actions") or [])))
+
+            comp_pin = rt.cli_engine.complete("guide pin ")
+            self.assertIn("genui", {s["value"] for s in comp_pin["suggestions"]})
+
+            # 4. Contextual recommendation adapts to state (approvals, presets, comms)
+            st_base = rt.get_state()
+            self.assertIn("guide_context", st_base)
+            rec_comms = recommend_section_for_state(st_base, page="comms")
+            self.assertIn("Fleet Chat", rec_comms["hint"])
+            rec_apr = recommend_section_for_state({**st_base, "approvals": [{"approval_id": "apr-1"}]})
+            self.assertEqual(rec_apr["section_id"], "guardrails_faq")
+            self.assertEqual(rec_apr["tone"], "gold")
+
+            # 5. Loopback HTTP endpoints (/api/v1/guide/sections, /section, /search, /manifest) enforce auth
+            srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                hdr_auth = {"Host": f"127.0.0.1:{port}", "X-Unity-Token": rt.token}
+
+                # Unauthenticated rejected with 401
+                c0 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c0.request("GET", "/api/v1/guide/sections", headers={"Host": f"127.0.0.1:{port}"})
+                r0 = c0.getresponse()
+                r0.read()
+                self.assertEqual(r0.status, 401)
+                c0.close()
+
+                # Authenticated sections + search + manifest
+                c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c1.request("GET", "/api/v1/guide/sections", headers=hdr_auth)
+                r1 = c1.getresponse()
+                d1 = json.loads(r1.read().decode("utf-8"))
+                self.assertEqual(r1.status, 200)
+                self.assertTrue(d1["ok"])
+                self.assertEqual(len(d1["sections"]), 10)
+                c1.close()
+
+                c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c2.request("GET", "/api/v1/guide/search?q=LKG", headers=hdr_auth)
+                r2 = c2.getresponse()
+                d2 = json.loads(r2.read().decode("utf-8"))
+                self.assertEqual(r2.status, 200)
+                self.assertEqual(d2["term_match"]["term"], "LKG")
+                c2.close()
+
+                c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c3.request(
+                    "POST",
+                    "/api/v1/guide/manifest",
+                    body=json.dumps({"section_id": "ai_sniper", "mode": "pin"}),
+                    headers={**hdr_auth, "Content-Type": "application/json"},
+                )
+                r3 = c3.getresponse()
+                d3 = json.loads(r3.read().decode("utf-8"))
+                self.assertEqual(r3.status, 200)
+                self.assertTrue(d3["ok"])
+                self.assertEqual(d3["section_id"], "ai_sniper")
+                self.assertTrue(d3["blueprint"]["widgets"][0]["title"].startswith("Interactive User Guide:"))
+                # Re-pinning replaces the guide panel cleanly without duplicating it
+                guide_panels = [w for w in d3["blueprint"]["widgets"] if str(w.get("title", "")).startswith("Interactive User Guide:")]
+                self.assertEqual(len(guide_panels), 1)
+                c3.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 6. Sticky Coach UI elements present in static assets & Knowledgebank/Modelfiles updated
+            html = (repo_root / "fritshield_unity" / "static" / "index.html").read_text(encoding="utf-8")
+            js = (repo_root / "fritshield_unity" / "static" / "app.js").read_text(encoding="utf-8")
+            css = (repo_root / "fritshield_unity" / "static" / "styles.css").read_text(encoding="utf-8")
+            for dom_id in ("sticky-guide-dock", "btn-sticky-guide-coach", "btn-sticky-guide-pin", "guide-coach-drawer", "coach-ask-form"):
+                self.assertIn(dom_id, html)
+            self.assertIn('act.type === "guide"', js)
+            self.assertIn("/api/v1/guide/manifest", js)
+            self.assertIn(".sticky-guide-dock", css)
+
+            sniper_mf = (repo_root / "ollama" / "Modelfile.fritshield-sniper").read_text(encoding="utf-8")
+            gemma_mf = (repo_root / "ollama" / "Modelfile.gemma4-fast").read_text(encoding="utf-8")
+            self.assertIn("UNITY_HUD_USERS_GUIDE.md", sniper_mf)
+            self.assertIn("UNITY_HUD_USERS_GUIDE.md", gemma_mf)
+        finally:
+            rt.telemetry.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

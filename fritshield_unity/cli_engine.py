@@ -411,7 +411,7 @@ ADMIN_RUNBOOKS: Dict[str, Dict[str, Any]] = {
 
 COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "help": {"category": "Knowledge", "synopsis": "help [command]", "desc": "Show CLI command reference or detailed help for a command."},
-    "guide": {"category": "Knowledge", "synopsis": "guide", "desc": "Show HUD symbols, color badges, acronyms, and GenUI quick-start decoder."},
+    "guide": {"category": "Knowledge", "synopsis": "guide [section|pin <section>|<search>]", "desc": "Open HUD symbols/acronyms decoder, inspect a User Guide section, or pin it into the GenUI grid."},
     "man": {"category": "Knowledge", "synopsis": "man <command|skill_id|topic>", "desc": "Open full program manual page for any command, skill, or architecture topic."},
     "explain": {"category": "Knowledge", "synopsis": "explain <topic>", "desc": "Deep architectural explanation of a FritShield Unity subsystem."},
     "ask": {"category": "Knowledge", "synopsis": "ask <question>", "desc": "Ask the CLI a question about FritShield Unity or live system state."},
@@ -1116,7 +1116,70 @@ class UnityCLIEngine:
             }
 
         if cmd in ("guide", "glossary", "legend"):
-            return self._render_man_page("guide")
+            from .guide_engine import (
+                SECTION_ID_ORDER,
+                build_guide_ai_response,
+                get_guide_section,
+                list_guide_sections,
+                manifest_guide_into_blueprint,
+            )
+
+            allowed_ids = {s["id"] for s in self.rt.executor.list_skills()}
+            if not args:
+                base = self._render_man_page("guide")
+                secs = list_guide_sections(role=role, allowed_skill_ids=allowed_ids)
+                sec_lines = ["", "FULL USER'S GUIDE SECTIONS (`guide <id>` or `guide pin <id>`):"] + [
+                    f"  {s['number']:2d}. {s['id']:15} - {s['short_title']}" for s in secs
+                ]
+                base["output"] = str(base.get("output") or "") + "\n" + "\n".join(sec_lines)
+                base["suggested_commands"] = ["guide genui", "guide acronyms", "guide pin visual_tour", "topics"]
+                base["suggested_actions"] = [
+                    {"type": "guide", "label": "Open Guide Coach Drawer", "tone": "cyan", "section": "visual_tour", "mode": "drawer"},
+                    {"type": "guide", "label": "Manifest in GenUI Grid", "tone": "emerald", "section": "visual_tour", "mode": "pin"},
+                    {"type": "guide", "label": "Symbols & Colors", "tone": "gold", "section": "symbols", "mode": "drawer"},
+                    {"type": "guide", "label": "Acronyms (A-Z)", "tone": "primary", "section": "acronyms", "mode": "drawer"},
+                ]
+                return base
+
+            sub = args[0].lower()
+            if sub in ("pin", "manifest", "dock"):
+                sec_arg = args[1] if len(args) >= 2 else "visual_tour"
+                sec = get_guide_section(sec_arg, role=role, allowed_skill_ids=allowed_ids)
+                if sec is None:
+                    return {
+                        "ok": False,
+                        "reply": f"Unknown User's Guide section '{sec_arg}'.",
+                        "output": f"Available sections: {', '.join(SECTION_ID_ORDER)}",
+                    }
+                bp = manifest_guide_into_blueprint(
+                    self.rt.active_blueprint,
+                    sec["id"],
+                    role=role,
+                    allowed_skill_ids=allowed_ids,
+                    mode="pin",
+                )
+                applied = self.rt.apply_blueprint(bp, source=f"cli_guide_pin:{sec['id']}")
+                return {
+                    "ok": True,
+                    "intent": "genui",
+                    "reply": f"Manifested User's Guide section '{sec['short_title']}' into your active GenUI workspace.",
+                    "output": f"Pinned Section {sec['number']} ({sec['title']}) to top of '{applied['name']}'. Click × or `ui undo` to dismiss.",
+                    "blueprint": applied,
+                    "suggested_actions": [
+                        {"type": "guide", "label": f"Open Coach: {sec['short_title']}", "tone": "cyan", "section": sec["id"], "mode": "drawer"},
+                    ],
+                }
+
+            query_str = " ".join(args[1:] if sub == "search" and len(args) >= 2 else args).strip()
+            g_res = build_guide_ai_response(query_str, role=role, allowed_skill_ids=allowed_ids, provider="unity_cli_guide")
+            return {
+                "ok": True,
+                "intent": "guide_help",
+                "reply": g_res["reply"],
+                "output": g_res.get("output") or "",
+                "suggested_commands": [f"guide pin {g_res.get('guide_section', 'visual_tour')}", "guide", "topics"],
+                "suggested_actions": g_res.get("suggested_actions") or [],
+            }
 
         if cmd in ("man", "explain"):
             if not args:
@@ -1893,17 +1956,19 @@ class UnityCLIEngine:
 
         # Fallback: try natural-language routing via AI Router so admins can type anything in CLI too!
         ai_res = self.rt.ai_router.handle_request(raw_line, current_blueprint=self.rt.active_blueprint)
-        if ai_res.get("intent") == "genui" and ai_res.get("blueprint"):
+        if ai_res.get("blueprint") and ai_res.get("intent") in ("genui", "guide_help"):
             self.rt.apply_blueprint(ai_res["blueprint"], source="cli_ai_fallback")
         out = ""
         if isinstance(ai_res.get("execution"), dict):
             out = str(ai_res["execution"].get("output") or "")
+        elif ai_res.get("output"):
+            out = str(ai_res.get("output") or "")
         elif ai_res.get("approval"):
             apr = ai_res["approval"]
             out = f"[APPROVAL REQUIRED] {apr['approval_id']} -> {apr['command_preview']}\nType `approve {apr['approval_id']}` to execute."
         elif ai_res.get("fleet_result"):
             out = json.dumps(ai_res["fleet_result"], indent=2)
-        return {
+        fb_res: Dict[str, Any] = {
             "ok": bool(ai_res.get("ok", True)),
             "provider": ai_res.get("provider", "unity_cli"),
             "intent": ai_res.get("intent", "chat"),
@@ -1912,6 +1977,9 @@ class UnityCLIEngine:
             "approval": ai_res.get("approval"),
             "blueprint": ai_res.get("blueprint"),
         }
+        if isinstance(ai_res.get("suggested_actions"), list) and ai_res["suggested_actions"]:
+            fb_res["suggested_actions"] = list(ai_res["suggested_actions"])[:6]
+        return fb_res
 
     def _handle_ui_command(self, args: List[str], *, raw_line: str) -> Dict[str, Any]:
         role = self.rt.executor.role
@@ -2198,6 +2266,21 @@ class UnityCLIEngine:
                 "suggested_commands": t["commands"],
             }
 
+        # Consult the live User's Guide for symbol/acronym definitions or HUD training questions
+        from .guide_engine import build_guide_ai_response, is_user_guide_help_request, lookup_guide_term
+
+        if lookup_guide_term(question) is not None or is_user_guide_help_request(question):
+            allowed_ids = {s["id"] for s in st["skills"]}
+            g_ans = build_guide_ai_response(question, role=role, allowed_skill_ids=allowed_ids, provider="unity_cli_guide")
+            return {
+                "ok": True,
+                "intent": "guide_help",
+                "reply": g_ans["reply"],
+                "output": g_ans.get("output") or "",
+                "suggested_commands": [f"guide pin {g_ans.get('guide_section', 'visual_tour')}", "guide"],
+                "suggested_actions": g_ans.get("suggested_actions") or [],
+            }
+
         # Match best knowledge topic by keyword overlap
         best_tid = None
         best_score = 0
@@ -2273,6 +2356,20 @@ class UnityCLIEngine:
             "audit": [("verify", "Verify SHA-256 hash chain"), ("tail", "Show latest ledger entries"), ("search", "Search audit ledger")],
             "pipeline": [("status", "Pipeline progress"), ("next", "Run next setup stage"), ("run-all", "Run all remaining stages"), ("reset", "Reset sandbox pipeline")],
             "ui": [("status", "Show active workspace"), ("presets", "List built-in presets"), ("preset", "Switch to preset"), ("build", "Synthesize custom GenUI workspace"), ("refine", "Modify current layout"), ("undo", "Undo layout"), ("redo", "Redo layout"), ("save", "Save custom workspace"), ("load", "Load saved workspace"), ("saved", "List saved workspaces"), ("export", "Export Blueprint JSON")],
+            "guide": [
+                ("pin", "Manifest a User Guide section right into the live GenUI grid"),
+                ("search", "Search across sections, symbols, and acronyms in the User Guide"),
+                ("mental_model", "Section 1: What the Unity HUD Is (Mental Model & Editions)"),
+                ("launch_auth", "Section 2: Launching, Session Auth & Access"),
+                ("visual_tour", "Section 3: Visual Tour of Every Bar, Button & 9 Presets"),
+                ("genui", "Section 4: Mastering Adaptive GenUI v2"),
+                ("cli_console", "Section 5: Program-Aware CLI Dropdown Console"),
+                ("ai_sniper", "Section 6: 6 AI Engines, Sniper & 3-Class IT Atlas"),
+                ("fleet_ops", "Section 7: Fleet, C2, Rollback, BashCraft & MobileMan"),
+                ("symbols", "Section 8: Symbols, Colors & Keyboard Shortcuts"),
+                ("acronyms", "Section 9: Complete Acronym & Glossary Reference (A-Z)"),
+                ("guardrails_faq", "Section 10: Safety Guardrails, Approvals & FAQ"),
+            ],
             "role": [("host", "Switch sandbox to Host Edition"), ("node", "Switch sandbox to Node Edition")],
         }
 
@@ -2314,7 +2411,14 @@ class UnityCLIEngine:
         else:
             sub = parts[1].lower()
             nodes = [n["node_id"] for n in self.rt.hive_bus.get_fleet_snapshot().get("nodes", [])]
-            if cmd == "service" and sub == "restart":
+            if cmd == "guide" and sub in ("pin", "manifest", "dock") and arg_idx == 1:
+                from .guide_engine import SECTION_META
+
+                for num in sorted(SECTION_META):
+                    meta = SECTION_META[num]
+                    if meta["id"].startswith(cur_low):
+                        add(meta["id"], f"Pin Section {num}: {meta['short_title']}", "guide")
+            elif cmd == "service" and sub == "restart":
                 svcs = ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE
                 for u in svcs:
                     if u.startswith(cur_low):

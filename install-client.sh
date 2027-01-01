@@ -175,6 +175,10 @@ if [ -d /opt/sentinel-healer/knowledgebank ]; then
     find /opt/sentinel-healer/knowledgebank -type d -exec chmod 755 {} +
     find /opt/sentinel-healer/knowledgebank -type f -exec chmod 644 {} +
 fi
+if [ -f "${SCRIPT_DIR}/docs/UNITY_HUD_USERS_GUIDE.md" ]; then
+    mkdir -p /opt/sentinel-healer/docs
+    install -m 644 -o root -g root "${SCRIPT_DIR}/docs/UNITY_HUD_USERS_GUIDE.md" /opt/sentinel-healer/docs/UNITY_HUD_USERS_GUIDE.md
+fi
 
 # Deploy lightweight workstation auditd watch rules and ensure auditd.service is active
 if [ -d /etc/audit/rules.d ]; then

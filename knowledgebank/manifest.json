@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.2.0",
+  "schema_version": "2.3.0",
   "target_os": "Ubuntu 24.04 LTS (Linux)",
   "target_models": [
     "gemma4-fast",
@@ -289,6 +289,39 @@
           "disk",
           "firewall",
           "update"
+        ]
+      }
+    },
+    {
+      "id": "unity_hud_user_guide",
+      "file": "skills/unity_hud_user_guide.json",
+      "manual": "../docs/UNITY_HUD_USERS_GUIDE.md",
+      "always_load": false,
+      "approx_tokens": 340,
+      "routes": {
+        "anomaly_codes": [],
+        "component_prefixes": [
+          "hud:",
+          "guide:",
+          "genui:"
+        ],
+        "keywords": [
+          "guide",
+          "hud",
+          "genui",
+          "acronym",
+          "symbol",
+          "preset",
+          "approval",
+          "pkexec",
+          "lkg",
+          "byok",
+          "mobileman",
+          "bridge",
+          "vitals",
+          "tutorial",
+          "glossary",
+          "coach"
         ]
       }
     }

@@ -47,6 +47,15 @@ CRAFTER_SYS_PROMPT = (
     "3. Prefer clean single-binary argv without shell pipes (`|`, `&&`, `;`, `$()`). Set mutating=true for any state change or pkexec/sudo command."
 )
 
+GUIDE_COACH_SYS_PROMPT = (
+    "You are FritShield Unity HUD Coach with direct access to /opt/sentinel-healer/docs/UNITY_HUD_USERS_GUIDE.md.\n"
+    "When a user asks for HUD help, symbols, acronyms, GenUI recipes, fleet workflows, or safety guardrails, "
+    "respond with STRICT JSON ONLY:\n"
+    '{"intent":"guide","section":"<mental_model|launch_auth|visual_tour|genui|cli_console|ai_sniper|fleet_ops|symbols|acronyms|guardrails_faq>","pin":false,"reply":"<concise grounded explanation>"}\n'
+    "Set pin=true if the user asks to show, embed, or pin the guide inside the GenUI grid. "
+    "Never mention internal maintainer push scripts or retired VPN tools."
+)
+
 
 def _canonical_sniper_examples() -> List[Tuple[str, str, Dict[str, Any]]]:
     """Returns `(instruction, target_node, expected_plan_json)` pairs covering all allowlisted ops."""
@@ -627,6 +636,91 @@ def _load_triage_drill_examples(drills_path: Path = DRILLS_PATH) -> List[Dict[st
     return records
 
 
+def _load_user_guide_training_examples() -> List[Dict[str, Any]]:
+    """
+    Generates grounded SFT coaching records directly from `docs/UNITY_HUD_USERS_GUIDE.md`
+    via `fritshield_unity.guide_engine` so local AI models accurately explain HUD features,
+    symbols, acronyms, GenUI v2 adaptability, and proactively offer the right guide section.
+    """
+    try:
+        from fritshield_unity.guide_engine import load_user_guide_index, lookup_guide_term
+    except Exception:
+        return []
+
+    idx = load_user_guide_index()
+    records: List[Dict[str, Any]] = []
+
+    # 1. Section-level coaching prompts
+    section_prompts = {
+        "mental_model": ("How does the FritShield Unity HUD work? I am new here.", False),
+        "launch_auth": ("I got a 401 session authentication notice when opening 127.0.0.1:8797. How do I launch the HUD properly?", False),
+        "visual_tour": ("Give me a tour of the HUD bars, vitals, and built-in presets.", False),
+        "genui": ("How do I reshape the dashboard with GenUI v2? Pin the guide in my workspace.", True),
+        "cli_console": ("How do I open the CLI dropdown console and use pipes or runbooks?", False),
+        "ai_sniper": ("Explain the 6 AI engines and how FritShield Sniper works.", False),
+        "fleet_ops": ("How do I pair a workstation, run LKG rollbacks, or use BashCraft tunnels and MobileMan?", False),
+        "symbols": ("What do the HUD symbols like the green dot, gear icon, 4/6/12 buttons, and * mean?", False),
+        "acronyms": ("Show me the HUD acronym glossary.", False),
+        "guardrails_faq": ("Why did a gold Approval Card pop up and ask for pkexec?", False),
+    }
+    for sec in idx.get("sections") or []:
+        sid = sec["id"]
+        if sid not in section_prompts:
+            continue
+        q, pin_flag = section_prompts[sid]
+        reply = scrub_training_text(
+            f"Section {sec['number']} ({sec['short_title']}): {sec['summary']} "
+            f"Open the sticky Guide & Coach button or run `guide {sid}` in the CLI dropdown."
+        )
+        ans = {"intent": "guide", "section": sid, "pin": pin_flag, "reply": reply[:300]}
+        records.append(
+            {
+                "category": "unity_user_guide_coach",
+                "messages": [
+                    {"role": "system", "content": GUIDE_COACH_SYS_PROMPT},
+                    {"role": "user", "content": q},
+                    {"role": "assistant", "content": json.dumps(ans, separators=(",", ":"))},
+                ],
+            }
+        )
+
+    # 2. High-value acronym & symbol Q&A pairs directly from Sections 8 & 9
+    key_terms = (
+        ("LKG", "What does LKG mean in the HUD?"),
+        ("C2", "What is C2 in FritShield Unity?"),
+        ("BYOK", "What does BYOK mean in the AI settings?"),
+        ("PKEXEC", "What is PKEXEC and why does it ask for my password?"),
+        ("BRIDGE", "What does BRIDGE: LIVE vs STANDALONE mean on the Vitals Bar?"),
+        ("EDR", "What does EDR mean in FritShield?"),
+        ("FIM", "What does FIM stand for?"),
+        ("TTL", "What does TTL mean on Approval Cards and BashCraft tunnels?"),
+        ("GenUI", "What is GenUI v2?"),
+        ("MobileMan", "What is MobileMan and how does WAN Read-Only work?"),
+        ("BashCraft", "What is BashCraft and what is the one-way tunnel policy?"),
+        ("Tier 0", "What do Hardware Tiers (Tier 0-3) mean?"),
+        ("⚙", "What does the gear icon in the top bar do?"),
+        ("{ }", "What does the { } Blueprint JSON button do?"),
+    )
+    for term_key, user_q in key_terms:
+        hit = lookup_guide_term(term_key)
+        if not hit:
+            continue
+        sec_id = hit.get("section_id") or "acronyms"
+        reply = scrub_training_text(f"{hit['term']}: {hit['meaning']}")
+        ans = {"intent": "guide", "section": sec_id, "pin": False, "reply": reply[:280]}
+        records.append(
+            {
+                "category": "unity_user_guide_terms",
+                "messages": [
+                    {"role": "system", "content": GUIDE_COACH_SYS_PROMPT},
+                    {"role": "user", "content": user_q},
+                    {"role": "assistant", "content": json.dumps(ans, separators=(",", ":"))},
+                ],
+            }
+        )
+    return records
+
+
 def build_datasets(
     *,
     out_dir: Path = DEFAULT_OUT_DIR,
@@ -659,6 +753,7 @@ def build_datasets(
 
     all_records.extend(_load_command_atlas_examples(sys_prompt))
     all_records.extend(_load_triage_drill_examples())
+    all_records.extend(_load_user_guide_training_examples())
     digest_records: List[Dict[str, Any]] = []
     if include_digest:
         digest_records = _load_chat_digest_examples(sys_prompt, digest_path=digest_path)

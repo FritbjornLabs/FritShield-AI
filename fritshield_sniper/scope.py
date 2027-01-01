@@ -92,7 +92,9 @@ _DOMAIN_ANCHOR_RE = re.compile(
     r"free|swap|uptime|cpu|process|pid|ps|top|memfd|apt|dpkg|package|lsusb|usb|"
     r"lspci|pci|gpu|vram|nvidia|uname|kernel|cron|crontab|timer|timers|sudo|"
     r"sudoers|login|last|who|users|permission|chmod|chown|cert|tls|ssl|command|"
-    r"cli|linux|ubuntu|sysadmin)\b",
+    r"cli|linux|ubuntu|sysadmin|guide|manual|help|tutorial|explain|acronym|"
+    r"symbol|preset|approval|pkexec|lkg|byok|mobileman|webshield|bridge|"
+    r"vitals|warroom|sandbox|pair|pairing|runbook)\b",
     re.IGNORECASE,
 )
 
@@ -180,7 +182,8 @@ def compile_compact_sniper_prompt(mode: str = "sniper_node", kb_dir: Optional[Pa
         "- Benign OS activity (snapd, apt/dpkg, browser ephemeral UDP >=32768, untampered FritShield units) -> verdict='benign_os_activity', risk_level='low', remediation_commands=[], escalate_to_cloud=false.\n"
         "- Inactive critical service (ssh, ufw, clamav-daemon, clamav-freshclam, auditd, usbguard) -> verdict='policy_drift', remediation_commands=['systemctl restart <unit>'].\n"
         "- Tampered hashes, memfd:/deleted exe, reverse shell, /etc/ld.so.preload, ELF in /tmp or /dev/shm -> verdict='malicious', risk_level='critical', escalate_to_cloud=true.\n"
-        "- Unknown subsystem (e.g. ZFS, eBPF verifier faults) -> verdict='unknown_needs_review', knowledge_gap={...}, never guess commands."
+        "- Unknown subsystem (e.g. ZFS, eBPF verifier faults) -> verdict='unknown_needs_review', knowledge_gap={...}, never guess commands.\n"
+        "- HUD User Guide (/opt/sentinel-healer/docs/UNITY_HUD_USERS_GUIDE.md): When asked about HUD symbols, acronyms (LKG/C2/BYOK/PKEXEC/BRIDGE), GenUI, or guardrails, explain concisely and reference CLI `guide <section>` or the HUD Coach button."
     )
 
     if not is_host:

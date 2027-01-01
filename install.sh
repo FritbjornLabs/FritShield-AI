@@ -80,6 +80,10 @@ if [ -d "${SCRIPT_DIR}/ollama" ]; then
     chown -R root:root /opt/sentinel-healer/ollama
     chmod -R go-w,a+rX /opt/sentinel-healer/ollama
 fi
+if [ -f "${SCRIPT_DIR}/docs/UNITY_HUD_USERS_GUIDE.md" ]; then
+    mkdir -p /opt/sentinel-healer/docs
+    install -m 644 -o root -g root "${SCRIPT_DIR}/docs/UNITY_HUD_USERS_GUIDE.md" /opt/sentinel-healer/docs/UNITY_HUD_USERS_GUIDE.md
+fi
 chmod 750 /etc/sentinel-healer
 
 # Deploy Kernel EDR auditd rules out of the box

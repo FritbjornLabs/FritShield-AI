@@ -134,7 +134,8 @@ Reading left to right across the sticky top header:
 | **`AI Engine:` dropdown** | Live-switches your planning & GenUI synthesis backend between 6 engines (see [Section 6.1](#61-choosing-your-ai-engine-all-6-modes)). |
 | **`Model: <name> ⚙`** | Opens the **Choose Your AI Model & Third-Party "AS IS" Disclosure** modal to pick a local model tag, enter an optional BYOK cloud key (Gemini, Claude, or OpenAI), or inspect local Sniper runtime status. Shows `Off (0MB)` in Deterministic mode. |
 | **`{ } Blueprint JSON`** | Opens the **GenUI v2 Blueprint JSON Inspector & Live Editor** to inspect, format, or hand-edit the active dashboard layout safely. |
-| **`? Guide`** | Opens the built-in **HUD Quick Reference & Legend** modal (Symbols, Acronyms, GenUI Prompts, Shortcuts, Guardrails) right inside the HUD. |
+| **`? Guide`** | Opens the built-in **HUD Quick Reference & Legend** modal (Symbols, Acronyms, GenUI Prompts, Shortcuts, Guardrails) or jumps straight into the docked **Interactive Coach**. |
+| **Sticky `Guide & Coach` + `Pin to Grid`** *(bottom-right dock)* | Always-available floating helper that adapts to your active view, preset, pending approval, or tunnel. Click **Guide & Coach** (`Shift+?`) to open the docked slide-over User's Guide drawer (live search + hands-on *Try It Live* buttons + inline *Ask AI Coach*), or click **Pin to Grid** to manifest the matching section directly into your active GenUI workspace. |
 | **`Ledger: INTACT (N)`** *(cyan pill)* | Displays real-time cryptographic verification of the SHA-256 hash-chained `unity_audit.jsonl` audit log and total logged events (`N`). Changes to **`TAMPERED`** if any hash link fails verification. |
 
 ---
@@ -601,6 +602,7 @@ Open the **`MobileMan & Reach`** preset (Host Edition only) to pair and manage p
 | Shortcut | Context | Action |
 |---|---|---|
 | **`Ctrl+\``** *(Control + backtick)* | Anywhere in the HUD | Toggle the slide-down Program-Aware CLI Dropdown Console open/closed. |
+| **`Shift+?`** *(Question mark)* | Anywhere (outside text inputs) | Toggle the docked **Interactive Guide & Coach Drawer** to the section matching your active workspace. |
 | **`Tab`** | CLI Console input | Trigger or accept live context-aware autocomplete. |
 | **`↑` / `↓`** | CLI Console input | Cycle through autocomplete suggestions (when open) or previous command history. |
 | **`Ctrl+L`** | CLI Console input | Clear the CLI terminal display. |

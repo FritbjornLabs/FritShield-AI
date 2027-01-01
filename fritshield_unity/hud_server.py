@@ -40,6 +40,14 @@ from .ai_router import (
 )
 from .cli_engine import UnityCLIEngine
 from .genui_engine import ALLOWED_COMPONENT_KINDS, WorkspaceStore
+from .guide_engine import (
+    get_guide_section,
+    list_guide_sections,
+    load_user_guide_index,
+    manifest_guide_into_blueprint,
+    recommend_section_for_state,
+    search_user_guide,
+)
 from .hive_bus import HubAndSpokeHiveBus
 from .orchestrator import UnityOrchestrator
 from .telemetry import UnityTelemetryCollector
@@ -385,7 +393,7 @@ class UnityRuntime:
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
             role = self.executor.role
-            return {
+            state_obj: Dict[str, Any] = {
                 "version": __version__,
                 "role": role,
                 "package_name": f"fritshield-unity-{role}",
@@ -431,6 +439,8 @@ class UnityRuntime:
                 "telemetry": self.telemetry.get_snapshot(),
                 "stage_transcript": list(reversed(self.stage_transcript[-20:])),
             }
+            state_obj["guide_context"] = recommend_section_for_state(state_obj, page="deck")
+            return state_obj
 
     @staticmethod
     def _list_bashcraft_remote_sessions() -> List[Dict[str, Any]]:
@@ -844,6 +854,40 @@ def create_unity_server(
             if path == "/api/v1/cli/knowledge":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
                 return
+            if path == "/api/v1/guide/sections":
+                qs = parse_qs(urlparse(self.path).query)
+                page = ((qs.get("page") or ["deck"])[0] or "deck").strip().lower()
+                allowed_ids = {s["id"] for s in rt.executor.list_skills()}
+                idx = load_user_guide_index()
+                rec = recommend_section_for_state(rt.get_state(), page=page)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "source_loaded": bool(idx.get("source_path")),
+                        "recommended": rec,
+                        "terms_count": len(idx.get("terms") or []),
+                        "sections": list_guide_sections(role=rt.executor.role, allowed_skill_ids=allowed_ids),
+                    },
+                )
+                return
+            if path == "/api/v1/guide/section":
+                qs = parse_qs(urlparse(self.path).query)
+                sec_id = ((qs.get("id") or ["visual_tour"])[0] or "visual_tour").strip()
+                allowed_ids = {s["id"] for s in rt.executor.list_skills()}
+                sec = get_guide_section(sec_id, role=rt.executor.role, allowed_skill_ids=allowed_ids)
+                if sec is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Unknown guide section: {sec_id}"})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, "section": sec})
+                return
+            if path == "/api/v1/guide/search":
+                qs = parse_qs(urlparse(self.path).query)
+                q = ((qs.get("q") or [""])[0] or "").strip()
+                allowed_ids = {s["id"] for s in rt.executor.list_skills()}
+                res = search_user_guide(q, role=rt.executor.role, allowed_skill_ids=allowed_ids, limit=6)
+                self._send_json(HTTPStatus.OK, res)
+                return
             if path == "/api/v1/ai/models":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.ai_router.list_available_ollama_models()})
                 return
@@ -1010,10 +1054,44 @@ def create_unity_server(
                         allow_ollama=body.get("allow_ollama"),
                         current_blueprint=rt.active_blueprint,
                     )
-                    if res.get("intent") == "genui" and res.get("blueprint"):
+                    if res.get("blueprint") and res.get("intent") in ("genui", "guide_help"):
                         rt.apply_blueprint(res["blueprint"], source="ai_ask")
                     rt.record_stage_entry(user_input=prompt_str, res=res)
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    return
+
+                if path == "/api/v1/guide/manifest":
+                    sec_id = str(body.get("section_id") or body.get("section") or "").strip()
+                    mode = str(body.get("mode") or "pin").strip().lower()
+                    if mode not in ("pin", "replace"):
+                        mode = "pin"
+                    if not sec_id:
+                        rec = recommend_section_for_state(rt.get_state(), page=str(body.get("page") or "deck"))
+                        sec_id = rec["section_id"]
+                    allowed_ids = {s["id"] for s in rt.executor.list_skills()}
+                    sec = get_guide_section(sec_id, role=rt.executor.role, allowed_skill_ids=allowed_ids)
+                    if sec is None:
+                        raise ValueError(f"Unknown guide section: {sec_id!r}")
+                    bp = manifest_guide_into_blueprint(
+                        rt.active_blueprint,
+                        sec["id"],
+                        role=rt.executor.role,
+                        allowed_skill_ids=allowed_ids,
+                        mode=mode,
+                    )
+                    applied = rt.apply_blueprint(bp, source=f"guide_coach:{sec['id']}")
+                    rt.audit.append("guide_section_manifested", {"section_id": sec["id"], "mode": mode})
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "ok": True,
+                            "section_id": sec["id"],
+                            "section_title": sec["short_title"],
+                            "mode": mode,
+                            "reply": f"Manifested User's Guide section '{sec['short_title']}' into your live GenUI workspace.",
+                            "blueprint": applied,
+                        },
+                    )
                     return
 
                 if path == "/api/v1/chat/post":

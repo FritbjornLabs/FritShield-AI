@@ -628,6 +628,14 @@ def _validate_action(raw: Any, *, allowed_skill_ids: Optional[Set[str]] = None) 
             return None
         return {"type": "genui", "label": label, "tone": tone, "prompt": prompt}
 
+    if action_type == "guide":
+        sec = _safe_str(raw.get("section") or raw.get("section_id") or "visual_tour", 48)
+        mode = _safe_str(raw.get("mode") or "drawer", 16).lower()
+        if mode not in ("drawer", "pin"):
+            mode = "drawer"
+        query = _safe_str(raw.get("query") or "", 120)
+        return {"type": "guide", "label": label, "tone": tone, "section": sec, "mode": mode, "query": query}
+
     return None
 
 
@@ -1332,6 +1340,28 @@ def synthesize_genui_blueprint(
     is_host = role == "host"
     allowed_ids = {s["id"] for s in skills}
     fleet_nodes = fleet_snapshot.get("nodes") or []
+
+    # 0. Interactive User's Guide / Training Panel synthesis ("build a user guide for ...", "pin the guide for ...")
+    if any(
+        tok in low
+        for tok in (
+            "user guide", "user's guide", "users guide", "training guide",
+            "guide panel", "hud guide", "coach panel", "tutorial panel",
+            "interactive guide", "pin the guide", "pin guide", "manifest guide",
+        )
+    ):
+        from .guide_engine import manifest_guide_into_blueprint, search_user_guide
+
+        srch = search_user_guide(text, role=role, allowed_skill_ids=allowed_ids, limit=1)
+        sec_id = (srch.get("matches") or [{}])[0].get("id") or "visual_tour"
+        base_bp = current_blueprint or DEFAULT_GENUI_PRESETS["minimal_tier0" if role == "node" else "command_center"]
+        return manifest_guide_into_blueprint(
+            base_bp,
+            sec_id,
+            role=role,
+            allowed_skill_ids=allowed_ids,
+            mode="pin" if current_blueprint else "replace",
+        )
 
     # 1. Targeted node war room if prompt mentions a specific paired node
     for node in fleet_nodes:
@@ -2166,6 +2196,20 @@ def refine_blueprint_conversationally(
     is_remove = (not is_drag_drop) and any(tok in low for tok in ("remove ", "hide ", "drop ", "delete "))
 
     if is_add:
+        if any(tok in low for tok in ("user guide", "guide panel", "training guide", "coach panel", "help panel")):
+            from .guide_engine import build_guide_genui_widget, search_user_guide
+
+            srch = search_user_guide(instruction, role=role, allowed_skill_ids=allowed_skill_ids, limit=1)
+            sec_id = (srch.get("matches") or [{}])[0].get("id") or "visual_tour"
+            gw = build_guide_genui_widget(sec_id, role=role, allowed_skill_ids=allowed_skill_ids)
+            widgets = [
+                w
+                for w in widgets
+                if w.get("id") != "w_guide_coach"
+                and not str(w.get("title") or "").startswith("Interactive User Guide:")
+            ]
+            widgets.insert(0, gw)
+            changed = True
         if is_drag_drop and role == "host":
             widgets.append(
                 _composed_panel(
@@ -2472,7 +2516,7 @@ def genui_schema_prompt_hint() -> str:
         "- mini_chart: {kind:'mini_chart', chart_type:'bar|horizontal_bar|donut|sparkline', title, source:'fleet_attestation|skills_by_risk|skills_by_category|cpu_history|mem_history|gpu_history|static', series:[{label,value,tone}]}\n"
         "- data_table: {kind:'data_table', source:'fleet.nodes|skills|audit_recent|approvals|pipeline.stages|fleet.recent_messages|telemetry.top_processes|telemetry.services|telemetry.journal_events|telemetry.live_advice|static', searchable:true, columns:[{key,label,badge}], row_actions:[{type:'skill|cli',label,tone,skill_id,command,param_map}]}\n"
         "- action_form: {kind:'action_form', title, skill_id, submit_label, submit_tone, fields:[{name,label,type:'text|number|select|checkbox',default,options_source:'$fleet_nodes|$fleet_nodes_with_all|$allowed_services|$allowed_scan_roots|$postures|$c2_actions'}]}\n"
-        "- action_bar: {kind:'action_bar', actions:[{type:'skill|cli|preset|genui', label, tone, skill_id, params, command, preset, prompt}]}\n"
+        "- action_bar: {kind:'action_bar', actions:[{type:'skill|cli|preset|genui|guide', label, tone, skill_id, params, command, preset, prompt, section, mode}]}\n"
         "- kv_list: {kind:'kv_list', rows:[{key, value|bind, badge, tone}]}\n"
         "- callout: {kind:'callout', tone, title, text}\n"
         "- stepper: {kind:'stepper', steps:[{title, detail, action}]}\n"

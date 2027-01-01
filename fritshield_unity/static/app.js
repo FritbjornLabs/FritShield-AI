@@ -10,6 +10,12 @@
   let cliSuggestIdx = -1;
   let suggestDebounce = null;
   let skillSearchQuery = "";
+  let activeHudPage = "deck";
+  let coachOpen = false;
+  let coachSectionsCache = [];
+  let coachRecommended = { section_id: "visual_tour", hint: "Guide: HUD Visual Tour", reason: "", tone: "cyan" };
+  let coachActiveSectionId = "visual_tour";
+  let coachSearchDebounce = null;
   const dropDrafts = new Map(); // Persistent per-dropzone state across state refreshes
 
   function formatBytes(bytes) {
@@ -1141,7 +1147,252 @@
       await refreshState();
     } else if (act.type === "genui") {
       await composeGenUI(act.prompt, "generate");
+    } else if (act.type === "guide") {
+      const secId = act.section || act.section_id || coachRecommended.section_id || "visual_tour";
+      if (act.mode === "pin") {
+        await manifestGuideSection(secId);
+      } else {
+        await openGuideCoach(secId, act.query || "");
+      }
     }
+  }
+
+  // =========================================================================
+  // Sticky Context-Aware User Guide & Interactive Coach Drawer
+  // =========================================================================
+  function syncStickyCoach(state) {
+    if (!state) return;
+    let rec = state.guide_context || { section_id: "visual_tour", hint: "Guide: HUD Visual Tour", reason: "", tone: "cyan" };
+    if (activeHudPage === "comms" && !(state.approvals && state.approvals.length)) {
+      rec = {
+        section_id: "visual_tour",
+        hint: "Learn: Fleet Chat & @mentions",
+        reason: "You are viewing the Fleet Comms & Logs room.",
+        tone: "cyan",
+      };
+    }
+    coachRecommended = rec;
+    const dock = document.getElementById("sticky-guide-dock");
+    const hintEl = document.getElementById("sticky-coach-hint");
+    if (hintEl) hintEl.textContent = rec.hint || "Guide: HUD Visual Tour";
+    if (dock) {
+      dock.classList.remove("tone-gold", "tone-emerald", "tone-cyan");
+      if (rec.tone === "gold") dock.classList.add("tone-gold");
+      else if (rec.tone === "emerald") dock.classList.add("tone-emerald");
+      else dock.classList.add("tone-cyan");
+    }
+    if (coachOpen) {
+      renderCoachSectionPills();
+    }
+  }
+
+  function renderCoachSectionPills() {
+    const box = document.getElementById("coach-section-pills");
+    if (!box) return;
+    const secs = coachSectionsCache || [];
+    if (!secs.length) {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = secs
+      .map((s) => {
+        const isAct = s.id === coachActiveSectionId;
+        const isRec = s.id === coachRecommended.section_id;
+        return `<button class="coach-sec-pill ${isAct ? "active" : ""} ${isRec ? "recommended" : ""}" data-coach-sec="${esc(s.id)}" type="button" title="${esc(s.title)}${isRec ? " (Recommended for current view)" : ""}">${esc(s.number)}. ${esc(s.short_title)}</button>`;
+      })
+      .join("");
+    box.querySelectorAll("[data-coach-sec]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = document.getElementById("coach-search-input");
+        if (inp) inp.value = "";
+        loadCoachSection(btn.dataset.coachSec);
+      });
+    });
+  }
+
+  function renderCoachSectionBody(sec) {
+    const body = document.getElementById("coach-drawer-body");
+    if (!body || !sec) return;
+    const badge = document.getElementById("coach-context-badge");
+    const reason = document.getElementById("coach-context-reason");
+    const isRec = sec.id === coachRecommended.section_id;
+    if (badge) {
+      badge.textContent = isRec ? "CONTEXT MATCH" : `SECTION ${sec.number}/10`;
+      badge.className = `pill ${isRec ? "pill-emerald" : "pill-cyan"}`;
+    }
+    if (reason) {
+      reason.textContent = isRec && coachRecommended.reason
+        ? coachRecommended.reason
+        : `Live section from docs/UNITY_HUD_USERS_GUIDE.md`;
+    }
+
+    const bulletsHtml = (sec.bullets || []).length
+      ? `<div class="coach-sub-card"><strong>Key Takeaways</strong><ul class="coach-bullets">${sec.bullets.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>`
+      : "";
+    const subsHtml = (sec.subsections || []).length
+      ? sec.subsections
+          .slice(0, 8)
+          .map(
+            (sub) => `<div class="coach-sub-card"><strong>${esc(sub.title)}</strong><div class="muted">${esc(sub.excerpt || "")}</div></div>`
+          )
+          .join("")
+      : "";
+    const tryHtml = (sec.try_actions || []).length
+      ? `<div class="coach-try-box"><strong style="color:var(--emerald);font-size:0.8rem;">Try It Live (Hands-On Practice)</strong><div class="btn-row">${sec.try_actions.map((a) => renderActionButton(a)).join("")}</div></div>`
+      : "";
+    const tableHtml = (sec.table_rows || []).length
+      ? `<div class="coach-sub-card">
+           <strong>Quick Reference Table (${esc(sec.table_rows.length)} items)</strong>
+           <table class="g-table" style="margin-top:0.35rem;">
+             <thead><tr><th>Term / Control</th><th>Meaning</th></tr></thead>
+             <tbody>${sec.table_rows
+               .slice(0, 20)
+               .map((r) => `<tr><td><code>${esc(r.term)}</code></td><td>${esc(r.meaning)}</td></tr>`)
+               .join("")}</tbody>
+           </table>
+         </div>`
+      : "";
+
+    body.innerHTML = `
+      <div class="g-callout tone-${esc(sec.tone || "cyan")}">
+        <strong>${esc(sec.title)}</strong>
+        ${esc(sec.summary || "")}
+      </div>
+      ${tryHtml}
+      ${bulletsHtml}
+      ${subsHtml}
+      ${tableHtml}
+    `;
+    body.querySelectorAll("[data-gen-action]").forEach((btn) => {
+      btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
+    });
+  }
+
+  async function loadCoachSection(sectionId) {
+    const targetId = sectionId || coachRecommended.section_id || "visual_tour";
+    coachActiveSectionId = targetId;
+    renderCoachSectionPills();
+    const body = document.getElementById("coach-drawer-body");
+    if (body) body.innerHTML = '<div class="muted">Loading section&hellip;</div>';
+    const res = await apiGet(`/api/v1/guide/section?id=${encodeURIComponent(targetId)}`);
+    if (res && res.ok && res.section) {
+      coachActiveSectionId = res.section.id;
+      renderCoachSectionPills();
+      renderCoachSectionBody(res.section);
+    } else if (body) {
+      body.innerHTML = `<div class="muted">${esc(res?.error || "Could not load guide section.")}</div>`;
+    }
+  }
+
+  async function runCoachSearch(query) {
+    const q = String(query || "").trim();
+    if (!q) {
+      await loadCoachSection(coachActiveSectionId);
+      return;
+    }
+    const body = document.getElementById("coach-drawer-body");
+    const res = await apiGet(`/api/v1/guide/search?q=${encodeURIComponent(q)}`);
+    if (!res || !res.ok || !body) return;
+    const parts = [];
+    if (res.term_match) {
+      const tm = res.term_match;
+      parts.push(`
+        <div class="g-callout tone-emerald">
+          <strong>Direct Definition: ${esc(tm.term)}</strong>
+          <div>${esc(tm.meaning)}</div>
+          ${tm.extra ? `<div class="muted" style="margin-top:0.2rem;">${esc(tm.extra)}</div>` : ""}
+        </div>`);
+    }
+    if (res.matching_terms && res.matching_terms.length) {
+      parts.push(`
+        <div class="coach-sub-card">
+          <strong>Matching Symbols &amp; Acronyms (${esc(res.matching_terms.length)})</strong>
+          <table class="g-table" style="margin-top:0.3rem;">
+            <tbody>${res.matching_terms
+              .map((t) => `<tr><td><code>${esc(t.term)}</code></td><td>${esc(t.meaning)}</td></tr>`)
+              .join("")}</tbody>
+          </table>
+        </div>`);
+    }
+    if (res.matches && res.matches.length) {
+      parts.push(
+        res.matches
+          .map(
+            (m) => `
+          <div class="coach-sub-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+              <strong>${esc(m.title)}</strong>
+              <div class="btn-row">
+                <button class="btn btn-cyan btn-xs" data-coach-open="${esc(m.id)}" type="button">Read</button>
+                <button class="btn btn-emerald btn-xs" data-coach-pin="${esc(m.id)}" type="button">Pin</button>
+              </div>
+            </div>
+            <div class="muted" style="margin-top:0.2rem;">${esc(m.summary)}</div>
+          </div>`
+          )
+          .join("")
+      );
+    }
+    if (!parts.length) {
+      parts.push(`<div class="muted">No exact match for "${esc(q)}". Try asking the AI Coach below!</div>`);
+    }
+    body.innerHTML = parts.join("");
+    body.querySelectorAll("[data-coach-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const inp = document.getElementById("coach-search-input");
+        if (inp) inp.value = "";
+        loadCoachSection(btn.dataset.coachOpen);
+      });
+    });
+    body.querySelectorAll("[data-coach-pin]").forEach((btn) => {
+      btn.addEventListener("click", () => manifestGuideSection(btn.dataset.coachPin));
+    });
+  }
+
+  async function openGuideCoach(sectionId = null, searchQuery = "") {
+    const drawer = document.getElementById("guide-coach-drawer");
+    if (!drawer) return;
+    coachOpen = true;
+    drawer.classList.remove("hidden");
+    const listRes = await apiGet(`/api/v1/guide/sections?page=${encodeURIComponent(activeHudPage)}`);
+    if (listRes && listRes.ok) {
+      coachSectionsCache = listRes.sections || [];
+      if (listRes.recommended) coachRecommended = listRes.recommended;
+    }
+    const targetSec = sectionId || coachRecommended.section_id || "visual_tour";
+    coachActiveSectionId = targetSec;
+    renderCoachSectionPills();
+    const searchInp = document.getElementById("coach-search-input");
+    if (searchQuery && searchInp) {
+      searchInp.value = searchQuery;
+      await runCoachSearch(searchQuery);
+    } else {
+      if (searchInp) searchInp.value = "";
+      await loadCoachSection(targetSec);
+    }
+  }
+
+  function closeGuideCoach() {
+    coachOpen = false;
+    document.getElementById("guide-coach-drawer")?.classList.add("hidden");
+  }
+
+  async function manifestGuideSection(sectionId = null) {
+    const secId = sectionId || coachRecommended.section_id || "visual_tour";
+    const res = await apiPost("/api/v1/guide/manifest", {
+      section_id: secId,
+      mode: "pin",
+      page: activeHudPage,
+    });
+    if (!res || !res.ok) {
+      window.alert(res?.error || "Could not manifest guide section.");
+      return;
+    }
+    if (activeHudPage === "comms") {
+      setHudPage("deck");
+    }
+    await refreshState();
+    document.getElementById("genui-grid")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   // =========================================================================
@@ -2667,6 +2918,7 @@
     renderApprovals(currentState.approvals);
     renderRemoteSessions(currentState.remote_sessions);
     renderGenUI(currentState);
+    syncStickyCoach(currentState);
     renderPipeline(currentState.pipeline);
     renderSkills(currentState.skills);
   }
@@ -2762,14 +3014,22 @@
     }
   });
 
-  // Global keyboard shortcuts: Ctrl+` toggles CLI dropdown; Escape closes open modals
+  // Global keyboard shortcuts: Ctrl+` toggles CLI dropdown; Shift+? toggles Guide Coach; Escape closes open modals/drawers
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.key === "`") {
       e.preventDefault();
       setCliOpen(!cliOpen);
       return;
     }
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (e.key === "?" && tag !== "input" && tag !== "textarea" && tag !== "select") {
+      e.preventDefault();
+      if (coachOpen) closeGuideCoach();
+      else openGuideCoach();
+      return;
+    }
     if (e.key === "Escape") {
+      if (coachOpen) closeGuideCoach();
       ["guide-modal", "ai-settings-modal", "inspector-modal"].forEach((mid) => {
         const el = document.getElementById(mid);
         if (el && !el.classList.contains("hidden")) {
@@ -2829,10 +3089,14 @@
     await refreshState();
   });
 
-  // Built-in HUD Quick User's Guide Modal
+  // Built-in HUD Quick User's Guide Modal & Sticky Interactive Coach Drawer
   const guideModal = document.getElementById("guide-modal");
   document.getElementById("btn-open-guide")?.addEventListener("click", () => {
     guideModal?.classList.remove("hidden");
+  });
+  document.getElementById("btn-guide-modal-open-coach")?.addEventListener("click", () => {
+    guideModal?.classList.add("hidden");
+    openGuideCoach();
   });
   document.getElementById("btn-close-guide")?.addEventListener("click", () => {
     guideModal?.classList.add("hidden");
@@ -2846,6 +3110,49 @@
       document.querySelectorAll("[data-guide-tab]").forEach((b) => b.classList.toggle("active", b.dataset.guideTab === tab));
       document.querySelectorAll("[data-guide-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.guidePane !== tab));
     });
+  });
+
+  document.getElementById("btn-sticky-guide-coach")?.addEventListener("click", () => {
+    if (coachOpen) closeGuideCoach();
+    else openGuideCoach();
+  });
+  document.getElementById("btn-sticky-guide-pin")?.addEventListener("click", () => {
+    manifestGuideSection(coachRecommended.section_id);
+  });
+  document.getElementById("btn-close-coach-drawer")?.addEventListener("click", closeGuideCoach);
+  document.getElementById("btn-coach-pin-section")?.addEventListener("click", () => {
+    manifestGuideSection(coachActiveSectionId);
+  });
+  document.getElementById("coach-search-input")?.addEventListener("input", (e) => {
+    clearTimeout(coachSearchDebounce);
+    const val = e.target.value || "";
+    coachSearchDebounce = setTimeout(() => runCoachSearch(val), 120);
+  });
+  document.getElementById("coach-ask-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("coach-ask-input");
+    const replyBox = document.getElementById("coach-ask-reply");
+    const q = (inp?.value || "").trim();
+    if (!q || !replyBox) return;
+    inp.value = "";
+    replyBox.classList.remove("hidden");
+    replyBox.innerHTML = '<div class="muted">Consulting User&rsquo;s Guide &amp; Unity AI&hellip;</div>';
+    const provider = document.getElementById("sel-ai-provider")?.value || "deterministic";
+    const res = await apiPost("/api/v1/ai/ask", { prompt: q, provider, target_node: "local" });
+    const actsHtml = (res && Array.isArray(res.suggested_actions) && res.suggested_actions.length)
+      ? `<div class="btn-row">${res.suggested_actions.map((a) => renderActionButton(a)).join("")}</div>`
+      : "";
+    replyBox.innerHTML = `
+      <div><strong>AI Coach:</strong> ${esc(res?.reply || res?.error || "Done")}</div>
+      ${actsHtml}
+    `;
+    replyBox.querySelectorAll("[data-gen-action]").forEach((btn) => {
+      btn.addEventListener("click", () => executeGenAction(JSON.parse(btn.dataset.genAction)));
+    });
+    if (res && res.guide_section) {
+      loadCoachSection(res.guide_section);
+    }
+    await refreshState();
   });
 
   // Blueprint JSON Inspector Modal
@@ -2934,7 +3241,8 @@
   });
 
   function setHudPage(page) {
-    const isComms = page === "comms";
+    activeHudPage = page === "comms" ? "comms" : "deck";
+    const isComms = activeHudPage === "comms";
     const shell = document.querySelector("main.shell");
     const chatPanel = document.getElementById("fleet-chat-panel");
     const keepIds = new Set(["auth-banner", "fleet-chat-panel", "live-vitals-bar", "approvals-section", "remote-sessions-section"]);
@@ -2960,6 +3268,7 @@
     } else if (!isComms && window.location.hash === "#comms") {
       history.replaceState(null, "", "#deck");
     }
+    if (currentState) syncStickyCoach(currentState);
   }
 
   document.getElementById("btn-page-deck")?.addEventListener("click", () => setHudPage("deck"));

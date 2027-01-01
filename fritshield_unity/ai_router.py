@@ -40,6 +40,13 @@ from .genui_engine import (
     synthesize_genui_blueprint,
     validate_genui_blueprint,
 )
+from .guide_engine import (
+    SECTION_ID_ORDER,
+    build_guide_ai_response,
+    get_guide_section,
+    is_user_guide_help_request,
+    manifest_guide_into_blueprint,
+)
 from .hive_bus import HubAndSpokeHiveBus
 from .skillset import ALLOWED_NODE_C2_ACTIONS, ALLOWED_POSTURES, SkillExecutor, SkillSecurityError
 from sentinel_modules.safe_http import safe_urlopen
@@ -193,6 +200,9 @@ def is_pure_ui_synthesis_prompt(text: str, *, mode: str = "generate") -> bool:
         return False
     if re.search(r"\bsend\s+[A-Za-z0-9._-]+\s+a\s+command\b|\bsend\s+a?\s*command\s+to\b", low):
         return False
+    if not re.match(r"^\s*(?:build|create|generate|design|compose|make|redesign|synthesize|customize|add|remove)\b", low):
+        if is_user_guide_help_request(clean):
+            return False
     if mode == "refine" and _UI_REFINE_RE.search(low):
         return True
     has_ui_noun = bool(_UI_ARTIFACT_RE.search(low))
@@ -623,7 +633,12 @@ class UnityAIRouter:
                 else:
                     used_provider = "deterministic_router"
 
-        return self._dispatch_intent(self._normalize_intent(intent), text=text, provider=used_provider)
+        return self._dispatch_intent(
+            self._normalize_intent(intent),
+            text=text,
+            provider=used_provider,
+            current_blueprint=current_blueprint,
+        )
 
     def _handle_slash_command(self, raw: str) -> Optional[Dict[str, Any]]:
         tokens = raw.strip().split()
@@ -637,12 +652,49 @@ class UnityAIRouter:
                 "intent": "chat",
                 "reply": (
                     "Embedded Unity CLI-in-UI commands: "
-                    "/craft <request> | /skills | /run <skill_id> [k=v] | /status | /disk | /fleet | /doctor | "
+                    "/guide [topic|pin <sec>] | /craft <request> | /skills | /run <skill_id> [k=v] | /status | /disk | /fleet | /doctor | "
                     "/advice | /ledger | /gaps | /drills | /webscan | /scan <path> | /pair [CODE] | "
                     "/c2 <attest|elevated|containment|normal> [node] | /layout <preset> | /ui <prompt> "
-                    "(Or open the top-bar CLI Console dropdown for full tab-complete, man pages, pipes & runbooks!)"
+                    "(Or click the sticky Guide & Coach button or open >_ CLI Console with Ctrl+`!)"
                 ),
+                "suggested_actions": [
+                    {"type": "guide", "label": "Open Guide Coach", "tone": "cyan", "section": "visual_tour", "mode": "drawer"},
+                    {"type": "guide", "label": "Manifest Guide in Grid", "tone": "emerald", "section": "visual_tour", "mode": "pin"},
+                    {"type": "guide", "label": "Symbols & Acronyms", "tone": "gold", "section": "symbols", "mode": "drawer"},
+                ],
             }
+        if cmd == "/guide":
+            allowed_ids = self._allowed_skill_ids()
+            if rest and rest[0].lower() == "pin":
+                sec_arg = rest[1] if len(rest) >= 2 else "visual_tour"
+                sec = get_guide_section(sec_arg, role=self.executor.role, allowed_skill_ids=allowed_ids)
+                sec_id = sec["id"] if sec else "visual_tour"
+                base_bp = DEFAULT_GENUI_PRESETS["minimal_tier0" if self.executor.role == "node" else "command_center"]
+                bp = manifest_guide_into_blueprint(
+                    base_bp,
+                    sec_id,
+                    role=self.executor.role,
+                    allowed_skill_ids=allowed_ids,
+                    mode="pin",
+                )
+                return {
+                    "ok": True,
+                    "provider": "cli_in_ui",
+                    "intent": "guide_help",
+                    "guide_section": sec_id,
+                    "reply": f"Manifested User's Guide section '{sec['short_title'] if sec else sec_id}' into the GenUI workspace.",
+                    "blueprint": bp,
+                    "suggested_actions": [
+                        {"type": "guide", "label": "Open Full Coach Drawer", "tone": "cyan", "section": sec_id, "mode": "drawer"},
+                    ],
+                }
+            q_str = " ".join(rest).strip()
+            return build_guide_ai_response(
+                q_str,
+                role=self.executor.role,
+                allowed_skill_ids=allowed_ids,
+                provider="unity_guide_coach",
+            )
         if cmd == "/craft" and rest:
             crafted_intent = self._plan_3class_it_command(
                 " ".join(rest),
@@ -751,8 +803,53 @@ class UnityAIRouter:
             return {"ok": True, "provider": "cli_in_ui", "intent": "genui", "reply": "Opened Remote Sniper AI Cockpit.", "blueprint": bp}
         return {"ok": False, "provider": "cli_in_ui", "error": f"Unknown slash command '{cmd}'. Type /help for available commands."}
 
-    def _dispatch_intent(self, intent: Dict[str, Any], *, text: str, provider: str) -> Dict[str, Any]:
+    def _dispatch_intent(
+        self,
+        intent: Dict[str, Any],
+        *,
+        text: str,
+        provider: str,
+        current_blueprint: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         kind = intent.get("intent", "chat")
+
+        if kind == "guide":
+            allowed_ids = self._allowed_skill_ids()
+            sec_req = str(intent.get("section") or intent.get("section_id") or "").strip()
+            q_req = str(intent.get("query") or sec_req or text).strip()
+            pin_req = bool(intent.get("pin", False)) or bool(
+                re.search(r"\b(?:pin|manifest|embed|dock)\b.{0,24}\b(?:guide|section|help|grid|workspace)\b", text, re.IGNORECASE)
+            )
+            if sec_req and get_guide_section(sec_req, role=self.executor.role, allowed_skill_ids=allowed_ids):
+                sec = get_guide_section(sec_req, role=self.executor.role, allowed_skill_ids=allowed_ids)
+                assert sec is not None
+                res_g = build_guide_ai_response(
+                    sec["id"],
+                    role=self.executor.role,
+                    allowed_skill_ids=allowed_ids,
+                    provider=provider if provider != "deterministic_router" else "unity_guide_coach",
+                )
+                if intent.get("reply"):
+                    res_g["reply"] = str(intent["reply"])
+            else:
+                res_g = build_guide_ai_response(
+                    q_req,
+                    role=self.executor.role,
+                    allowed_skill_ids=allowed_ids,
+                    provider=provider if provider != "deterministic_router" else "unity_guide_coach",
+                )
+                if intent.get("reply"):
+                    res_g["reply"] = str(intent["reply"])
+            if pin_req:
+                base_bp = current_blueprint or DEFAULT_GENUI_PRESETS["minimal_tier0" if self.executor.role == "node" else "command_center"]
+                res_g["blueprint"] = manifest_guide_into_blueprint(
+                    base_bp,
+                    str(res_g.get("guide_section") or "visual_tour"),
+                    role=self.executor.role,
+                    allowed_skill_ids=allowed_ids,
+                    mode="pin",
+                )
+            return res_g
 
         if kind == "genui":
             bp = validate_genui_blueprint(intent["blueprint"], allowed_skill_ids=self._allowed_skill_ids())
@@ -796,6 +893,22 @@ class UnityAIRouter:
                     "intent": "blocked",
                     "reply": f"Blocked by Unity guardrails: {exc}",
                     "error": str(exc),
+                    "suggested_actions": [
+                        {
+                            "type": "guide",
+                            "label": "Why was this blocked? (Open Guide)",
+                            "tone": "gold",
+                            "section": "guardrails_faq",
+                            "mode": "drawer",
+                        },
+                        {
+                            "type": "guide",
+                            "label": "Manifest Guardrails Guide",
+                            "tone": "cyan",
+                            "section": "guardrails_faq",
+                            "mode": "pin",
+                        },
+                    ],
                 }
 
             if outcome.get("status") == "approval_required":
@@ -869,15 +982,24 @@ class UnityAIRouter:
             return res_exec
 
         custom_reply = intent.get("reply")
+        guide_sec_hint = str(intent.get("guide_section") or "").strip()
+        chat_actions: List[Dict[str, Any]] = []
+        if guide_sec_hint:
+            chat_actions.append({"type": "guide", "label": "Open Matching User Guide", "tone": "cyan", "section": guide_sec_hint, "mode": "drawer"})
+            chat_actions.append({"type": "guide", "label": "Manifest in GenUI Grid", "tone": "emerald", "section": guide_sec_hint, "mode": "pin"})
+        else:
+            chat_actions.append({"type": "guide", "label": "Open HUD User Guide", "tone": "cyan", "section": "visual_tour", "mode": "drawer"})
+            chat_actions.append({"type": "guide", "label": "Symbols & Acronyms", "tone": "gold", "section": "acronyms", "mode": "drawer"})
         return {
             "ok": True,
             "provider": provider,
             "intent": "chat",
             "reply": str(custom_reply) if custom_reply else (
                 f"Unity AI ({self.executor.role.upper()} mode, engine={self.provider}) ready. "
-                "Ask in plain English, synthesize any custom UI ('build a service manager' / 'build a war room for laptop-tier0-sandbox'), "
-                "or open the top-bar CLI Console dropdown."
+                "Ask in plain English, ask about any HUD symbol/acronym (e.g. 'what does LKG mean?'), "
+                "synthesize any custom UI ('build a service manager'), or click the sticky Guide & Coach button."
             ),
+            "suggested_actions": chat_actions,
         }
 
     def _plan_3class_it_command(
@@ -981,6 +1103,10 @@ class UnityAIRouter:
                 current_blueprint=current_blueprint,
             )
             return {"intent": "genui", "blueprint": bp}
+
+        # Proactive User's Guide & Interactive Coach lookup (symbols, acronyms, HUD how-to, "I'm lost", etc.)
+        if is_user_guide_help_request(text):
+            return {"intent": "guide", "query": text}
 
         m_msg = re.search(r"(?:message|notify|tell\s+node)\s+([A-Za-z0-9._-]+)\s*[:,-]\s*(.+)$", text, re.I)
         if m_msg:
@@ -1319,7 +1445,10 @@ class UnityAIRouter:
             return actions
 
         if not outcome.get("ok"):
-            actions = [{"type": "skill", "label": "Run Doctor Check", "tone": "cyan", "skill_id": "doctor_check", "params": {}}]
+            actions = [
+                {"type": "skill", "label": "Run Doctor Check", "tone": "cyan", "skill_id": "doctor_check", "params": {}},
+                {"type": "guide", "label": "Troubleshooting Guide", "tone": "gold", "section": "guardrails_faq", "mode": "drawer"},
+            ]
             if is_host:
                 actions.append({"type": "cli", "label": "BashCraft Tools", "tone": "emerald", "command": "bashcraft list"})
             return actions
@@ -1344,7 +1473,8 @@ class UnityAIRouter:
             '1) {"intent":"run_skill","skill_id":"<id from catalog>","params":{...}} (use bashcraft_readonly_diag for verified read-only Atlas tool_ids; use bashcraft_exec with {"cmd":"<exact command>","reason":"..."} to stage a 1-click Approval Card for mutating or custom Linux sysadmin commands)\n'
             '2) {"intent":"genui","blueprint":{"name":"...","description":"...","widgets":[...]}}\n'
             '3) {"intent":"fleet_message","to_node":"<node_id or BROADCAST>","message":"..."}\n'
-            '4) {"intent":"chat","reply":"<concise helpful answer>"}\n'
+            '4) {"intent":"guide","section":"<mental_model|launch_auth|visual_tour|genui|cli_console|ai_sniper|fleet_ops|symbols|acronyms|guardrails_faq>","pin":false,"reply":"<concise plain-English guidance from docs/UNITY_HUD_USERS_GUIDE.md>"} (PROACTIVELY use this whenever a user asks for HUD help, symbols, acronyms like LKG/C2/BYOK/PKEXEC/BRIDGE, GenUI tips, guardrails, or expresses confusion; set pin=true if they ask to show/pin the guide inside the workspace)\n'
+            '5) {"intent":"chat","reply":"<concise helpful answer>","guide_section":"<optional section_id>"}\n'
             f"{genui_schema_prompt_hint()}"
             f"Legacy widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
             f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}. "
@@ -1376,7 +1506,7 @@ class UnityAIRouter:
                 body = json.loads(resp.read(131072).decode("utf-8"))
             content = ((body.get("message") or {}).get("content") or "").strip()
             parsed = json.loads(content)
-            if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "chat"):
+            if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "guide", "chat"):
                 return parsed
         except Exception:
             return None
@@ -1408,7 +1538,7 @@ class UnityAIRouter:
             temperature=0.15,
             max_tokens=1200,
         )
-        if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "chat"):
+        if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "guide", "chat"):
             return parsed, used_lbl
         return None, "deterministic_router"
 

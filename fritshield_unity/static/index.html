@@ -369,7 +369,10 @@
           <h2 id="guide-title">FritShield Unity HUD &mdash; Quick User&rsquo;s Guide</h2>
           <span class="muted">Plain-English legend for HUD controls, symbols, acronyms, adaptive GenUI v2, and safety guardrails (full guide: <code>docs/UNITY_HUD_USERS_GUIDE.md</code>)</span>
         </div>
-        <button id="btn-close-guide" class="btn btn-danger btn-sm" type="button">Close (Esc)</button>
+        <div class="btn-row">
+          <button id="btn-guide-modal-open-coach" class="btn btn-emerald btn-sm" type="button">Open Docked Coach &amp; Pin to Grid</button>
+          <button id="btn-close-guide" class="btn btn-danger btn-sm" type="button">Close (Esc)</button>
+        </div>
       </div>
 
       <div class="g-tabs-bar" role="tablist" aria-label="User Guide Sections">
@@ -504,6 +507,55 @@
       </div>
     </div>
   </div>
+
+  <!-- Sticky Floating Context-Aware User Guide & Interactive Coach Dock -->
+  <div id="sticky-guide-dock" class="sticky-guide-dock" role="region" aria-label="Interactive User Guide and Coach">
+    <button id="btn-sticky-guide-coach" class="sticky-coach-btn" type="button" title="Open context-aware User Guide &amp; Interactive Coach Drawer (Shift+?)">
+      <span class="sticky-coach-icon" aria-hidden="true">?</span>
+      <span class="sticky-coach-text">
+        <strong>Guide &amp; Coach</strong>
+        <span id="sticky-coach-hint" class="sticky-coach-hint">Guide: HUD Visual Tour</span>
+      </span>
+    </button>
+    <button id="btn-sticky-guide-pin" class="sticky-pin-btn" type="button" title="Manifest the context-matched User Guide section directly inside your live GenUI grid">
+      Pin to Grid
+    </button>
+  </div>
+
+  <!-- Docked Slide-Over Context-Aware User Guide & Interactive AI Coach Drawer -->
+  <aside id="guide-coach-drawer" class="coach-drawer hidden" role="complementary" aria-label="FritShield Unity Interactive Guide Coach">
+    <div class="coach-header">
+      <div>
+        <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:1rem;">Unity HUD Coach</h2>
+          <span id="coach-context-badge" class="pill pill-cyan">CONTEXT MATCH</span>
+        </div>
+        <div id="coach-context-reason" class="muted" style="font-size:0.75rem;margin-top:0.15rem;">Adapts to your active workspace, presets &amp; approvals</div>
+      </div>
+      <div class="btn-row">
+        <button id="btn-coach-pin-section" class="btn btn-emerald btn-xs" type="button" title="Manifest this section as an interactive panel in your live GenUI grid">Pin to GenUI Grid</button>
+        <button id="btn-close-coach-drawer" class="btn btn-danger btn-xs" type="button">Close (Esc)</button>
+      </div>
+    </div>
+
+    <div class="coach-search-bar">
+      <input id="coach-search-input" class="compact-input" type="search" placeholder="Search guide, symbols, or acronyms (e.g. LKG, PKEXEC, BRIDGE, GenUI, tunnel)..." autocomplete="off">
+    </div>
+
+    <div id="coach-section-pills" class="coach-section-pills" role="tablist" aria-label="User Guide Sections"></div>
+
+    <div id="coach-drawer-body" class="coach-drawer-body">
+      <div class="muted">Loading User&rsquo;s Guide&hellip;</div>
+    </div>
+
+    <div class="coach-ask-footer">
+      <div id="coach-ask-reply" class="coach-ask-reply hidden"></div>
+      <form id="coach-ask-form" class="coach-ask-form">
+        <input id="coach-ask-input" class="compact-input" type="text" placeholder="Ask the AI Coach anything about this HUD..." autocomplete="off">
+        <button class="btn btn-primary btn-sm" type="submit">Ask AI</button>
+      </form>
+    </div>
+  </aside>
 
   <script src="/app.js"></script>
 </body>

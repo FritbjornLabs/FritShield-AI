@@ -787,3 +787,240 @@ code { font-family: var(--mono); font-size: 0.85em; color: var(--cyan); }
   padding: 0.6rem 0.7rem;
 }
 
+/* Sticky Floating Context-Aware User Guide & Coach Dock */
+main.shell {
+  padding-bottom: 5.25rem;
+}
+.sticky-guide-dock {
+  position: fixed;
+  right: 1.25rem;
+  bottom: 1.25rem;
+  z-index: 48;
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0.35rem;
+  padding: 0.28rem;
+  border-radius: 999px;
+  background: rgba(8, 17, 33, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.72), 0 0 0 1px rgba(34, 211, 238, 0.14);
+  backdrop-filter: blur(10px);
+  transition: transform 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.sticky-guide-dock:hover {
+  transform: translateY(-2px);
+  border-color: var(--cyan);
+  box-shadow: 0 14px 32px rgba(2, 6, 23, 0.8), 0 0 18px rgba(34, 211, 238, 0.22);
+}
+.sticky-guide-dock.tone-gold {
+  border-color: rgba(251, 191, 36, 0.78);
+  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.75), 0 0 18px rgba(251, 191, 36, 0.24);
+}
+.sticky-guide-dock.tone-emerald {
+  border-color: rgba(52, 211, 153, 0.72);
+  box-shadow: 0 10px 28px rgba(2, 6, 23, 0.75), 0 0 18px rgba(52, 211, 153, 0.22);
+}
+.sticky-coach-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  padding: 0.35rem 0.65rem 0.35rem 0.4rem;
+  border-radius: 999px;
+  cursor: pointer;
+  text-align: left;
+}
+.sticky-coach-icon {
+  width: 2rem;
+  height: 2rem;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 0.98rem;
+  background: linear-gradient(135deg, var(--cyan), var(--emerald));
+  color: #04101f;
+  flex-shrink: 0;
+}
+.sticky-guide-dock.tone-gold .sticky-coach-icon {
+  background: linear-gradient(135deg, var(--gold), #f59e0b);
+}
+.sticky-coach-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.18;
+}
+.sticky-coach-text strong {
+  font-size: 0.82rem;
+  color: #f8fafc;
+}
+.sticky-coach-hint {
+  font-size: 0.71rem;
+  color: var(--cyan);
+  max-width: 205px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sticky-guide-dock.tone-gold .sticky-coach-hint {
+  color: var(--gold);
+}
+.sticky-guide-dock.tone-emerald .sticky-coach-hint {
+  color: var(--emerald);
+}
+.sticky-pin-btn {
+  background: rgba(52, 211, 153, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  color: var(--emerald);
+  border-radius: 999px;
+  padding: 0.32rem 0.78rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.sticky-pin-btn:hover {
+  background: rgba(52, 211, 153, 0.28);
+  color: #ecfdf5;
+}
+
+/* Docked Slide-Over User Guide & Coach Drawer */
+.coach-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(510px, 95vw);
+  z-index: 56;
+  background: #081121;
+  border-left: 1px solid rgba(56, 189, 248, 0.48);
+  box-shadow: -14px 0 38px rgba(2, 6, 23, 0.76);
+  display: flex;
+  flex-direction: column;
+}
+.coach-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.85rem 1rem 0.65rem;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 22, 42, 0.92);
+}
+.coach-search-bar {
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+.coach-search-bar input {
+  width: 100%;
+}
+.coach-section-pills {
+  display: flex;
+  gap: 0.32rem;
+  flex-wrap: wrap;
+  padding: 0.55rem 1rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  background: rgba(5, 11, 20, 0.65);
+}
+.coach-sec-pill {
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.71rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.coach-sec-pill:hover {
+  border-color: var(--cyan);
+  color: var(--text);
+}
+.coach-sec-pill.active {
+  background: rgba(34, 211, 238, 0.18);
+  border-color: var(--cyan);
+  color: var(--cyan);
+}
+.coach-sec-pill.recommended:not(.active) {
+  border-color: rgba(52, 211, 153, 0.55);
+  color: var(--emerald);
+}
+.coach-drawer-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.85rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  font-size: 0.82rem;
+  line-height: 1.48;
+}
+.coach-sub-card {
+  background: #0a1426;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+}
+.coach-sub-card strong {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--cyan);
+  margin-bottom: 0.2rem;
+}
+.coach-bullets {
+  margin: 0.2rem 0 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+.coach-try-box {
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  border-radius: 8px;
+  padding: 0.6rem 0.7rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.coach-ask-footer {
+  border-top: 1px solid var(--border);
+  padding: 0.65rem 1rem 0.8rem;
+  background: rgba(11, 22, 42, 0.96);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.coach-ask-form {
+  display: flex;
+  gap: 0.45rem;
+}
+.coach-ask-form input {
+  flex: 1;
+}
+.coach-ask-reply {
+  background: #050b16;
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  border-radius: 8px;
+  padding: 0.55rem 0.65rem;
+  font-size: 0.78rem;
+  max-height: 175px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+@media (max-width: 640px) {
+  .sticky-guide-dock {
+    right: 0.65rem;
+    bottom: 0.65rem;
+  }
+  .sticky-coach-hint {
+    max-width: 135px;
+  }
+}
+
