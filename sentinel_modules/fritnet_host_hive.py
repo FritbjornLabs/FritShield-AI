@@ -670,7 +670,9 @@ class FritnetHostHive:
         return count
 
     def get_c2_pubkey_info(self) -> Dict[str, str]:
-        """Returns PEM + SHA-256 fingerprint of the Host's Ed25519 C2 public key if configured."""
+        """Returns PEM, raw base64 public key, and SHA-256 fingerprint of the Host's Ed25519 C2 public key."""
+        import base64
+
         candidates: List[str] = []
         if self.c2_privkey_path:
             priv_dir = os.path.dirname(os.path.abspath(self.c2_privkey_path))
@@ -682,10 +684,35 @@ class FritnetHostHive:
                     with open(pub_path, "rb") as pf:
                         raw = pf.read()
                     if b"BEGIN PUBLIC KEY" in raw:
-                        return {
+                        pub_b64 = ""
+                        try:
+                            from cryptography.hazmat.primitives import serialization
+                            pub_obj = serialization.load_pem_public_key(raw)
+                            raw32 = pub_obj.public_bytes(
+                                encoding=serialization.Encoding.Raw,
+                                format=serialization.PublicFormat.Raw,
+                            )
+                            pub_b64 = base64.b64encode(raw32).decode("ascii")
+                        except Exception:
+                            # Fallback for standard 44-byte Ed25519 SubjectPublicKeyInfo DER (12-byte header + 32-byte raw key)
+                            b64_lines = [
+                                ln.strip()
+                                for ln in raw.decode("utf-8", errors="ignore").splitlines()
+                                if ln.strip() and not ln.strip().startswith("-----")
+                            ]
+                            try:
+                                der = base64.b64decode("".join(b64_lines))
+                                if len(der) == 44:
+                                    pub_b64 = base64.b64encode(der[-32:]).decode("ascii")
+                            except Exception:
+                                pub_b64 = ""
+                        out: Dict[str, str] = {
                             "host_pubkey_pem": raw.decode("utf-8"),
                             "host_pubkey_fingerprint": hashlib.sha256(raw).hexdigest()[:16],
                         }
+                        if pub_b64:
+                            out["host_pubkey_b64"] = pub_b64
+                        return out
             except OSError:
                 continue
         return {}

@@ -150,6 +150,8 @@ class UnityRuntime:
         )
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.token = secrets.token_hex(32)
+        self._bootstrap_tickets: Dict[str, float] = {}
+        self._cookie_sessions: set[str] = set()
         from sentinel_modules.policy_service import (
             DEFAULT_SAFE_MODE_LOCK,
             PolicyApprovalService,
@@ -221,6 +223,47 @@ class UnityRuntime:
             }
         ]
         self.audit.append("unity_hud_started", {"role": role, "sandbox_mode": self.sandbox_mode, "version": __version__})
+
+    def issue_bootstrap_ticket(self, ttl_sec: float = 30.0) -> Tuple[str, int]:
+        """Issues a short-lived, single-use browser bootstrap ticket so `self.token` never enters browser argv."""
+        now = time.time()
+        ttl = max(5, min(60, int(ttl_sec)))
+        ticket = secrets.token_hex(32)
+        with self._lock:
+            expired = [k for k, exp in self._bootstrap_tickets.items() if exp <= now]
+            for k in expired:
+                self._bootstrap_tickets.pop(k, None)
+            if len(self._bootstrap_tickets) >= 32:
+                oldest = sorted(self._bootstrap_tickets.items(), key=lambda kv: kv[1])[:8]
+                for k, _ in oldest:
+                    self._bootstrap_tickets.pop(k, None)
+            self._bootstrap_tickets[ticket] = now + ttl
+        return ticket, ttl
+
+    def consume_bootstrap_ticket(self, ticket: str) -> Optional[str]:
+        """Atomically consumes a single-use bootstrap ticket and mints an isolated HttpOnly session cookie."""
+        cand = str(ticket or "").strip()
+        if not cand:
+            return None
+        now = time.time()
+        with self._lock:
+            exp = self._bootstrap_tickets.pop(cand, None)
+            if exp is None or exp <= now:
+                return None
+            cookie_val = secrets.token_hex(32)
+            if len(self._cookie_sessions) >= 64:
+                self._cookie_sessions.pop()
+            self._cookie_sessions.add(cookie_val)
+            return cookie_val
+
+    def verify_session_cookie(self, cookie_val: str) -> bool:
+        cand = str(cookie_val or "").strip()
+        if not cand:
+            return False
+        if hmac.compare_digest(cand, self.token):
+            return True
+        with self._lock:
+            return any(hmac.compare_digest(cand, s) for s in self._cookie_sessions)
 
     def apply_blueprint(self, blueprint: Dict[str, Any], *, source: str = "genui") -> Dict[str, Any]:
         allowed_ids = {s["id"] for s in self.executor.list_skills()}
@@ -651,7 +694,7 @@ def create_unity_server(
             if supplied and hmac.compare_digest(supplied, rt.token):
                 return True
             cookie_tok = self._extract_session_cookie()
-            return bool(cookie_tok) and hmac.compare_digest(cookie_tok, rt.token)
+            return rt.verify_session_cookie(cookie_tok)
 
         def _check_mutating_auth(self) -> bool:
             if not self._check_host_header():
@@ -665,7 +708,7 @@ def create_unity_server(
             if supplied and hmac.compare_digest(supplied, rt.token):
                 return True
             cookie_tok = self._extract_session_cookie()
-            return bool(cookie_tok) and hmac.compare_digest(cookie_tok, rt.token)
+            return rt.verify_session_cookie(cookie_tok)
 
         def _read_json_body(self) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
@@ -686,21 +729,24 @@ def create_unity_server(
             parsed_url = urlparse(self.path)
             path = parsed_url.path
             if path in ("/", "/index.html"):
-                # Authenticated bootstrap: exchange ?token=<ephemeral> for HttpOnly SameSite=Strict session cookie
-                # and redirect to / so the token is never injected into unauthenticated HTML or left in the URL.
+                # Single-use bootstrap ticket exchange: consumes ?ticket=<one-time-30s> atomically,
+                # mints an isolated HttpOnly SameSite=Strict session cookie, and redirects to / so
+                # the long-lived HUD session token NEVER appears in browser process argv or URLs.
                 qs = parse_qs(parsed_url.query or "")
-                boot_tok = (qs.get("token") or [""])[0].strip()
-                if boot_tok and hmac.compare_digest(boot_tok, rt.token):
-                    self.send_response(HTTPStatus.SEE_OTHER)
-                    self.send_header("Location", "/")
-                    self.send_header(
-                        "Set-Cookie",
-                        f"fritshield_unity_session={rt.token}; HttpOnly; SameSite=Strict; Path=/",
-                    )
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
+                boot_ticket = (qs.get("ticket") or [""])[0].strip()
+                if boot_ticket:
+                    cookie_val = rt.consume_bootstrap_ticket(boot_ticket)
+                    if cookie_val:
+                        self.send_response(HTTPStatus.SEE_OTHER)
+                        self.send_header("Location", "/")
+                        self.send_header(
+                            "Set-Cookie",
+                            f"fritshield_unity_session={cookie_val}; HttpOnly; SameSite=Strict; Path=/",
+                        )
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                 self._send_file(STATIC_DIR / "index.html", "text/html; charset=utf-8", inject_token=False)
                 return
             if path == "/styles.css":
@@ -897,6 +943,16 @@ def create_unity_server(
                         paths=[str(p) for p in paths],
                     )
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/v1/auth/bootstrap-ticket":
+                    # Only the holder of the 0600 file-backed X-Unity-Token may mint a one-time browser ticket.
+                    supplied_hdr = (self.headers.get("X-Unity-Token") or "").strip()
+                    if not supplied_hdr or not hmac.compare_digest(supplied_hdr, rt.token):
+                        self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "x_unity_token_required"})
+                        return
+                    ticket, ttl = rt.issue_bootstrap_ticket(ttl_sec=30.0)
+                    self._send_json(HTTPStatus.OK, {"ok": True, "ticket": ticket, "expires_in": ttl})
                     return
 
                 if path == "/api/v1/ai/ask":

@@ -1,0 +1,17 @@
+rules:
+  - id: fritshield.optional-signature-verification-bypass
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Signature verification must fail closed when a signature is missing.
+      Never guard verification with `and $OBJ.get("signature") and not ...`.
+    pattern-either:
+      - pattern: |
+          if ... and $OBJ.get("signature") and not $VERIFY(...):
+              ...
+      - pattern: |
+          if $OBJ.get("signature") and not $VERIFY(...):
+              ...
+      - pattern: |
+          if ... and $OBJ.get("ed25519_signature") and not $VERIFY(...):
+              ...

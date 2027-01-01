@@ -22,15 +22,20 @@ _run_verified_vendor_installer() {
         echo "ERROR: ${name} installer SHA-256 mismatch (expected ${expected_sha256}, got ${actual_sha256})." >&2
         return 1
     fi
-    if [ "${FRITSHIELD_BOOTSTRAP_AUTO_INSTALL:-0}" != "1" ]; then
+    if [ "${FRITSHIELD_BOOTSTRAP_AUTO_INSTALL:-0}" = "1" ]; then
+        if [ -z "$expected_sha256" ]; then
+            echo "ERROR: FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 requires a pinned SHA-256 checksum for ${name} (set OLLAMA_INSTALL_SHA256 / OPENCODE_INSTALL_SHA256)." >&2
+            return 1
+        fi
+    else
         if [ -t 0 ]; then
             read -r -p "Verify & run ${name} installer (sha256=${actual_sha256})? [y/N]: " reply
             case "$reply" in
                 [yY]|[yY][eE][sS]) ;;
-                *) echo "Skipped ${name} installer. Re-run with FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 to auto-confirm."; return 1 ;;
+                *) echo "Skipped ${name} installer. Re-run with a pinned SHA-256 and FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 to auto-confirm."; return 1 ;;
             esac
         else
-            echo "ERROR: Refusing non-interactive vendor install for ${name} without FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1 or SHA-256." >&2
+            echo "ERROR: Refusing non-interactive vendor install for ${name} without pinned SHA-256 and FRITSHIELD_BOOTSTRAP_AUTO_INSTALL=1." >&2
             return 1
         fi
     fi

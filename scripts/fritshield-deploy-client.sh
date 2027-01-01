@@ -28,8 +28,8 @@ SUDOERS_FILE="/etc/sudoers.d/fritshield-audit"
 CURRENT_USER="${SUDOERS_USER:-$USER}"
 
 if [ ! -f "$SUDOERS_FILE" ]; then
-    echo "[*] Granting seamless read-only audit privileges to $CURRENT_USER..."
-    echo "$CURRENT_USER ALL=(ALL) NOPASSWD: /usr/sbin/ufw status, /usr/bin/systemctl status *" | sudo tee "$SUDOERS_FILE" > /dev/null
+    echo "[*] Granting least-privilege read-only audit privileges to $CURRENT_USER..."
+    printf '%s ALL=(ALL) NOPASSWD: /usr/sbin/ufw status, /usr/bin/systemctl status sentinel-healer.service, /usr/bin/systemctl status fritnet-client-ai.service, /usr/bin/systemctl status fritshield-updater.service, /usr/bin/systemctl status auditd.service, /usr/bin/systemctl status ufw.service, /usr/bin/systemctl status ollama.service, /usr/bin/systemctl status clamav-freshclam.service\n' "$CURRENT_USER" | sudo tee "$SUDOERS_FILE" > /dev/null
     sudo chmod 440 "$SUDOERS_FILE"
 fi
 

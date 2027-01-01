@@ -244,7 +244,9 @@ _BLOCKED_BASH_PATTERNS = (
     re.compile(r"\b(sudo|pkexec|doas|su)\b"),
     re.compile(r"\b(nc|ncat|netcat)\s+.*-e\b"),
     re.compile(r"/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+"),
-    re.compile(r"/etc/sentinel-healer/\.env|/etc/shadow|/\.ssh/id_"),
+    re.compile(r"/etc/sentinel-healer/\.env|/etc/shadow|/etc/gshadow|/etc/fritshield/|/\.ssh/|/\.gnupg/"),
+    re.compile(r"(?:hud_session\.token|hive_chat\.token|cloud_gemini\.key|cloud_keys\.json|/proc/[^/\s]+/(?:cmdline|environ))", re.IGNORECASE),
+    re.compile(r"\.(?:pem|key|ed25519|p12|pfx)(?:\s|$|['\"])", re.IGNORECASE),
     re.compile(r"\b(agent[-_]hands|hands-auto|hands-ollama|hands-gemini)\b"),
     re.compile(r"^\s*source\s+\S+:.*\$"),
 )

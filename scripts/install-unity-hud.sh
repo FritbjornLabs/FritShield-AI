@@ -368,9 +368,27 @@ fi
 
 LAUNCH_URL="${URL}"
 if [[ -f "${TOKEN_FILE}" && ! -L "${TOKEN_FILE}" ]]; then
-    SESSION_TOK="$(tr -d '[:space:]' < "${TOKEN_FILE}" 2>/dev/null || true)"
-    if [[ -n "${SESSION_TOK}" ]]; then
-        LAUNCH_URL="${URL%/}/?token=${SESSION_TOK}"
+    # Exchange the 0600 session token over loopback POST for a single-use, 30-second bootstrap
+    # ticket so the real session token NEVER enters curl or browser argv (/proc/<pid>/cmdline).
+    BOOT_TICKET="$(/usr/bin/python3 - "${TOKEN_FILE}" "${URL%/}/api/v1/auth/bootstrap-ticket" <<'PYTICKET' 2>/dev/null || true
+import json, sys, urllib.request
+tok = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+if not tok:
+    raise SystemExit(0)
+req = urllib.request.Request(
+    sys.argv[2],
+    data=b"{}",
+    headers={"Content-Type": "application/json", "X-Unity-Token": tok},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=2) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+if data.get("ok") and data.get("ticket"):
+    print(data["ticket"])
+PYTICKET
+)"
+    if [[ -n "${BOOT_TICKET}" ]]; then
+        LAUNCH_URL="${URL%/}/?ticket=${BOOT_TICKET}"
     fi
 fi
 

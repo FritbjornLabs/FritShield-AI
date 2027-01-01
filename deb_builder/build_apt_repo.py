@@ -62,7 +62,7 @@ APT_KEYRING_FILENAME = "fritshield-archive-keyring.gpg"
 APT_KEYRING_PATH = f"/etc/apt/keyrings/{APT_KEYRING_FILENAME}"
 
 
-def _build_install_workstation_script(apt_base_url: str) -> str:
+def _build_install_workstation_script(apt_base_url: str, keyring_sha256: str = "") -> str:
     return f"""#!/usr/bin/env bash
 # install-workstation.sh — Zero-Clone APT Workstation Node Installer for FritShield
 # Installs ONLY the lightweight Workstation Node package (fritshield-unity-node) via APT
@@ -71,9 +71,12 @@ set -euo pipefail
 
 APT_BASE_URL="${{FRITSHIELD_APT_URL:-{apt_base_url.rstrip('/')}}}"
 KEYRING_PATH="{APT_KEYRING_PATH}"
+EXPECTED_KEYRING_SHA256="${{FRITSHIELD_KEYRING_SHA256:-{keyring_sha256}}}"
 
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root: curl -fsSL ${{APT_BASE_URL}}/install-workstation.sh | sudo bash -s -- [options]" >&2
+    echo "Download, inspect, and run as root:" >&2
+    echo "  curl -fsSL --proto '=https' --tlsv1.2 ${{APT_BASE_URL}}/install-workstation.sh -o /tmp/install-workstation.sh" >&2
+    echo "  sudo bash /tmp/install-workstation.sh [options]" >&2
     exit 1
 fi
 
@@ -97,12 +100,27 @@ NOTICE
 
 install -d -m 0755 /etc/apt/keyrings /etc/apt/sources.list.d
 if [ ! -s "${{KEYRING_PATH}}" ]; then
-    if ! curl -fsSL "${{APT_BASE_URL}}/{APT_KEYRING_FILENAME}" -o "${{KEYRING_PATH}}"; then
-        rm -f "${{KEYRING_PATH}}"
+    TMP_KR="$(mktemp /tmp/fritshield-keyring.XXXXXX.gpg)"
+    trap 'rm -f "$TMP_KR"' EXIT
+    if ! curl -fsSL --proto '=https' --tlsv1.2 "${{APT_BASE_URL}}/{APT_KEYRING_FILENAME}" -o "$TMP_KR"; then
+        rm -f "$TMP_KR"
         echo "[ERROR] Missing APT archive keyring ${{KEYRING_PATH}} (and ${{APT_BASE_URL}}/{APT_KEYRING_FILENAME} not yet published)." >&2
         echo "        Provision the verified FritShield archive keyring at ${{KEYRING_PATH}} before running apt-get." >&2
         exit 1
     fi
+    if [ -n "${{EXPECTED_KEYRING_SHA256}}" ]; then
+        GOT_KR_SHA="$(sha256sum "$TMP_KR" | awk '{{print $1}}')"
+        if [ "$GOT_KR_SHA" != "${{EXPECTED_KEYRING_SHA256}}" ]; then
+            rm -f "$TMP_KR"
+            echo "[ERROR] APT keyring SHA-256 mismatch (expected ${{EXPECTED_KEYRING_SHA256}}, got $GOT_KR_SHA)." >&2
+            exit 1
+        fi
+    elif [ "${{FRITSHIELD_ALLOW_UNPINNED_KEYRING:-0}}" != "1" ]; then
+        rm -f "$TMP_KR"
+        echo "[ERROR] Refusing unpinned APT keyring download without FRITSHIELD_KEYRING_SHA256 (or pre-provision ${{KEYRING_PATH}})." >&2
+        exit 1
+    fi
+    mv "$TMP_KR" "${{KEYRING_PATH}}"
     chmod 0644 "${{KEYRING_PATH}}"
 fi
 
@@ -233,8 +251,9 @@ def build_static_apt_repo(
                 os.chmod(keyring_out, 0o644)
                 break
 
+    kr_sha = hashlib.sha256(keyring_out.read_bytes()).hexdigest() if keyring_out.is_file() else ""
     inst_script_path = apt_dir / "install-workstation.sh"
-    inst_script_path.write_text(_build_install_workstation_script(apt_base_url), encoding="utf-8")
+    inst_script_path.write_text(_build_install_workstation_script(apt_base_url, keyring_sha256=kr_sha), encoding="utf-8")
     os.chmod(inst_script_path, 0o755)  # nosec B103 - packaged installer script must be world-executable (root-owned)
 
     result_paths: Dict[str, Path] = {

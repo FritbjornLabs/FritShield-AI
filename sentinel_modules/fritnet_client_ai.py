@@ -2839,20 +2839,66 @@ class FritnetClientAI:
         """
         Executes a non-sensitive `hive_task_delegation` task if workstation resources permit.
         Returns a signed updated `hive_task_delegation` envelope.
+        Fail-closed: requires a valid HMAC signature whenever node token(s) are configured,
+        enforces target-node binding, and rejects replayed task IDs.
         """
         ok, msg = validate_hive_task_delegation(task)
         if not ok:
             raise ValueError(msg)
-        if self.get_candidate_tokens() and task.get("signature") and not self._verify_any_token(task):
+        if self.get_candidate_tokens():
+            raw_sig = task.get("signature")
+            if not isinstance(raw_sig, str) or not raw_sig.strip():
+                return build_hive_task_delegation(
+                    task_id=task["task_id"],
+                    task_type=task["task_type"],
+                    payload=task["payload"],
+                    assigned_to=self.node_id,
+                    status="rejected",
+                    result={"error": "missing_signature"},
+                    token=self.token or None,
+                )
+            if not self._verify_any_token(task):
+                return build_hive_task_delegation(
+                    task_id=task["task_id"],
+                    task_type=task["task_type"],
+                    payload=task["payload"],
+                    assigned_to=self.node_id,
+                    status="rejected",
+                    result={"error": "invalid_signature"},
+                    token=self.token or None,
+                )
+
+        assigned = str(task.get("assigned_to") or "").strip()
+        if assigned and assigned not in ("*", self.node_id):
             return build_hive_task_delegation(
                 task_id=task["task_id"],
                 task_type=task["task_type"],
                 payload=task["payload"],
                 assigned_to=self.node_id,
                 status="rejected",
-                result={"error": "invalid_signature"},
+                result={"error": "wrong_target_node"},
                 token=self.token or None,
             )
+
+        seen_ids = getattr(self, "_seen_task_ids", None)
+        if seen_ids is None:
+            seen_ids = []
+            self._seen_task_ids = seen_ids
+        tid_str = str(task.get("task_id") or "")
+        if tid_str and tid_str in seen_ids:
+            return build_hive_task_delegation(
+                task_id=task["task_id"],
+                task_type=task["task_type"],
+                payload=task["payload"],
+                assigned_to=self.node_id,
+                status="rejected",
+                result={"error": "task_replay_detected"},
+                token=self.token or None,
+            )
+        if tid_str:
+            seen_ids.append(tid_str)
+            if len(seen_ids) > 512:
+                del seen_ids[: len(seen_ids) - 512]
 
         ttype = task["task_type"]
         payload = task.get("payload", {})

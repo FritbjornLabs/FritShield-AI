@@ -396,6 +396,7 @@ def _build_webapp_ui_launcher() -> str:
 set -euo pipefail
 URL="${FRITSHIELD_UNITY_URL:-http://127.0.0.1:8797/}"
 HEALTH_URL="${URL%/}/api/v1/health"
+TOKEN_FILE="${HOME}/.local/state/fritshield-unity/hud_session.token"
 PROFILE_DIR="${HOME}/.local/state/fritshield-unity/webapp-profile"
 
 is_healthy() {
@@ -424,11 +425,35 @@ if ! is_healthy && [ -x /usr/bin/fritshield-unity-hud ]; then
     done
 fi
 
+LAUNCH_URL="${URL}"
+if [ -f "${TOKEN_FILE}" ] && [ ! -L "${TOKEN_FILE}" ]; then
+    BOOT_TICKET="$(/usr/bin/python3 - "${TOKEN_FILE}" "${URL%/}/api/v1/auth/bootstrap-ticket" <<'PYTICKET' 2>/dev/null || true
+import json, sys, urllib.request
+tok = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+if not tok:
+    raise SystemExit(0)
+req = urllib.request.Request(
+    sys.argv[2],
+    data=b"{}",
+    headers={"Content-Type": "application/json", "X-Unity-Token": tok},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=2) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+if data.get("ok") and data.get("ticket"):
+    print(data["ticket"])
+PYTICKET
+)"
+    if [ -n "${BOOT_TICKET}" ]; then
+        LAUNCH_URL="${URL%/}/?ticket=${BOOT_TICKET}"
+    fi
+fi
+
 for browser in google-chrome google-chrome-stable chromium chromium-browser brave-browser microsoft-edge microsoft-edge-stable; do
     if command -v "${browser}" >/dev/null 2>&1; then
         mkdir -p "${PROFILE_DIR}"
         exec "${browser}" \
-            --app="${URL}" \
+            --app="${LAUNCH_URL}" \
             --user-data-dir="${PROFILE_DIR}" \
             --class=FritShieldUnity \
             --window-size=1320,860 \
@@ -437,7 +462,7 @@ for browser in google-chrome google-chrome-stable chromium chromium-browser brav
 done
 
 if command -v xdg-open >/dev/null 2>&1; then
-    exec xdg-open "${URL}"
+    exec xdg-open "${LAUNCH_URL}"
 fi
 echo "FritShield Unity HUD: ${URL}"
 """
