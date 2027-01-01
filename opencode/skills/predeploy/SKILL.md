@@ -17,3 +17,8 @@ Before reporting a task complete, committing, pushing, or running `deb_builder/`
 2. If it exits non-zero, inspect every finding reported by Bandit, Semgrep, and Trivy.
 3. Fix each real vulnerability in code (do not silence rules with `# nosec`, `nosemgrep`, or `.trivyignore` without explicit user approval explaining why the finding is a false positive).
 4. Re-run until it exits `0`, and include the final pass summary in your completion report.
+
+## Git hook
+`scripts/install-githooks.sh` enables `.githooks/` for a clone (`core.hooksPath`). The
+`pre-push` hook chains to the global privacy guard, then runs the same gate and blocks
+the push on failure. Never bypass it (`--no-verify`) without explicit user approval.
