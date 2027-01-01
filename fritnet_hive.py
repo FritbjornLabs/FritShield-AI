@@ -139,7 +139,7 @@ def ensure_fritshield_state_ownership(
     if etc_dir and os.path.isdir(etc_dir) and not os.path.islink(etc_dir):
         _safe_chown(etc_dir, 0, gid)
         try:
-            os.chmod(etc_dir, 0o750)
+            os.chmod(etc_dir, 0o750)  # nosec B103 - config dir is owner rwx, group r-x only; no world access
         except OSError:
             pass
 

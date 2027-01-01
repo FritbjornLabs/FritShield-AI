@@ -13,8 +13,7 @@ echo "=== Security Scan Target: $TARGET ==="
 # 1. Bandit (Python AST security checks: Medium/High severity, Medium/High confidence)
 if command -v bandit >/dev/null 2>&1; then
   echo "--- [1/3] Bandit ---"
-  if ! bandit -r "$TARGET" -ll -ii \
-    -x "*/.git/*,*/.venv/*,*/venv/*,*/__pycache__/*,*/node_modules/*"; then
+  if ! bandit -r "$TARGET" -ll -ii -c "$SCRIPT_DIR/bandit.yaml"; then
     FAILED=1
   fi
 else

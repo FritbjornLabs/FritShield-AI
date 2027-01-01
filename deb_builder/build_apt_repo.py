@@ -235,7 +235,7 @@ def build_static_apt_repo(
 
     inst_script_path = apt_dir / "install-workstation.sh"
     inst_script_path.write_text(_build_install_workstation_script(apt_base_url), encoding="utf-8")
-    os.chmod(inst_script_path, 0o755)
+    os.chmod(inst_script_path, 0o755)  # nosec B103 - packaged installer script must be world-executable (root-owned)
 
     result_paths: Dict[str, Path] = {
         "apt_dir": apt_dir,

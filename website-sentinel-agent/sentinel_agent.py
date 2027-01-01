@@ -829,7 +829,7 @@ def check_remote_persistence() -> str:
             connect_kwargs["password"] = HOST_PASSWORD
         ssh.connect(**connect_kwargs)
         cmd = "echo '=== CRONTAB ==='; crontab -l 2>&1; echo '=== PHP PROCESSES ==='; ps aux | grep -i php"
-        _, stdout, stderr = ssh.exec_command(cmd, timeout=SFTP_TIMEOUT)
+        _, stdout, stderr = ssh.exec_command(cmd, timeout=SFTP_TIMEOUT)  # nosec B601 - command is a fixed constant string; no external input
         out = stdout.read().decode("utf-8", errors="replace").strip()
         err = stderr.read().decode("utf-8", errors="replace").strip()
         if "rssh" in err.lower() or "allowed commands: sftp" in err.lower():
