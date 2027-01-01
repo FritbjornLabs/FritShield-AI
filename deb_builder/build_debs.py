@@ -732,8 +732,13 @@ def build_deb(role: str, out_dir: Path, version: str = PKG_VERSION) -> Path:
         etc_dir = root / "etc" / "fritshield-unity"
         sudoers_dir = root / "etc" / "sudoers.d"
 
-        # 1. Hicolor icons + WebApp UI launcher across all Unity .deb packages
+        # 1. Hicolor icons, offline User's Guide + WebApp UI launcher across all Unity .deb packages
         _install_hicolor_icons(root)
+        _copy_file(
+            REPO_ROOT / "docs" / "UNITY_HUD_USERS_GUIDE.md",
+            root / "usr" / "share" / "doc" / pkg_name / "UNITY_HUD_USERS_GUIDE.md",
+            0o644,
+        )
         _write_text(bin_dir / "fritshield-unity-ui", _build_webapp_ui_launcher(), 0o755)
 
         if role == "unity":

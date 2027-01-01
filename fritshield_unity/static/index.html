@@ -10,16 +10,16 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="dot"></div>
+      <div class="dot" title="Loopback HUD server active on 127.0.0.1:8797"></div>
       <div>
-        <h1>FritShield Unity <span class="pill pill-gold">EXPERIMENTAL</span> <span id="role-pill" class="pill pill-emerald">HOST EDITION</span></h1>
-        <div class="sub">Zero-CLI Control Center &bull; Program-Aware CLI Dropdown &bull; True Composable GenUI v2 &bull; <span id="sandbox-pill">SANDBOX MODE</span></div>
+        <h1>FritShield Unity <span class="pill pill-gold" title="Adaptive GenUI v2 interface branch">EXPERIMENTAL</span> <span id="role-pill" class="pill pill-emerald" title="Active package capability scope (Host controls never appear on Node packages)">HOST EDITION</span></h1>
+        <div class="sub">Zero-CLI Control Center &bull; Program-Aware CLI Dropdown &bull; True Composable GenUI v2 &bull; <span id="sandbox-pill" title="LIVE MODE executes approved mutations on this machine; SANDBOX MODE simulates mutations safely">SANDBOX MODE</span></div>
       </div>
     </div>
     <div class="top-controls">
       <div class="role-switch" role="tablist" aria-label="HUD Views">
-        <button id="btn-page-deck" class="btn btn-sm active" type="button" role="tab" aria-selected="true">Command Deck</button>
-        <button id="btn-page-comms" class="btn btn-sm" type="button" role="tab" aria-selected="false">Fleet Comms &amp; Logs <span id="comms-alert-badge" class="pill pill-muted" style="margin-left:0.25rem;padding:0.05rem 0.4rem;">0</span></button>
+        <button id="btn-page-deck" class="btn btn-sm active" type="button" role="tab" aria-selected="true" title="Main GenUI workspace, Stage, Pipeline & Skillset">Command Deck</button>
+        <button id="btn-page-comms" class="btn btn-sm" type="button" role="tab" aria-selected="false" title="Full-screen Fleet AI Chat Room &amp; live journald broadcasts (badge shows active warnings/alerts)">Fleet Comms &amp; Logs <span id="comms-alert-badge" class="pill pill-muted" style="margin-left:0.25rem;padding:0.05rem 0.4rem;">0</span></button>
       </div>
       <button id="btn-cli-dropdown" class="btn btn-cli-toggle" type="button" aria-expanded="false" title="Open full-fledged Program-Aware Unity CLI dropdown (Ctrl+`)">
         <span class="cli-glyph">&gt;_</span> CLI Console <span class="kbd">Ctrl+`</span> <span id="cli-caret">&#9662;</span>
@@ -41,7 +41,8 @@
       </label>
       <button id="btn-ai-settings" class="btn btn-ghost btn-sm" type="button" title="Choose any local or BYOK AI model &amp; review third-party AS-IS AI disclosure">Model: <span id="lbl-ai-model">auto</span> &#9881;</button>
       <button id="btn-open-inspector" class="btn btn-ghost btn-sm" type="button" title="Inspect or live-edit the active GenUI v2 Blueprint JSON">{ } Blueprint JSON</button>
-      <span id="ledger-pill" class="pill pill-cyan">Ledger: --</span>
+      <button id="btn-open-guide" class="btn btn-ghost btn-sm" type="button" title="Open built-in HUD User Guide: symbols, acronyms, GenUI prompts &amp; shortcuts">? Guide</button>
+      <span id="ledger-pill" class="pill pill-cyan" title="SHA-256 hash-chained unity_audit.jsonl forensic ledger status and total entry count">Ledger: --</span>
     </div>
   </header>
 
@@ -80,6 +81,7 @@
         </div>
         <div class="cli-quick-group">
           <span class="muted">Knowledge:</span>
+          <button class="cli-pill cli-pill-know" data-cli-run="guide" type="button">guide</button>
           <button class="cli-pill cli-pill-know" data-cli-run="topics" type="button">topics</button>
           <button class="cli-pill cli-pill-know" data-cli-run="explain architecture" type="button">architecture</button>
           <button class="cli-pill cli-pill-know" data-cli-run="explain guardrails" type="button">guardrails</button>
@@ -107,15 +109,28 @@
   </section>
 
   <main class="shell">
+    <!-- Graceful Session Authentication Notice (shown only if opened directly without session bootstrap cookie) -->
+    <section id="auth-banner" class="panel approval-panel hidden" role="alert">
+      <div class="panel-head" style="margin-bottom:0.35rem;">
+        <h2>Loopback HUD Session Authentication Required</h2>
+        <span class="pill pill-gold">Zero-Argv HttpOnly Cookie</span>
+      </div>
+      <div style="font-size:0.84rem;line-height:1.45;">
+        For security, FritShield Unity HUD never embeds session tokens in URLs or plain HTML.
+        Open the HUD from your <strong>FritShield Unity HUD</strong> Desktop/App Menu icon or run
+        <code>fritshield-unity-ui</code> in a terminal so your private loopback session cookie is minted automatically.
+      </div>
+    </section>
+
     <!-- Live 2.5s Telemetry Vitals Bar (CPU, RAM, Disk, GPU, Net, Ollama, Bridge) -->
     <section id="live-vitals-bar" class="vitals-bar" aria-label="Live System Telemetry">
-      <div class="vital-item"><span class="muted">CPU</span><strong id="v-cpu">--%</strong></div>
-      <div class="vital-item"><span class="muted">RAM</span><strong id="v-ram">--%</strong></div>
-      <div class="vital-item"><span class="muted">DISK</span><strong id="v-disk">--%</strong></div>
-      <div class="vital-item hidden" id="v-gpu-wrap"><span class="muted">GPU</span><strong id="v-gpu">--%</strong></div>
-      <div class="vital-item"><span class="muted">NET</span><strong id="v-net">--</strong></div>
-      <div class="vital-item"><span class="muted">SNIPER AI</span><span id="v-ollama" class="pill pill-muted">--</span></div>
-      <div class="vital-item"><span class="muted">BRIDGE</span><span id="v-bridge" class="pill pill-muted">--</span></div>
+      <div class="vital-item" title="Live CPU utilization percentage and thermal sensor temperature"><span class="muted">CPU</span><strong id="v-cpu">--%</strong></div>
+      <div class="vital-item" title="Live system RAM usage percentage and megabytes used"><span class="muted">RAM</span><strong id="v-ram">--%</strong></div>
+      <div class="vital-item" title="Root filesystem (/) disk usage percentage"><span class="muted">DISK</span><strong id="v-disk">--%</strong></div>
+      <div class="vital-item hidden" id="v-gpu-wrap" title="NVIDIA GPU utilization and temperature via nvidia-smi"><span class="muted">GPU</span><strong id="v-gpu">--%</strong></div>
+      <div class="vital-item" title="Live non-loopback network throughput: ↓ receive (RX) and ↑ transmit (TX) in KB/s"><span class="muted">NET</span><strong id="v-net">--</strong></div>
+      <div class="vital-item" title="Local loopback Ollama / Sniper AI runtime (127.0.0.1:11434) and installed model count"><span class="muted">SNIPER AI</span><span id="v-ollama" class="pill pill-muted">--</span></div>
+      <div class="vital-item" title="Read-only Host bridge snapshot (/run/sentinel-console-bridge/snapshot.json): LIVE when streaming Sentinel Healer telemetry, STANDALONE otherwise"><span class="muted">BRIDGE</span><span id="v-bridge" class="pill pill-muted">--</span></div>
       <button id="btn-spawn-monitor" class="btn btn-ghost btn-xs" type="button" title="Generate Live System Monitor Workspace">Live Monitor UI</button>
     </section>
 
@@ -328,7 +343,7 @@
             </select>
             <input id="modal-cloud-model" class="compact-input" style="flex:1;min-width:170px;" type="text" placeholder="gemini-flash-lite-latest / claude-sonnet-4-5 / gpt-4.1-mini" autocomplete="off">
             <input id="modal-cloud-key" class="compact-input" style="flex:2;min-width:210px;" type="password" placeholder="Optional: paste BYOK API key for selected vendor (leave blank to keep)" autocomplete="off">
-            <button id="btn-clear-cloud-key" class="btn btn-ghost btn-sm" type="button">Clear Key</button>
+            <button id="btn-modal-clear-cloud-key" class="btn btn-ghost btn-sm" type="button">Clear Key</button>
           </div>
           <span class="muted" id="modal-cloud-key-status">Cloud keys: not configured</span>
         </label>
@@ -342,6 +357,131 @@
       <div id="ai-settings-msg" class="muted" style="margin-top:0.45rem;"></div>
       <div class="btn-row" style="margin-top:0.65rem;justify-content:flex-end;">
         <button id="btn-save-ai-settings" class="btn btn-emerald btn-sm" type="button">Save AI Choice</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Built-In HUD Quick Reference & Symbols/Acronyms Guide Modal -->
+  <div id="guide-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <div class="modal-card guide-modal-card">
+      <div class="panel-head">
+        <div>
+          <h2 id="guide-title">FritShield Unity HUD &mdash; Quick User&rsquo;s Guide</h2>
+          <span class="muted">Plain-English legend for HUD controls, symbols, acronyms, adaptive GenUI v2, and safety guardrails (full guide: <code>docs/UNITY_HUD_USERS_GUIDE.md</code>)</span>
+        </div>
+        <button id="btn-close-guide" class="btn btn-danger btn-sm" type="button">Close (Esc)</button>
+      </div>
+
+      <div class="g-tabs-bar" role="tablist" aria-label="User Guide Sections">
+        <button class="g-tab-btn active" data-guide-tab="map" type="button">HUD Map</button>
+        <button class="g-tab-btn" data-guide-tab="symbols" type="button">Symbols &amp; Colors</button>
+        <button class="g-tab-btn" data-guide-tab="acronyms" type="button">Acronyms (A&ndash;Z)</button>
+        <button class="g-tab-btn" data-guide-tab="genui" type="button">GenUI &amp; CLI</button>
+        <button class="g-tab-btn" data-guide-tab="guardrails" type="button">Safety Guardrails</button>
+      </div>
+
+      <div class="guide-body">
+        <div class="guide-pane" data-guide-pane="map">
+          <p class="muted" style="margin-top:0;">The Unity HUD runs strictly on local loopback (<code>127.0.0.1:8797</code>) and coordinates four layers in one window:</p>
+          <table class="g-table guide-table">
+            <thead><tr><th>Area</th><th>What It Controls</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Top Control Bar</strong></td><td>Switch views (<code>Command Deck</code> vs. <code>Fleet Comms &amp; Logs</code>), open <code>&gt;_ CLI Console (Ctrl+`)</code>, pick your AI Engine (6 modes), configure local/BYOK models (<code>Model &#9881;</code>), inspect <code>{ } Blueprint JSON</code>, and watch the SHA-256 <code>Ledger</code> badge.</td></tr>
+              <tr><td><strong>Live Vitals Bar</strong></td><td>Updates every 2.5 s (backs off to 60 s when idle): CPU %, RAM, Disk, optional NVIDIA GPU, Network RX/TX (<code>&darr;/&uarr;</code>), local <code>SNIPER AI</code> model count, <code>BRIDGE</code> status (<code>LIVE</code> vs <code>STANDALONE</code>), plus 1-click <code>Live Monitor UI</code>.</td></tr>
+              <tr><td><strong>Gold Approval Banner</strong></td><td>Auto-appears whenever a mutating or privileged action is requested. Shows the exact <code>argv</code> command preview before you click <code>Approve &amp; Run</code> (triggers desktop <code>pkexec</code> if root is required) or <code>Reject</code>.</td></tr>
+              <tr><td><strong>Emerald Tunnel Banner</strong></td><td>Auto-appears while an ephemeral BashCraft LAN SSH pop-up tunnel lease is active, with live TTL countdown and 1-click <code>Revoke &amp; Close Window</code>.</td></tr>
+              <tr><td><strong>GenUI v2 Studio</strong></td><td>Reshape the 12-column grid on command (<code>Generate New UI</code> or <code>Refine Current</code>), pick from 9 curated Presets, resize cards (<code>4</code> / <code>6</code> / <code>12</code>), <code>Undo/Redo</code>, or <code>Save View</code>.</td></tr>
+              <tr><td><strong>Command Stage</strong></td><td>Type plain English or <code>/command</code> (e.g. <code>/doctor</code>, <code>/scan /tmp</code>, <code>/craft ...</code>). Safe read-only checks auto-run and display clickable <em>Suggested Next Steps</em>.</td></tr>
+              <tr><td><strong>Fleet Chat &amp; Broadcasts</strong></td><td>Tamper-evident shared room for human operators, Host/Node AIs (<code>@host</code>, <code>@all</code>, <code>@&lt;node&gt;</code>), and live <code>journald</code> alerts with 4 quick filters.</td></tr>
+              <tr><td><strong>Pipeline &amp; Skillset</strong></td><td>Step through Host (6-stage) / Node (5-stage) verification and search every role-scoped governed skill (click <code>man</code> on any card for its manual page).</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="guide-pane hidden" data-guide-pane="symbols">
+          <table class="g-table guide-table">
+            <thead><tr><th>Symbol / Badge</th><th>Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><span style="color:var(--emerald);font-weight:700;">&#9679;</span> Green Dot</td><td>Local loopback HUD server is active on <code>127.0.0.1:8797</code>.</td></tr>
+              <tr><td><code>&gt;_</code> &amp; <code>Ctrl+`</code></td><td>Slide-down Program-Aware CLI Console (<code>&#9662;</code> closed / <code>&#9652;</code> open).</td></tr>
+              <tr><td><code>&#9881;</code> (Gear)</td><td>Open AI Model Selector, <code>0600</code> BYOK Cloud Key Vault &amp; third-party AS-IS notice.</td></tr>
+              <tr><td><code>{ }</code></td><td>Inspect, format, or live-edit the active GenUI v2 Blueprint JSON (XSS-validated).</td></tr>
+              <tr><td><code>&darr;</code> / <code>&uarr;</code> (NET)</td><td>Receive/Download (<code>RX</code>) and Transmit/Upload (<code>TX</code>) network speed in KB/s.</td></tr>
+              <tr><td><code>4</code> / <code>6</code> / <code>12</code></td><td>Panel column width on the 12-column grid: 1/3, half, or full width.</td></tr>
+              <tr><td><code>&larr;</code> / <code>&rarr;</code> &amp; <code>&times;</code></td><td>Undo / Redo layout changes; <code>&times;</code> removes a panel or deletes a saved view.</td></tr>
+              <tr><td><code>&#8682;</code> (Dropzone)</td><td>Drag-and-drop one-way <strong>Host &rarr; Node</strong> SSH file/folder transfer box (Node &rarr; Host blocked).</td></tr>
+              <tr><td><code>*</code></td><td>Broadcast wildcard targeting <strong>all paired workstations</strong>.</td></tr>
+              <tr><td><code>@host</code> / <code>@all</code></td><td>Mention routing in Fleet AI Chat Room (or <code>@&lt;node_id&gt;</code> for a specific workstation).</td></tr>
+              <tr><td><code>/cmd</code> &amp; <code>|</code></td><td>Slash commands on Stage/CLI; safe in-process CLI pipes (<code>| grep</code>, <code>| head</code>, <code>| tail</code>, <code>| count</code>, <code>| keys</code>).</td></tr>
+              <tr><td><code>:cmd</code></td><td>Inside a BashCraft Pop-Up Tunnel: <code>:kernel</code>, <code>:services</code>, <code>:audit</code>, <code>:net</code>, <code>:clam</code>, <code>:sudo</code>, <code>:shell</code>, <code>:send</code>, <code>:ai</code>, <code>:revoke</code>.</td></tr>
+            </tbody>
+          </table>
+          <div style="margin-top:0.65rem;display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+            <span class="muted">Color Semantics:</span>
+            <span class="pill pill-emerald">Emerald = Healthy / Active / Host / Approve</span>
+            <span class="pill pill-cyan">Cyan = Read-Only / Node / GenUI / Info</span>
+            <span class="pill pill-gold">Gold = Approval / Elevated / Warning</span>
+            <span class="pill pill-red">Red = Alert / Containment / Reject / Revoke</span>
+          </div>
+        </div>
+
+        <div class="guide-pane hidden" data-guide-pane="acronyms">
+          <table class="g-table guide-table">
+            <thead><tr><th>Acronym</th><th>Plain-English Meaning</th></tr></thead>
+            <tbody>
+              <tr><td><code>HUD</code></td><td><strong>Heads-Up Display</strong> &mdash; this centralized local-only control center (<code>127.0.0.1:8797</code>).</td></tr>
+              <tr><td><code>GenUI</code></td><td><strong>Generative UI (v2)</strong> &mdash; declarative JSON layout engine with 16 XSS-safe primitives &amp; 16 domain widgets.</td></tr>
+              <tr><td><code>Sniper</code></td><td>Compact local security AI (<code>fritshield-sniper</code> ~1 GB Host / <code>fritshield-sniper-node</code> ~400 MB Node) built for schema-strict planning &amp; safe abstention.</td></tr>
+              <tr><td><code>C2</code></td><td><strong>Command &amp; Control</strong> &mdash; Host-only <strong>Ed25519</strong>-signed directives (<code>ENFORCE_POSTURE</code>, <code>ATTEST_INTEGRITY</code>, <code>ROLLBACK_NODE</code>, etc.).</td></tr>
+              <tr><td><code>LKG</code></td><td><strong>Last-Known-Good</strong> &mdash; pre-upgrade cached <code>.deb</code> &amp; git snapshot for automatic Health Gate self-rollback or 1-click remote rollback.</td></tr>
+              <tr><td><code>BYOK</code></td><td><strong>Bring Your Own Key</strong> &mdash; optional Gemini, Claude, or OpenAI API key saved write-only (<code>0600</code>) locally.</td></tr>
+              <tr><td><code>PKEXEC</code></td><td><strong>PolicyKit Execute</strong> &mdash; Linux desktop password prompt used whenever an approved action requires root privileges.</td></tr>
+              <tr><td><code>EDR</code> / <code>FIM</code></td><td><strong>Endpoint Detection &amp; Response</strong> (<code>auditd</code> + <code>inotify</code>) / <strong>File Integrity Monitoring</strong> (SHA-256 Golden-Master Vault).</td></tr>
+              <tr><td><code>HMAC</code> / <code>Ed25519</code></td><td>Cryptographic authentication &amp; digital signatures securing Hive tasks, node C2 pins, and MobileMan devices.</td></tr>
+              <tr><td><code>TTL</code></td><td><strong>Time To Live</strong> &mdash; auto-expiry (5 m Approval Cards, 10 m Pairing Keys, 1&ndash;60 m BashCraft Tunnel leases).</td></tr>
+              <tr><td><code>BRIDGE</code></td><td>Read-only Host snapshot (<code>/run/sentinel-console-bridge/snapshot.json</code>) streaming live Sentinel Healer &amp; Advice data.</td></tr>
+              <tr><td><code>UFW</code> / <code>USBGuard</code></td><td>Uncomplicated Firewall (default-deny) / lockout-safe USB peripheral allow/block daemon.</td></tr>
+              <tr><td><code>BashCraft</code></td><td>Governed IT-carrier layer: zero-shell diagnostics, 3-Class IT Command Atlas, and ephemeral key-only LAN SSH pop-up tunnels.</td></tr>
+              <tr><td><code>MobileMan</code></td><td>Host-served HTTPS (<code>:8791</code>) companion mobile PWA for LAN control and optional single-tenant WAN Read-Only (<code>zone=wan</code>).</td></tr>
+              <tr><td><code>Tier 0&ndash;3</code></td><td>Auto-profiled workstation hardware tiers: Tier 0 (0 MB Host-delegated AI) through Tier 3 (GPU / 16 GB+ full local AI).</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="guide-pane hidden" data-guide-pane="genui">
+          <div class="g-callout tone-cyan" style="margin-bottom:0.55rem;">
+            <strong>Adaptive GenUI v2 Tip:</strong>
+            Pick <strong>Generate New UI</strong> to build a fresh dashboard, or <strong>Refine Current</strong> to add/remove/resize panels without losing your layout. Click <strong>Save View</strong> to keep favorites.
+          </div>
+          <table class="g-table guide-table">
+            <thead><tr><th>What You Want</th><th>Try Typing in GenUI Studio or CLI (<code>Ctrl+`</code>)</th></tr></thead>
+            <tbody>
+              <tr><td>Node Incident War Room</td><td><code>build a containment war room for workstation-01</code></td></tr>
+              <tr><td>Live Telemetry &amp; Sparklines</td><td><code>build a live system monitor with CPU, RAM sparklines &amp; journal</code></td></tr>
+              <tr><td>All-in-One Admin Cockpit</td><td><code>build an all-in-one tabbed admin cockpit</code></td></tr>
+              <tr><td>Add a Chart or Table</td><td><em>(Refine mode)</em> <code>add a chart of fleet attestation</code> or <code>add a searchable audit log table</code></td></tr>
+              <tr><td>Add Drag &amp; Drop Transfer</td><td><em>(Refine mode, Host)</em> <code>add a drag and drop file transfer box</code></td></tr>
+              <tr><td>CLI Built-in Manuals</td><td><code>guide</code>, <code>topics</code>, <code>man c2</code>, <code>man sniper</code>, <code>ask which nodes are online?</code></td></tr>
+              <tr><td>Interactive Runbook UI</td><td><code>runbook list</code> then <code>runbook daily-health --spawn-ui</code></td></tr>
+              <tr><td>3-Class IT Command Craft</td><td><code>/craft check what is eating space in /var/log</code> or ask in plain English on Stage</td></tr>
+              <tr><td>Safe CLI Output Pipes</td><td><code>skills | grep -i host | count</code> or <code>logs 30 | grep -i warn | head 10</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="guide-pane hidden" data-guide-pane="guardrails">
+          <table class="g-table guide-table">
+            <thead><tr><th>Guardrail</th><th>How It Protects You</th></tr></thead>
+            <tbody>
+              <tr><td><strong>Zero-Shell Allowlist</strong></td><td>Every skill compiles to a strict <code>argv</code> list (<code>shell=False</code>). Raw shell escapes (<code>$(...)</code>, <code>&amp;&amp;</code>, <code>sudo </code>) are blocked in CLI/AI inputs.</td></tr>
+              <tr><td><strong>1-Click Approval + pkexec</strong></td><td>Read-only checks auto-run; mutating and privileged actions always pause in a gold Approval Card with exact command preview and 5-minute TTL.</td></tr>
+              <tr><td><strong>Role Isolation</strong></td><td>Host-only controls (C2, pairing key issuance, USBGuard allow/block, WebShield, BashCraft tunnels, MobileMan WAN) never load on Workstation Nodes.</td></tr>
+              <tr><td><strong>Pull-Only Boundary</strong></td><td>End-user installations can only pull verified updates; push/publish/mirror tools and secret files are statically blocked everywhere.</td></tr>
+              <tr><td><strong>One-Way Tunnel Policy</strong></td><td>BashCraft SSH tunnels and drag-and-drop boxes transfer <strong>Host &rarr; Node only</strong>. Reverse Node &rarr; Host downloads/pulls are strictly forbidden.</td></tr>
+              <tr><td><strong>SHA-256 Forensic Ledger</strong></td><td>Every executed, approved, rejected, or blocked action is hash-chained into <code>unity_audit.jsonl</code> and verified live by the topbar <code>Ledger</code> badge.</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>

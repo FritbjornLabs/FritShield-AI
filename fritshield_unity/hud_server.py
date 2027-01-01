@@ -1550,7 +1550,11 @@ def main() -> int:
     parser.add_argument("--legacy-port", type=int, default=8787, help="Loopback legacy HUD port to redirect to Unity HUD (0 to disable)")
     parser.add_argument("--no-legacy-redirect", action="store_true", help="Disable fallback legacy :8787 -> Unity HUD redirect listener")
     parser.add_argument("--live", action="store_true", help="Disable sandbox dry-run simulation for approved mutations")
-    parser.add_argument("--provider", choices=("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto"), default="deterministic")
+    parser.add_argument(
+        "--provider",
+        choices=("deterministic", "local_ollama", "cloud_gemini", "cloud_claude", "cloud_openai", "hybrid_auto"),
+        default="deterministic",
+    )
     parser.add_argument("--use-ollama", action="store_true", help="Shortcut for --provider local_ollama")
     parser.add_argument("--ollama-model", default=None, help="Override local AI model (default: fritshield-sniper on Host, fritshield-sniper-node on Node)")
     parser.add_argument("--cloud-model", default="gemini-flash-lite-latest")

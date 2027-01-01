@@ -105,6 +105,7 @@ class TestUnityMonorepo(unittest.TestCase):
             "/opt/sentinel-healer/fritshield_unity/hud_server.py",
             "/opt/sentinel-healer/scripts/install-unity-hud.sh",
             "/opt/sentinel-healer/scripts/uninstall-unity-hud.sh",
+            "/usr/share/doc/fritshield-unity/UNITY_HUD_USERS_GUIDE.md",
             "/usr/bin/fritshield-unity-hud",
             "/usr/bin/fritshield-unity-ui",
             "/usr/share/applications/fritshield-unity.desktop",
@@ -113,6 +114,8 @@ class TestUnityMonorepo(unittest.TestCase):
             "/usr/lib/systemd/user/fritshield-unity-hud.service",
         ):
             self.assertIn(expected, unity_contents)
+        self.assertIn("/usr/share/doc/fritshield-unity-host/UNITY_HUD_USERS_GUIDE.md", host_contents)
+        self.assertIn("/usr/share/doc/fritshield-unity-node/UNITY_HUD_USERS_GUIDE.md", node_contents)
 
         # Verify maintainer scripts (postinst, prerm, postrm) in fritshield-unity .deb
         ctrl_dir = self.root / "unity_ctrl"
@@ -901,6 +904,57 @@ class TestUnityMonorepo(unittest.TestCase):
         routed = rt_node.ai_router._deterministic_plan("unmask fritnet-client-ai.service")
         self.assertEqual(routed.get("skill_id"), "restart_sentinel_service")
         self.assertEqual(routed.get("params", {}).get("service"), "fritnet-client-ai.service")
+
+    def test_unity_hud_users_guide_modal_cli_guide_and_bug_regressions(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        guide_md = repo_root / "docs" / "UNITY_HUD_USERS_GUIDE.md"
+        self.assertTrue(guide_md.is_file())
+        guide_text = guide_md.read_text(encoding="utf-8")
+        # End-user guide must cover symbols/acronyms/GenUI and respect pull-only & no-VPN boundaries
+        for expected in ("GenUI v2", "Acronym & Glossary", "Symbols & Glyphs", "PKEXEC", "LKG", "BYOK"):
+            self.assertIn(expected, guide_text)
+        for forbidden in ("release.sh", "sync-status.sh", "mirror_sftp.py", "sync-all-repos.py", "tailscale", "wireguard"):
+            self.assertNotIn(forbidden, guide_text.lower())
+
+        # Frontend HTML/JS regressions: no undefined TOKEN, no duplicate btn-clear-cloud-key ID,
+        # cloud_claude/cloud_openai topbar label, auth-banner 401 guard, and ? Guide modal present
+        index_html = (repo_root / "fritshield_unity" / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (repo_root / "fritshield_unity" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('id="btn-open-guide"', index_html)
+        self.assertIn('id="guide-modal"', index_html)
+        self.assertIn('id="auth-banner"', index_html)
+        self.assertIn('id="btn-modal-clear-cloud-key"', index_html)
+        self.assertNotIn('id="btn-clear-cloud-key"', index_html)
+        self.assertNotIn('"X-Unity-Token": TOKEN', app_js)
+        self.assertIn("btn-modal-clear-cloud-key", app_js)
+        self.assertIn('prov.startsWith("cloud_")', app_js)
+        self.assertIn("nextState._httpStatus === 401", app_js)
+
+        # CLI `guide`, updated GenUI/AI knowledge, and ai engine / fleet revoke completions
+        rt = UnityRuntime(role="host", state_dir=self.root / "unity_guide", sandbox_mode=True)
+        g_res = rt.cli_engine.execute("guide")
+        self.assertTrue(g_res["ok"])
+        self.assertIn("TOPBAR SYMBOLS", g_res["output"])
+        self.assertIn("LKG=Last-Known-Good", g_res["output"])
+
+        ai_comp = rt.cli_engine.complete("ai engine cloud_")
+        ai_vals = {s["value"] for s in ai_comp["suggestions"]}
+        self.assertTrue({"cloud_gemini", "cloud_claude", "cloud_openai"}.issubset(ai_vals))
+
+        rev_comp = rt.cli_engine.complete("fleet revoke ")
+        rev_vals = {s["value"] for s in rev_comp["suggestions"]}
+        self.assertIn("laptop-tier0-sandbox", rev_vals)
+        self.assertNotIn("*", rev_vals)
+
+        # Sandbox generate_mobile_pair_code produces clean pair code in URL (not dict repr) & generic ssh_user
+        apr_req = rt.executor.request_skill("generate_mobile_pair_code", {"role": "mobile_operator"})
+        self.assertEqual(apr_req["status"], "approval_required")
+        dec = rt.executor.decide_approval(apr_req["approval"]["approval_id"], approve=True)
+        self.assertTrue(dec["ok"])
+        parsed_out = json.loads(dec["output"])
+        self.assertRegex(parsed_out["pair_url"], r"#pair=FRIT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}&")
+        self.assertNotIn("{'pair_code'", parsed_out["pair_url"])
+        self.assertIn("ssh_user=alice", parsed_out["pair_url"])
 
 
 if __name__ == "__main__":

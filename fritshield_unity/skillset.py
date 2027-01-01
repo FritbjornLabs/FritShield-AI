@@ -1977,13 +1977,14 @@ class SkillExecutor:
         if spec.id == "generate_pair_code" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
         if spec.id == "generate_mobile_pair_code" and self.hive_bus is not None:
-            code = self.hive_bus.issue_sandbox_pair_code()
-            p_url = f"https://127.0.0.1:8791/app/#pair={code}&fp=sandboxca000000&ssh_user=someone&ssh_host=127.0.0.1&ssh_port=22"
+            rec = self.hive_bus.issue_sandbox_pair_code()
+            pair_code_str = str(rec.get("pair_code") or "")
+            p_url = f"https://127.0.0.1:8791/app/#pair={pair_code_str}&fp=sandboxca000000&ssh_user=alice&ssh_host=127.0.0.1&ssh_port=22"
             from sentinel_modules.qr_code import render_svg_qr, render_terminal_qr
             return json.dumps({
                 "sandbox": True,
                 "role": params.get("role", "mobile_operator"),
-                "issued": code,
+                "issued": rec,
                 "pair_url": p_url,
                 "barcode_svg": render_svg_qr(p_url),
                 "barcode_terminal": render_terminal_qr(p_url),

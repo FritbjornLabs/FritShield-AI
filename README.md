@@ -3,6 +3,7 @@
 **FritShield AI** is a free, open-source, local-first **self-healing Linux AI antivirus, KernelShield EDR, and autonomous security platform** developed by **Fritbjörn Labs** — built for Ubuntu 24.04 LTS & Debian 12+ hosts.
 
 > **Official Product Page:** [https://fritbjornlabs.com/fritshield.html](https://fritbjornlabs.com/fritshield.html)  
+> **FritShield Unity HUD User's Guide:** [docs/UNITY_HUD_USERS_GUIDE.md](docs/UNITY_HUD_USERS_GUIDE.md) *(HUD layout, symbols, acronyms, GenUI v2 recipes, CLI dropdown & safety guardrails)*  
 > **Live Telemetry Companion:** [FritShield HUD](https://fritbjornlabs.com/fritshield-hud.html) (`sentinel-console`)  
 > *Note: Existing `sentinel-stack` git URLs, `sentinel-healer` CLI/systemd service, and installed paths remain unchanged for 100% seamless backward compatibility.*
 
@@ -261,6 +262,11 @@ sentinel-stack/
 ├── knowledgebank/                      # Knowledgebank v2.2.0 (9 Host skills, drills & 4 workstation SKILL.md packs)
 ├── fritshield_sniper/                  # Sniper AI dataset builder & isolated local LoRA training helpers
 ├── fritshield_unity/                   # Loopback (127.0.0.1:8797) Zero-CLI Unity HUD, IT Command Chat & GenUI engine
+├── docs/
+│   ├── UNITY_HUD_USERS_GUIDE.md        # Complete FritShield Unity HUD User's Guide (symbols, acronyms, GenUI & CLI)
+│   ├── SECURITY_AUDIT_SUMMARY.md       # R1–R6 security audit trail & verification summary
+│   ├── HOST_PEER_AI_ARCHITECTURE.md    # Host <-> Workstation AI collaboration architecture
+│   └── MOBILEMAN_API.md                # MobileMan HTTPS (:8791) companion API contract
 ├── scripts/
 │   ├── install-unity-hud.sh            # Self-service Unity HUD installer (zero-argv POST /auth/bootstrap launcher)
 │   ├── uninstall-unity-hud.sh          # Self-service Unity HUD uninstaller (--dry-run, --purge, opt-out & verification)
@@ -428,7 +434,9 @@ sudo sentinel-healer escalate <index>
 sudo sentinel-healer apply-advice <index>
 ```
 
-### FritShield Unity HUD Lifecycle, Uninstallation & Artifact Separation
+### FritShield Unity HUD Lifecycle, User's Guide, Uninstallation & Artifact Separation
+
+> **Start Here:** See the **[FritShield Unity HUD User's Guide](docs/UNITY_HUD_USERS_GUIDE.md)** for a complete tour of every HUD bar, symbol, color badge, acronym, adaptive GenUI v2 prompt, CLI dropdown command, Sniper planner workflow, BashCraft pop-up tunnel, and MobileMan companion option — or click **`? Guide`** inside the HUD top bar (or run `guide` in `Ctrl+\`` CLI).
 
 FritShield Unity HUD (`127.0.0.1:8797`) can be removed or re-installed independently on any Host or Workstation without disabling `fritshield-updater.service` or affecting core security daemons (`sentinel-healer`, `fritnet-host-hive`, `fritnet-client-ai`, `sentinel-console`).
 

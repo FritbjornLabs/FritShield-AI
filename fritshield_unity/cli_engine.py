@@ -137,12 +137,13 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
     },
     "genui": {
         "title": "True Composable Generative UI (GenUI v2)",
-        "summary": "Synthesize custom interactive dashboards, forms, tables, SVG charts, tabs & steppers on demand.",
+        "summary": "Synthesize custom interactive dashboards, forms, tables, SVG charts, diffs, timelines, tabs & steppers on demand.",
         "details": (
-            "FritShield Unity GenUI v2 can compose arbitrary interactive admin tools from 12 declarative,\n"
+            "FritShield Unity GenUI v2 can compose arbitrary interactive admin tools from 16 declarative,\n"
             "XSS-safe UI primitives (`kpi_strip`, `bar_meter`, `mini_chart`, `data_table`, `action_form`,\n"
-            "`action_bar`, `kv_list`, `callout`, `stepper`, `tabs`, `log_stream`, `cli_snippet`) plus\n"
-            "all 15 domain widgets. Every form/button stays strictly bound to governed skills & approvals.\n"
+            "`action_bar`, `kv_list`, `callout`, `stepper`, `tabs`, `log_stream`, `cli_snippet`,\n"
+            "`file_drop`, `diff_view`, `exec_timeline`, `target_matrix`) plus all 16 domain widgets.\n"
+            "Every form/button stays strictly bound to governed skills & 1-click approvals.\n"
             "Use `ui build <description>`, `ui refine <change>`, `ui undo`, `ui redo`, `ui save <name>`, or `ui export`."
         ),
         "commands": [
@@ -154,17 +155,47 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
         "skills": [],
     },
     "ai-engines": {
-        "title": "Selectable 4-Mode AI Engine (Local, Cloud BYOK, Hybrid, Deterministic)",
-        "summary": "Switch engines live in the HUD or CLI; all 4 obey the exact same security allowlist.",
+        "title": "Selectable 6-Mode AI Engine (Sniper Local, Cloud BYOK, Hybrid, Deterministic)",
+        "summary": "Switch engines live in the HUD or CLI; all 6 obey the exact same security allowlist.",
         "details": (
             "  - `deterministic`: $0 / 0 MB RAM instant planner, GenUI synthesizer & CLI engine.\n"
-            "  - `local_ollama` : Private loopback 127.0.0.1:11434 (`gemma4-fast` / `gemma4-smart`).\n"
-            "  - `cloud_gemini` : Opt-in BYOK Google AI Studio (`gemini-flash-lite-latest`), 0600 local key.\n"
-            "  - `hybrid_auto`  : Local Ollama first -> optional Cloud Gemini -> Deterministic fallback.\n"
-            "Switch anytime with `ai engine <provider>`."
+            "  - `local_ollama` : Private loopback 127.0.0.1:11434 (FritShield Sniper default: `fritshield-sniper` / `fritshield-sniper-node`, or any custom Ollama tag).\n"
+            "  - `cloud_gemini` : Opt-in BYOK Google AI Studio (`gemini-flash-lite-latest`), 0600 local vault.\n"
+            "  - `cloud_claude` : Opt-in BYOK Anthropic Claude (`claude-sonnet-4-5`), 0600 local vault.\n"
+            "  - `cloud_openai` : Opt-in BYOK OpenAI GPT (`gpt-4.1-mini`), 0600 local vault.\n"
+            "  - `hybrid_auto`  : Local Sniper first -> optional BYOK Cloud cascade -> Deterministic fallback.\n"
+            "Switch anytime with `ai engine <provider>` or click `Model: ...` in the top bar."
         ),
         "commands": ["ai status", "ai engine deterministic", "ai engine local_ollama", "models"],
         "skills": ["ollama_models", "inspect_knowledge_gaps", "run_gemma_drills", "rebuild_gemma_models"],
+    },
+    "guide": {
+        "title": "FritShield Unity HUD Symbols, Acronyms & Quick Guide",
+        "summary": "Plain-English decoder for HUD glyphs, color badges, acronyms, GenUI controls & shortcuts.",
+        "details": (
+            "TOPBAR SYMBOLS & CONTROLS:\n"
+            "  - Green dot        : Loopback HUD active on 127.0.0.1:8797\n"
+            "  - >_ CLI Console   : Slide-down governed CLI dropdown (Ctrl+`)\n"
+            "  - Model: <x> [gear]: Choose local Sniper/Ollama or BYOK Cloud model (Gemini/Claude/GPT)\n"
+            "  - { } Blueprint    : Inspect or live-edit the active GenUI v2 JSON (zero-XSS validated)\n"
+            "  - ? Guide          : Open the in-HUD visual legend (Symbols, Acronyms, Recipes, Guardrails)\n"
+            "  - Ledger: INTACT   : SHA-256 hash-chained unity_audit.jsonl integrity check\n\n"
+            "VITALS & GRID SYMBOLS:\n"
+            "  - NET down/up      : Live RX (download) / TX (upload) KB/s on non-loopback interfaces\n"
+            "  - SNIPER AI        : Loopback Ollama runtime (127.0.0.1:11434) online model count\n"
+            "  - BRIDGE           : LIVE (/run/sentinel-console-bridge/snapshot.json) vs STANDALONE\n"
+            "  - Panel 4 / 6 / 12 : Resize card to 1/3, 1/2, or full width on the 12-column grid\n"
+            "  - *                : Broadcast wildcard targeting ALL paired workstations\n"
+            "  - @host / @all     : Address Host AI or all online AIs in Fleet Chat Room\n\n"
+            "KEY ACRONYMS:\n"
+            "  HUD=Heads-Up Display | GenUI=Generative UI | C2=Ed25519 Signed Command & Control\n"
+            "  LKG=Last-Known-Good Rollback Snapshot | BYOK=Bring Your Own Key (0600 vault)\n"
+            "  EDR=Endpoint Detection & Response | FIM=File Integrity Monitoring | TTL=Time To Live\n"
+            "  PKEXEC=Desktop Root Authorization Prompt | UFW=Uncomplicated Firewall | WAL=Write-Ahead Log\n"
+            "Full documentation: docs/UNITY_HUD_USERS_GUIDE.md"
+        ),
+        "commands": ["topics", "help", "runbook list", "ui presets"],
+        "skills": [],
     },
     "approvals": {
         "title": "1-Click Approval Cards & CLI Approval Workflow",
@@ -380,6 +411,7 @@ ADMIN_RUNBOOKS: Dict[str, Dict[str, Any]] = {
 
 COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "help": {"category": "Knowledge", "synopsis": "help [command]", "desc": "Show CLI command reference or detailed help for a command."},
+    "guide": {"category": "Knowledge", "synopsis": "guide", "desc": "Show HUD symbols, color badges, acronyms, and GenUI quick-start decoder."},
     "man": {"category": "Knowledge", "synopsis": "man <command|skill_id|topic>", "desc": "Open full program manual page for any command, skill, or architecture topic."},
     "explain": {"category": "Knowledge", "synopsis": "explain <topic>", "desc": "Deep architectural explanation of a FritShield Unity subsystem."},
     "ask": {"category": "Knowledge", "synopsis": "ask <question>", "desc": "Ask the CLI a question about FritShield Unity or live system state."},
@@ -1082,6 +1114,9 @@ class UnityCLIEngine:
                 "output": "\n".join(lines),
                 "suggested_commands": ["explain architecture", "explain genui", "explain guardrails", "explain c2"],
             }
+
+        if cmd in ("guide", "glossary", "legend"):
+            return self._render_man_page("guide")
 
         if cmd in ("man", "explain"):
             if not args:
@@ -2285,7 +2320,7 @@ class UnityCLIEngine:
                     if u.startswith(cur_low):
                         add(u, "Allowlisted systemd unit", "service")
             elif cmd == "ai" and sub == "engine":
-                for prov in ("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto"):
+                for prov in ("deterministic", "local_ollama", "cloud_gemini", "cloud_claude", "cloud_openai", "hybrid_auto"):
                     if prov.startswith(cur_low):
                         add(prov, "AI planning engine", "provider")
             elif cmd == "c2" and sub == "posture" and arg_idx == 1:
@@ -2295,12 +2330,12 @@ class UnityCLIEngine:
             elif (
                 (cmd == "c2" and sub in ("attest", "rotate", "purge"))
                 or (cmd == "c2" and sub == "posture" and arg_idx == 2)
-                or (cmd == "fleet" and sub in ("query", "message", "dispatch") and arg_idx == 1)
+                or (cmd == "fleet" and sub in ("query", "revoke", "message", "dispatch") and arg_idx == 1)
                 or (cmd == "bashcraft" and sub in ("tunnel", "remote", "ssh", "terminal", "suggest", "send") and arg_idx == 1)
                 or (cmd == "sniper" and sub in ("plan", "exec", "run", "probe") and arg_idx == 1)
                 or (cmd == "node" and sub in ("status", "probe", "update", "rollback") and arg_idx == 1)
             ):
-                if "*".startswith(cur) and sub not in ("rotate", "query", "tunnel", "remote", "ssh", "terminal", "suggest", "send", "status"):
+                if "*".startswith(cur) and sub not in ("rotate", "query", "revoke", "tunnel", "remote", "ssh", "terminal", "suggest", "send", "status"):
                     add("*", "All paired nodes (BROADCAST)", "node")
                 for nid in nodes:
                     if nid.lower().startswith(cur_low):

@@ -110,7 +110,16 @@
 
   async function apiGet(path) {
     const res = await fetch(path, { cache: "no-store" });
-    return res.json();
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_e) {
+      data = { ok: false, error: `http_${res.status}` };
+    }
+    if (!res.ok && data && typeof data === "object") {
+      data._httpStatus = res.status;
+    }
+    return data;
   }
 
   async function apiMutate(method, path, body = {}) {
@@ -1183,7 +1192,15 @@
                 </div>`
               : ""
           }
-          <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(eng.provider === "local_ollama" ? `FritShield Sniper (${eng.ollama_model || "fritshield-sniper"})` : (eng.provider === "hybrid_auto" ? `Hybrid Sniper (${eng.ollama_model || "fritshield-sniper"})` : eng.provider))}</span></div>
+          <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(
+            eng.provider === "local_ollama"
+              ? `FritShield Sniper (${eng.ollama_model || "fritshield-sniper"})`
+              : eng.provider === "hybrid_auto"
+              ? `Hybrid Sniper (${eng.ollama_model || "fritshield-sniper"})`
+              : eng.provider && eng.provider.startsWith("cloud_")
+              ? `${eng.provider.replace("cloud_", "Cloud ").toUpperCase()} (${eng.cloud_model || "auto"})`
+              : eng.provider || "deterministic"
+          )}</span></div>
           <div class="node-row"><span>Pending Approvals / Paired Nodes</span><strong>${state.approvals.length} / ${state.fleet.node_count}</strong></div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
@@ -1718,13 +1735,13 @@
       });
     });
 
-    document.getElementById("btn-save-cloud-key")?.addEventListener("click", async () => {
-      const key = document.getElementById("inp-cloud-key")?.value || "";
+    grid.querySelector("#btn-save-cloud-key")?.addEventListener("click", async () => {
+      const key = grid.querySelector("#inp-cloud-key")?.value || "";
       const res = await apiPost("/api/v1/ai/cloud-key", { api_key: key });
       if (!res.ok) window.alert(res.error || "Could not save key");
       await refreshState();
     });
-    document.getElementById("btn-clear-cloud-key")?.addEventListener("click", async () => {
+    grid.querySelector("#btn-clear-cloud-key")?.addEventListener("click", async () => {
       await apiMutate("DELETE", "/api/v1/ai/cloud-key");
       await refreshState();
     });
@@ -2608,7 +2625,14 @@
   }
 
   async function refreshState() {
-    currentState = await apiGet("/api/v1/state");
+    const nextState = await apiGet("/api/v1/state");
+    const authBanner = document.getElementById("auth-banner");
+    if (!nextState || nextState._httpStatus === 401 || !nextState.audit_verify) {
+      if (authBanner) authBanner.classList.remove("hidden");
+      return;
+    }
+    if (authBanner) authBanner.classList.add("hidden");
+    currentState = nextState;
     renderVitalsBar(currentState.telemetry);
     syncTargetNodeSelectors(currentState.fleet);
     lastChatData = currentState.chat_room || { ok: true, live: false, messages: currentState.messages || [], participants: [] };
@@ -2632,7 +2656,9 @@
       const prov = currentState.ai_engine?.provider || "deterministic";
       lblAiModel.textContent = prov === "deterministic"
         ? "Off (0MB)"
-        : (prov === "cloud_gemini" ? (currentState.ai_engine?.cloud_model || "gemini") : (currentState.ai_engine?.ollama_model || "auto"));
+        : (prov.startsWith("cloud_")
+          ? (currentState.ai_engine?.cloud_model || prov.replace("cloud_", ""))
+          : (currentState.ai_engine?.ollama_model || "auto"));
     }
     document.getElementById("ledger-pill").textContent = `Ledger: ${currentState.audit_verify.valid ? "INTACT" : "TAMPERED"} (${currentState.audit_verify.entries})`;
     document.getElementById("cli-prompt-label").textContent = currentState.cli_prompt || "fritshield $";
@@ -2736,11 +2762,20 @@
     }
   });
 
-  // Global keyboard shortcut: Ctrl+` toggles CLI dropdown
+  // Global keyboard shortcuts: Ctrl+` toggles CLI dropdown; Escape closes open modals
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey && e.key === "`") {
       e.preventDefault();
       setCliOpen(!cliOpen);
+      return;
+    }
+    if (e.key === "Escape") {
+      ["guide-modal", "ai-settings-modal", "inspector-modal"].forEach((mid) => {
+        const el = document.getElementById(mid);
+        if (el && !el.classList.contains("hidden")) {
+          el.classList.add("hidden");
+        }
+      });
     }
   });
 
@@ -2792,6 +2827,25 @@
     await apiMutate("DELETE", `/api/v1/genui/workspaces/${encodeURIComponent(wid)}`);
     document.getElementById("sel-saved-workspaces").value = "";
     await refreshState();
+  });
+
+  // Built-in HUD Quick User's Guide Modal
+  const guideModal = document.getElementById("guide-modal");
+  document.getElementById("btn-open-guide")?.addEventListener("click", () => {
+    guideModal?.classList.remove("hidden");
+  });
+  document.getElementById("btn-close-guide")?.addEventListener("click", () => {
+    guideModal?.classList.add("hidden");
+  });
+  guideModal?.addEventListener("click", (e) => {
+    if (e.target === guideModal) guideModal.classList.add("hidden");
+  });
+  document.querySelectorAll("[data-guide-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.guideTab;
+      document.querySelectorAll("[data-guide-tab]").forEach((b) => b.classList.toggle("active", b.dataset.guideTab === tab));
+      document.querySelectorAll("[data-guide-pane]").forEach((p) => p.classList.toggle("hidden", p.dataset.guidePane !== tab));
+    });
   });
 
   // Blueprint JSON Inspector Modal
@@ -2883,19 +2937,24 @@
     const isComms = page === "comms";
     const shell = document.querySelector("main.shell");
     const chatPanel = document.getElementById("fleet-chat-panel");
+    const keepIds = new Set(["auth-banner", "fleet-chat-panel", "live-vitals-bar", "approvals-section", "remote-sessions-section"]);
     if (shell && chatPanel) {
       Array.from(shell.children).forEach((el) => {
-        if (el.id === "fleet-chat-panel" || el.id === "live-vitals-bar" || el.id === "approvals-section") {
+        if (keepIds.has(el.id)) {
           el.classList.remove("hidden-page");
-          if (el.id === "approvals-section" && !el.innerHTML.trim()) return;
+          el.style.display = "";
         } else {
           el.style.display = isComms ? "none" : "";
         }
       });
       chatPanel.classList.toggle("full-page", isComms);
     }
-    document.getElementById("btn-page-deck")?.classList.toggle("active", !isComms);
-    document.getElementById("btn-page-comms")?.classList.toggle("active", isComms);
+    const deckBtn = document.getElementById("btn-page-deck");
+    const commsBtn = document.getElementById("btn-page-comms");
+    deckBtn?.classList.toggle("active", !isComms);
+    commsBtn?.classList.toggle("active", isComms);
+    deckBtn?.setAttribute("aria-selected", String(!isComms));
+    commsBtn?.setAttribute("aria-selected", String(isComms));
     if (isComms && window.location.hash !== "#comms") {
       history.replaceState(null, "", "#comms");
     } else if (!isComms && window.location.hash === "#comms") {
@@ -3024,14 +3083,14 @@
       cmInput.value = "gemini-flash-lite-latest";
     }
   });
-  document.getElementById("btn-clear-cloud-key")?.addEventListener("click", async () => {
+  document.getElementById("btn-modal-clear-cloud-key")?.addEventListener("click", async () => {
     const vendor = document.getElementById("modal-cloud-vendor")?.value || "gemini";
-    await fetch(`/api/v1/ai/cloud-key?provider=${encodeURIComponent(vendor)}`, {
-      method: "DELETE",
-      headers: { "X-Unity-Token": TOKEN },
-    });
+    const res = await apiMutate("DELETE", `/api/v1/ai/cloud-key?provider=${encodeURIComponent(vendor)}`);
     await refreshState();
-    document.getElementById("modal-cloud-key-status").textContent = `${vendor} cloud key cleared.`;
+    const statusEl = document.getElementById("modal-cloud-key-status");
+    if (statusEl) {
+      statusEl.textContent = res && res.ok ? `${vendor} cloud key cleared.` : (res?.error || `Could not clear ${vendor} key.`);
+    }
   });
   document.getElementById("btn-save-ai-settings")?.addEventListener("click", async () => {
     const provider = document.getElementById("modal-ai-provider").value;
