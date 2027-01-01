@@ -254,6 +254,22 @@ PROTECTED_CONFIG_KEYS = {
     "require_mount",
 }
 
+# Security-detection allowlist keys that autonomous LLM output must NEVER mutate without
+# explicit human operator review (prevents prompt-injection evasion/persistence).
+AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS = frozenset(
+    {
+        "allowed_processes",
+        "allowed_listening_ports",
+        "trusted_hashes",
+        "excluded_paths",
+        "ignored_units",
+        "allowlisted_bins",
+        "watched_paths",
+        "protected_files",
+        "monitored_services",
+    }
+)
+
 
 def privileged_cmd(command: List[str]) -> List[str]:
     """Prepends `sudo` only when the current process is not already running as root."""
@@ -721,6 +737,37 @@ def scan_and_sanitize_prompt_injection(text: str) -> Tuple[str, List[str]]:
             findings.append(category)
 
     return cleaned, findings
+
+
+def sanitize_untrusted_telemetry_obj(obj: Any) -> Tuple[Any, List[str]]:
+    """
+    Recursively sanitizes every string inside an anomaly/telemetry object (including
+    attacker-controlled process names, cmdlines, exe paths, bind addresses, and raw socket
+    output) with `scan_and_sanitize_prompt_injection()`.
+    Returns `(sanitized_obj, deduplicated_findings)`.
+    """
+    findings: List[str] = []
+
+    def _walk(val: Any) -> Any:
+        if isinstance(val, str):
+            clean_s, f_list = scan_and_sanitize_prompt_injection(val)
+            for item in f_list:
+                if item not in findings:
+                    findings.append(item)
+            return clean_s
+        if isinstance(val, dict):
+            out_d: Dict[Any, Any] = {}
+            for k, v in val.items():
+                clean_k = _walk(k) if isinstance(k, str) else k
+                out_d[clean_k] = _walk(v)
+            return out_d
+        if isinstance(val, list):
+            return [_walk(x) for x in val]
+        if isinstance(val, tuple):
+            return tuple(_walk(x) for x in val)
+        return val
+
+    return _walk(obj), findings
 
 
 def wrap_untrusted_logs(journal_lines: str, max_chars: int = 2400) -> str:

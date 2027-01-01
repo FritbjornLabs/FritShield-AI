@@ -162,14 +162,111 @@ _ALLOWED_OPERATOR_CLI_BINS = frozenset({
     "freshclam",
     "sentinel-healer",
 })
+_ALLOWED_OPERATOR_SYSTEMCTL_RO_VERBS = frozenset({
+    "status",
+    "is-active",
+    "is-enabled",
+    "list-units",
+    "list-timers",
+    "--failed",
+})
+_ALLOWED_OPERATOR_SYSTEMCTL_RESTART_VERBS = frozenset({"restart", "start", "reload"})
+_ALLOWED_OPERATOR_SYSTEMCTL_UNITS = frozenset({
+    "sentinel-healer.service",
+    "fritnet-host-hive.service",
+    "fritnet-client-ai.service",
+    "fritshield-updater.service",
+    "ollama.service",
+    "auditd.service",
+    "ufw.service",
+    "clamav-daemon.service",
+    "clamav-freshclam.service",
+    "usbguard.service",
+    "ssh.service",
+})
+_ALLOWED_SENTINEL_HEALER_SUBCMDS = frozenset({"status", "advice", "verify-ledger", "check-health"})
+_SENSITIVE_ARG_TOKENS = (
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sentinel-healer/.env",
+    "/etc/fritshield",
+    ".ssh/id_",
+    "hive_chat.token",
+    "hud_session.token",
+    ".ed25519",
+    ".pem",
+    ".key",
+)
 _SHELL_METACHARS = frozenset({";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\\"})
+
+
+def _validate_operator_cli_args(bin_name: str, args: List[str]) -> Tuple[bool, str]:
+    """Strict per-binary argument policy for `bashcraft_exec` (F-05 defense-in-depth)."""
+    for a in args:
+        low_a = a.lower()
+        if ".." in a.split("/"):
+            return False, f"path traversal argument {a!r} is forbidden"
+        if any(sens in low_a for sens in _SENSITIVE_ARG_TOKENS):
+            return False, f"sensitive path argument {a!r} is forbidden"
+
+    if bin_name == "sentinel-healer":
+        if len(args) != 1 or args[0] not in _ALLOWED_SENTINEL_HEALER_SUBCMDS:
+            return False, f"sentinel-healer only permits read-only subcommands {sorted(_ALLOWED_SENTINEL_HEALER_SUBCMDS)} without extra flags"
+        return True, "ok"
+
+    if bin_name == "systemctl":
+        if not args:
+            return False, "systemctl requires a subcommand"
+        if any(a.startswith(("--root", "--host", "-H", "-M", "--machine")) for a in args):
+            return False, "systemctl remote/root override flags are forbidden"
+        verb = args[0]
+        rest = [a for a in args[1:] if a != "--no-pager"]
+        if verb in _ALLOWED_OPERATOR_SYSTEMCTL_RO_VERBS:
+            if any(a.startswith("-") and a not in ("--no-pager", "--all", "--failed", "--type=service", "--state=running", "--user") for a in args):
+                return False, "unsupported systemctl diagnostic flag"
+            return True, "ok"
+        if verb in _ALLOWED_OPERATOR_SYSTEMCTL_RESTART_VERBS:
+            if not rest or any(u not in _ALLOWED_OPERATOR_SYSTEMCTL_UNITS for u in rest):
+                return False, f"systemctl {verb} only permits allowlisted security units"
+            return True, "ok"
+        return False, f"systemctl subcommand {verb!r} is not permitted via bashcraft_exec"
+
+    if bin_name == "journalctl":
+        for a in args:
+            if a.startswith(("--vacuum", "--rotate", "--flush", "--relinquish", "--sync", "--file", "--directory", "-D", "--root", "--verify-key")):
+                return False, f"journalctl flag {a!r} is not permitted"
+        return True, "ok"
+
+    if bin_name == "ufw":
+        if args not in (["status"], ["status", "verbose"], ["status", "numbered"]):
+            return False, "ufw only permits read-only 'status [verbose|numbered]'"
+        return True, "ok"
+
+    if bin_name == "nft":
+        if args not in (["list", "ruleset"], ["list", "tables"]):
+            return False, "nft only permits read-only 'list ruleset' or 'list tables'"
+        return True, "ok"
+
+    if bin_name == "ip":
+        if not args:
+            return False, "ip requires a read-only subcommand"
+        if any(tok in ("add", "del", "delete", "set", "replace", "change", "flush", "down", "up", "netns", "-b", "-batch") for tok in args):
+            return False, "mutating ip subcommands are forbidden"
+        return True, "ok"
+
+    if bin_name == "clamscan":
+        if any(a.startswith(("--remove", "--move", "--copy")) for a in args):
+            return False, "mutating clamscan flags are forbidden"
+        return True, "ok"
+
+    return True, "ok"
 
 
 def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]:
     """
     Validates an operator CLI command for `bashcraft_exec` without invoking a shell.
     Accepts registered BashCraft tool IDs or allowlisted diagnostic binaries with
-    shell metacharacters strictly rejected.
+    strict per-binary argument validation and shell metacharacters rejected.
     Returns `(ok, clean_cmd_or_error, exec_argv, exact_command_preview)`.
     """
     if not isinstance(raw_cmd, str):
@@ -207,6 +304,9 @@ def _validate_operator_cli_cmd(raw_cmd: Any) -> Tuple[bool, str, List[str], str]
     bin_name = os.path.basename(parts[0])
     if parts[0] != bin_name or bin_name not in _ALLOWED_OPERATOR_CLI_BINS:
         return False, f"command binary {parts[0]!r} is not in allowlisted operator CLI tools", [], ""
+    args_ok, args_err = _validate_operator_cli_args(bin_name, parts[1:])
+    if not args_ok:
+        return False, args_err, [], ""
     resolved = shutil.which(bin_name) or f"/usr/bin/{bin_name}"
     argv = ["pkexec", resolved, *parts[1:]]
     return True, clean, argv, shlex.join(argv)
@@ -500,15 +600,14 @@ class MobileGateway:
             tok = secrets.token_hex(32)
             if os.path.islink(path):
                 return None
-            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+            # Strict owner-only 0600 permissions (never grant group 'adm' read access to local Hive token).
+            mode = 0o600
+            fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), mode)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(tok + "\n")
-            if gid is not None:
-                try:
-                    os.chown(path + ".tmp", 0, int(gid))
-                except OSError:
-                    pass
-            os.chmod(path + ".tmp", 0o640)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(path + ".tmp", mode)
             os.replace(path + ".tmp", path)
             return tok
         except OSError:
@@ -1922,12 +2021,12 @@ class MobileGateway:
         if ip not in ("127.0.0.1", "::1"):
             self._json(h, HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback_only"})
             return True
-        if path == "/hive/v1/local/mobile_info":
-            self._json(h, HTTPStatus.OK, self.mobile_info())
-            return True
         tok = (h.headers.get("X-FS-Local-Token") or "").strip()
         if not self.local_token or not hmac.compare_digest(tok, self.local_token):
             self._json(h, HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "unauthorized"})
+            return True
+        if path == "/hive/v1/local/mobile_info":
+            self._json(h, HTTPStatus.OK, self.mobile_info())
             return True
         query = urllib.parse.parse_qs(qs)
         user = re.sub(r"[^A-Za-z0-9._-]", "", (h.headers.get("X-FS-Local-User") or "hud"))[:32] or "hud"
@@ -1986,6 +2085,17 @@ class MobileGateway:
                     body = {}
             except (ValueError, OSError) as exc:
                 self._json(h, HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return True
+            if str(body.get("action") or "").strip() == "bashcraft_exec":
+                self._json(
+                    h,
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "ok": False,
+                        "error": "bashcraft_exec_forbidden_on_local_chat_token",
+                        "detail": "Run local Host commands via Unity HUD Approval Card (desktop pkexec) or exec_broker, not through the root Hive local chat endpoint.",
+                    },
+                )
                 return True
             self._command(h, f"{user}@hud", body, role="host_hud")
             return True

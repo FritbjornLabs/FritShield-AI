@@ -504,13 +504,9 @@ def main() -> int:
                 tls_port_arg = int(args.tls_port)
                 static_dir = args.mobileman_dir if os.path.isdir(args.mobileman_dir) else None
                 state_parent = os.path.dirname(os.path.abspath(args.command_db)) or "/var/lib/sentinel-healer"
+                # Root-only (0600) local token — never chown to group 'adm' (F-05 hardening).
                 local_tok_path = "/run/sentinel-healer/hive_chat.token"
                 local_tok_gid = None
-                try:
-                    import grp
-                    local_tok_gid = grp.getgrnam("adm").gr_gid
-                except Exception:
-                    local_tok_gid = None
                 gw = MobileGateway(
                     hive,
                     static_dir=static_dir,

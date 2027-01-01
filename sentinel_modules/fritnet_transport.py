@@ -489,8 +489,21 @@ class FritnetHiveServer:
                     return f"{scheme}://{host_hdr}"
                 return f"{scheme}://{srv_addr[0]}:{srv_addr[1]}"
 
-            def _render_workstation_install_script(self) -> str:
+            def _resolve_workstation_bootstrap_origin(self) -> str:
+                """Prefer the Host's HTTPS TLS port when TLS gateway is active so bootstrap downloads use TLS."""
                 origin = self._resolve_host_origin()
+                if origin.startswith("https://"):
+                    return origin
+                if server_self.tls_port is not None and server_self.ssl_context is not None:
+                    parsed = urllib.parse.urlsplit(origin)
+                    host_only = parsed.hostname or "127.0.0.1"
+                    if ":" in host_only and not host_only.startswith("["):
+                        host_only = f"[{host_only}]"
+                    return f"https://{host_only}:{int(server_self.tls_port)}"
+                return origin
+
+            def _render_workstation_install_script(self) -> str:
+                origin = self._resolve_workstation_bootstrap_origin()
                 pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
                 pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
                 deb_file = self._find_staged_node_deb()
@@ -512,6 +525,8 @@ echo "==========================================================================
 CURL_TLS_ARGS=()
 if [ -n "${{FRITSHIELD_HOST_CA:-}}" ] && [ -f "${{FRITSHIELD_HOST_CA}}" ]; then
     CURL_TLS_ARGS+=(--cacert "${{FRITSHIELD_HOST_CA}}")
+elif [ -f "/etc/fritshield/host-ca.pem" ]; then
+    CURL_TLS_ARGS+=(--cacert "/etc/fritshield/host-ca.pem")
 fi
 TMP_DEB="$(mktemp /tmp/fritshield-unity-node.XXXXXX.deb)"
 TMP_MANIFEST="$(mktemp /tmp/fritshield-manifest.XXXXXX.json)"
@@ -521,24 +536,34 @@ if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "${{CURL_TLS_ARGS[@]}}"
     python3 - "$TMP_MANIFEST" "$TMP_DEB" "{pub_b64}" <<'PYVERIFY'
 import base64, hashlib, json, sys
 manifest = json.loads(open(sys.argv[1], "r", encoding="utf-8").read())
-expected_sha = str(manifest.get("sha256") or "").strip().lower()
+pub_b64 = sys.argv[3].strip()
+sig_b64 = str(manifest.get("ed25519_signature") or "").strip()
+if not pub_b64:
+    raise SystemExit("FAIL-CLOSED: Host Ed25519 public key missing from bootstrap script; refusing unverified LAN .deb.")
+if not sig_b64:
+    raise SystemExit("FAIL-CLOSED: Host manifest missing required ed25519_signature.")
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except ImportError as exc:
+    raise SystemExit("FAIL-CLOSED: python3-cryptography is required to verify Host Ed25519 manifest signature.") from exc
+signed_fields = {{
+    "package": str(manifest.get("package") or ""),
+    "version": str(manifest.get("version") or ""),
+    "sha256": str(manifest.get("sha256") or ""),
+    "size_bytes": int(manifest.get("size_bytes") or 0),
+    "git_commit": str(manifest.get("git_commit") or ""),
+    "git_short_commit": str(manifest.get("git_short_commit") or ""),
+}}
+canonical = b"FRITSHIELD_LAN_UPDATE_V1\\x00" + json.dumps(signed_fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
+pub.verify(base64.b64decode(sig_b64), canonical)
+expected_sha = signed_fields["sha256"].strip().lower()
 if not expected_sha or len(expected_sha) != 64:
-    raise SystemExit("Manifest missing valid sha256")
+    raise SystemExit("FAIL-CLOSED: Signed manifest missing valid sha256.")
 actual_sha = hashlib.sha256(open(sys.argv[2], "rb").read()).hexdigest().lower()
 if actual_sha != expected_sha:
-    raise SystemExit(f"DEB SHA-256 mismatch: expected={{expected_sha}} got={{actual_sha}}")
-pub_b64 = sys.argv[3].strip()
-sig_b64 = str(manifest.get("signature_b64") or manifest.get("ed25519_sig_b64") or "").strip()
-if pub_b64 and sig_b64:
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
-        payload = {{k: v for k, v in manifest.items() if k not in ("signature_b64", "ed25519_sig_b64")}}
-        canonical = b"FRITSHIELD_LAN_UPDATE_V1\\x00" + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        pub.verify(base64.b64decode(sig_b64), canonical)
-    except ImportError:
-        pass
-print(f"Verified DEB SHA-256={{actual_sha}}")
+    raise SystemExit(f"FAIL-CLOSED: DEB SHA-256 mismatch: expected={{expected_sha}} got={{actual_sha}}")
+print(f"Verified Ed25519 signature and DEB SHA-256={{actual_sha}}")
 PYVERIFY
     DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$TMP_DEB"
@@ -666,10 +691,20 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     self.close_connection = True
                     return
                 if req_path in ("/workstation", "/workstation/"):
-                    origin = self._resolve_host_origin()
+                    origin = self._resolve_workstation_bootstrap_origin()
                     pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
                     fp = str(pub_info.get("host_pubkey_fingerprint") or "uninitialized")
+                    pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
                     deb_avail = self._find_staged_node_deb() is not None
+                    ca_flag = "--cacert /etc/fritshield/host-ca.pem " if origin.startswith("https://") else ""
+                    verify_cmd = (
+                        "python3 -c 'import base64,json; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey; "
+                        f"s=json.load(open(\"/tmp/fritshield-install.sh.sig\")); "
+                        f"Ed25519PublicKey.from_public_bytes(base64.b64decode(\"{pub_b64}\")).verify("
+                        "base64.b64decode(s[\"signature_b64\"]), b\"FRITSHIELD_BOOTSTRAP_SCRIPT_V1\\x00\"+open(\"/tmp/fritshield-install.sh\",\"rb\").read()); print(\"SIG OK\")'"
+                        if pub_b64
+                        else "# Host Ed25519 C2 key not yet initialized on Host"
+                    )
                     html_doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>FritShield Workstation LAN Bootstrap</title>
 <style>body{{font-family:system-ui,sans-serif;background:#09101a;color:#e2e8f0;max-width:840px;margin:2rem auto;padding:0 1.25rem;line-height:1.55}}
@@ -681,11 +716,13 @@ pre{{padding:1rem;overflow-x:auto}}code{{padding:0.15rem 0.35rem}}
 <h1>FritShield Workstation Node &mdash; Zero-Clone LAN Deployment</h1>
 <p>Host Hive: <code>{origin}</code> (<code>{hive.hostname}</code>) &bull; Ed25519 C2 Key Fingerprint: <code>{fp}</code> &bull; Local Node <code>.deb</code> Cached: <code>{'yes' if deb_avail else 'fallback to fritbjornlabs.com/apt'}</code></p>
 <div class="box">
-  <h3>Verified Workstation Install &amp; Pairing (Download &amp; Verify — No <code>curl | sudo bash</code>)</h3>
-  <pre># 1. Download over TLS (with pinned Host CA) and inspect/verify signature before executing:
-curl -fsSL --cacert /etc/fritshield/host-ca.pem {origin}/workstation/install.sh -o /tmp/fritshield-install.sh
-curl -fsSL --cacert /etc/fritshield/host-ca.pem {origin}/workstation/install.sh.sig -o /tmp/fritshield-install.sh.sig
-# 2. Run verified installer:
+  <h3>Verified Workstation Install &amp; Pairing (Download &amp; Verify Ed25519 Signature Before Executing)</h3>
+  <pre># 1. Copy /etc/fritshield/host-ca.pem (or verify key fingerprint {fp} out-of-band), then download:
+curl -fsSL {ca_flag}{origin}/workstation/install.sh -o /tmp/fritshield-install.sh
+curl -fsSL {ca_flag}{origin}/workstation/install.sh.sig -o /tmp/fritshield-install.sh.sig
+# 2. Verify Ed25519 signature against Host C2 key ({fp}) before running as root:
+{verify_cmd}
+# 3. Run verified installer:
 sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX</pre>
   <p>Choose your own AI model or run zero-AI mode anytime:</p>
   <pre># Auto-tiered defaults: qwen2.5:0.5b (~400 MB) on 4-6 GB laptops | qwen2.5:1.5b (~1 GB) on CPU PCs | gemma4-fast on GPU/16 GB+

@@ -286,7 +286,7 @@ class TestMobileGateway(unittest.TestCase):
         st, body, _ = self._req("POST", "/hive/v1/chat/local/post", {"text": "@host hello"}, hdr, tls=False)
         self.assertEqual(st, 200, body)
         self.assertEqual(body["message"]["from"], "someone@hud")
-        self.assertEqual(oct(os.stat(os.path.join(self.tmp.name, "run", "hud_chat.token")).st_mode & 0o777), "0o640")
+        self.assertEqual(oct(os.stat(os.path.join(self.tmp.name, "run", "hud_chat.token")).st_mode & 0o777), "0o600")
 
     def test_node_proxy_chat_for_deterministic_laptop(self):
         dev = self._pair(device_id="phone-det-tester")

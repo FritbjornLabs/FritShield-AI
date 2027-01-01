@@ -304,7 +304,15 @@ class TestNodeUpdateSnapshotHealthGateAndEd25519Rollback(unittest.TestCase):
             client.updater_trigger_path = trig_path  # type: ignore[attr-defined]
             client.rollback_status_path = status_path  # type: ignore[attr-defined]
 
-            probe_task = build_hive_task_delegation(task_type="sniper_probe", payload={}, assigned_to="node-a")
+            # Unsigned delegated task must be rejected fail-closed (F-01 regression guard)
+            unsigned_probe = build_hive_task_delegation(task_type="sniper_probe", payload={}, assigned_to="node-a")
+            unsigned_probe_res = client.execute_delegated_task(unsigned_probe)
+            self.assertEqual(unsigned_probe_res["status"], "rejected")
+            self.assertEqual(unsigned_probe_res["result"]["error"], "missing_signature")
+
+            probe_task = build_hive_task_delegation(
+                task_type="sniper_probe", payload={}, assigned_to="node-a", token=client.token
+            )
             probe_done = client.execute_delegated_task(probe_task)
             self.assertEqual(probe_done["status"], "completed")
             self.assertTrue(probe_done["result"]["rollback"]["rollback_available"])
@@ -315,6 +323,7 @@ class TestNodeUpdateSnapshotHealthGateAndEd25519Rollback(unittest.TestCase):
                 payload={"rollback_authorization": signed_auth},
                 assigned_to="node-a",
                 priority=1,
+                token=client.token,
             )
             rb_task_done = client.execute_delegated_task(rb_task)
             self.assertEqual(rb_task_done["status"], "completed")
