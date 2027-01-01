@@ -167,14 +167,14 @@ fi
 if [ -x /opt/sentinel-healer/venv/bin/python ] && /opt/sentinel-healer/venv/bin/python -c "import pydantic, google.genai" >/dev/null 2>&1; then
     ok "sentinel-healer venv: healthy (pydantic + google.genai available)"
 else
-    fail "sentinel-healer venv: broken or stale for current Python (run ./scripts/release.sh --install-only)"
+    fail "sentinel-healer venv: broken or stale for current Python (run: pkexec ./install.sh)"
     NEED_INSTALL=1
 fi
 
 if [ -x "${REPO_DIR}/website-sentinel-agent/venv/bin/python" ] && "${REPO_DIR}/website-sentinel-agent/venv/bin/python" -c "import paramiko, google.genai" >/dev/null 2>&1; then
     ok "website-sentinel-agent venv: healthy (paramiko + google.genai available)"
 else
-    fail "website-sentinel-agent venv: broken or stale for current Python (run ./scripts/release.sh --install-only)"
+    fail "website-sentinel-agent venv: broken or stale for current Python (run: pkexec ./install.sh)"
     NEED_INSTALL=1
 fi
 
@@ -226,9 +226,8 @@ if [ "$DRIFT" -eq 0 ]; then
 else
     echo "RESULT: DRIFT DETECTED — Suggested next step(s):"
     [ "$NEED_COMMIT"  -eq 1 ] && echo "  1. Commit your changes in ${REPO_DIR}"
-    [ "$NEED_INSTALL" -eq 1 ] && echo "  2. Deploy locally:  ./scripts/release.sh --install-only"
-    [ "$NEED_MIRROR"  -eq 1 ] && echo "  3. Mirror remotely: ./scripts/release.sh --mirror-only"
-    echo "  (Or run everything in order: ./scripts/release.sh)"
+    [ "$NEED_INSTALL" -eq 1 ] && echo "  2. Deploy locally:  pkexec ./install.sh"
+    [ "$NEED_MIRROR"  -eq 1 ] && echo "  3. Mirror remotely: maintainer-only step (not available in end-user installs)"
 fi
 echo "----------------------------------------------------------------"
 
