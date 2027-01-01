@@ -76,9 +76,9 @@ fritshield ALL=(root) NOPASSWD: /usr/bin/systemctl is-active fritnet-client-ai.s
 ## 4. Manual Verification Commands
 
 ```bash
-# 1. Full automated test suite (non-destructive)
-/path/to/sentinel-stack/scripts/release.sh --test-only
-/usr/bin/python3 -m unittest tests/test_c2_envelope_and_nonce.py tests/test_breach_state_machine_and_outbox.py tests/test_nftables_containment_and_privilege.py tests/test_c2_integration.py tests/test_c2_challenger_regressions.py -v
+# 1. Full automated test suite & static security gate (non-destructive)
+/opt/sentinel-healer/venv/bin/python3 -m unittest tests/test_c2_envelope_and_nonce.py tests/test_breach_state_machine_and_outbox.py tests/test_nftables_containment_and_privilege.py tests/test_c2_integration.py tests/test_c2_challenger_regressions.py tests/test_security_audit_f01_f05.py -v
+./scripts/pre_deploy_sec_scan.sh .
 
 # 2. Validate sudoers policy syntax (non-destructive)
 /usr/sbin/visudo -cf /path/to/sentinel-stack/config/sudoers.d/fritshield-c2
@@ -124,3 +124,28 @@ systemd-analyze verify /path/to/sentinel-stack/systemd/fritnet-client-ai.service
   - Required auth on all Unity HUD `/api/v1/*` GET endpoints, removed unauthenticated token injection into `GET /`, and added `HttpOnly; SameSite=Strict` session cookie bootstrap.
   - Replaced `agent_hands.py` `run_bash` `shell=True` with strict argv allowlist (`shell=False`), metacharacter rejection, and child environment secret scrubbing.
   - Decoupled `cloud_providers.py` and `knowledge_trainer.py` from `website-sentinel-agent/.env`, enforced `redact_secrets()` before Gemini calls in `website-sentinel-agent/sentinel_agent.py`, narrowed UFW SSH rules and `auth_guard.trusted_cidrs`, and scrubbed personal/lab references across public repos.
+
+---
+
+## 7. R6 Security Audit Remediation, Live Re-Validation & Static Security Gate
+
+Completed full remediation and live end-to-end verification (verified clean at commit `6aeb5d2`, zero open High/Medium findings) for security assessment findings **F-01 through F-05** and hardening items **L-01 through L-04**, plus deterministic local static analysis gating:
+
+- **F-01 (Mandatory Fail-Closed Hive Task HMAC Verification)**:
+  - `FritnetClientAI.execute_delegated_task()` now fails closed whenever candidate tokens exist: missing, malformed, or invalid signatures are rejected (`missing_signature` / `invalid_signature`), alongside target-node binding (`wrong_target_node`) and task replay detection (`task_replay_detected`).
+  - Added custom Semgrep guard in `scripts/.semgrep.yml` to prevent reintroducing optional signature checks (`if ... task.get("signature") ...`).
+- **F-02 (TLS + Pinned Host CA + Ed25519 End-to-End Workstation LAN Bootstrap)**:
+  - Added public `HostC2Signer.sign_bootstrap_script()` (`FRITSHIELD_BOOTSTRAP_SCRIPT_V1\0`) and fixed `/workstation/install.sh.sig` to return HTTP `200` with domain-separated Ed25519 signatures over exact rendered script bytes on both HTTP `:8790` and HTTPS `:8791`.
+  - Added `GET /workstation/host-ca.pem` (and `/workstation/ca.pem`) with `X-CA-SHA256` header plus `GET /workstation/host_pubkey.ed25519`, updated `/workstation` instructions with out-of-band CA SHA-256 verification before TLS download, populated raw `host_pubkey_b64` in `get_c2_pubkey_info()`, aligned embedded `PYVERIFY` to `FRITSHIELD_LAN_UPDATE_V1\0` + `ed25519_signature`, and removed silent fallback on missing CA, missing `cryptography`, or TLS fetch error when a local `.deb` is staged.
+- **F-03 (AI Advisor Prompt-Injection Defense & Autonomous Guardrails)**:
+  - Recursively sanitized and wrapped every anomaly field (`description`, `component`, `metadata` including `process_name`, `cmdline`, `exe_path`, `raw_ss`) inside `<UNTRUSTED_SYSTEM_LOGS>`, expanded lexical patterns in `sentinel_modules/security_utils.py` to detect embedded shell/code calls (`system(...)`, `popen(...)`, `eval(...)`, `subprocess.*`, `curl|sh`) and JSON schema smuggling, and suppressed autonomous execution whenever any injection pattern fires.
+  - Enforced strict positive allowlist `AUTONOMOUS_ALLOWED_CONFIG_RULES` (`local_sentinel.process_guard.blocked_listening_ports` only) and blocked unattended autonomous execution of high-impact binaries (`ip`, `chmod`, `journalctl`, `apt-get`, `apt`), queueing them for human operator review. Confirmed safe-by-default disabled autonomous flags (`auto_execute_advice`, `auto_execute_low_risk_advice`, `auto_apply_config_rules` all `false`).
+- **F-04 (Zero-Argv Unity HUD Authentication)**:
+  - Eliminated session tokens and single-use bootstrap tickets from browser `/proc/<pid>/cmdline`: added `POST /auth/bootstrap` in `fritshield_unity/hud_server.py` (15-second atomic single-use ticket exchange issuing `HttpOnly; SameSite=Strict` cookie with `Host` and `Origin` validation) launched via a user-private `0600` auto-POST `hud_bootstrap.html` inside `0700` state dir (`scripts/install-unity-hud.sh` and `deb_builder/build_debs.py`).
+- **F-05 & L-01..L-04 (Root-Only Hive Token, Authenticated Local Metadata, Operator CLI & `agent_hands` Hardening)**:
+  - Removed group-`adm` sharing of `/run/sentinel-healer/hive_chat.token` (enforced `0600 root:root`), required token authentication on `/hive/v1/local/mobile_info` (`401` unauthenticated), blocked `bashcraft_exec` on `/hive/v1/chat/local/command` (`403`), and enforced strict per-binary argument allowlisting (`_validate_operator_cli_args()`).
+  - Hardened `bootstrap.sh` to require pinned SHA-256 for non-interactive vendor installs and updated `deb_builder/build_apt_repo.py` to remove `curl | sudo bash` and pin APT keyring SHA-256.
+  - Added secret-path & `/proc/*/cmdline` denylists, read-only argument locks for `ip` and `ollama`, optional `PolicyApprovalService` evaluation (`FRITSHIELD_POLICY_DB`), and outside-root file-read restrictions under `AGENT_AUTO_APPROVE_BASH=1` in `agent_hands.py`.
+  - Replaced wildcard `systemctl status *` in `scripts/fritshield-deploy-client.sh` with explicit allowlisted unit names.
+- **Deterministic Local Static Security Gate (`scripts/pre_deploy_sec_scan.sh` + `.githooks/pre-push`)**:
+  - Added fail-closed local SAST & secret scanning running **Bandit** (`scripts/bandit.yaml`), **Semgrep** (`p/default` + `scripts/.semgrep.yml`), and **Trivy** (`vuln,misconfig,secret`, `HIGH,CRITICAL`), excluded from production `.deb` builds and enforced automatically via `.githooks/pre-push`. Regression suite verified in `tests/test_security_audit_f01_f05.py`.
