@@ -368,27 +368,50 @@ fi
 
 LAUNCH_URL="${URL}"
 if [[ -f "${TOKEN_FILE}" && ! -L "${TOKEN_FILE}" ]]; then
-    # Exchange the 0600 session token over loopback POST for a single-use, 30-second bootstrap
-    # ticket so the real session token NEVER enters curl or browser argv (/proc/<pid>/cmdline).
-    BOOT_TICKET="$(/usr/bin/python3 - "${TOKEN_FILE}" "${URL%/}/api/v1/auth/bootstrap-ticket" <<'PYTICKET' 2>/dev/null || true
-import json, sys, urllib.request
-tok = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+    # Exchange the 0600 session token over loopback POST for a single-use 15s bootstrap ticket
+    # and write a 0600 auto-POST launcher HTML in the 0700 state dir so NEITHER the session token
+    # NOR the bootstrap ticket ever enters curl or browser argv (/proc/<pid>/cmdline).
+    BOOT_HTML="$(/usr/bin/python3 - "${TOKEN_FILE}" "${URL%/}" <<'PYTICKET' 2>/dev/null || true
+import html, json, os, sys, urllib.request
+tok_file, base_url = sys.argv[1], sys.argv[2]
+tok = open(tok_file, "r", encoding="utf-8").read().strip()
 if not tok:
     raise SystemExit(0)
 req = urllib.request.Request(
-    sys.argv[2],
+    f"{base_url}/api/v1/auth/bootstrap-ticket",
     data=b"{}",
     headers={"Content-Type": "application/json", "X-Unity-Token": tok},
     method="POST",
 )
 with urllib.request.urlopen(req, timeout=2) as resp:
     data = json.loads(resp.read().decode("utf-8"))
-if data.get("ok") and data.get("ticket"):
-    print(data["ticket"])
+ticket = str(data.get("ticket") or "").strip()
+if not data.get("ok") or not ticket:
+    raise SystemExit(0)
+state_dir = os.path.dirname(os.path.abspath(tok_file))
+os.makedirs(state_dir, mode=0o700, exist_ok=True)
+try:
+    os.chmod(state_dir, 0o700)
+except OSError:
+    pass
+boot_path = os.path.join(state_dir, "hud_bootstrap.html")
+tmp_path = boot_path + ".tmp"
+doc = (
+    "<!doctype html><meta charset=utf-8>"
+    f"<form id=f method=POST action='{html.escape(base_url)}/auth/bootstrap'>"
+    f"<input type=hidden name=ticket value='{html.escape(ticket)}'></form>"
+    "<script>document.getElementById('f').submit();</script>"
+)
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(doc)
+os.chmod(tmp_path, 0o600)
+os.replace(tmp_path, boot_path)
+print(boot_path)
 PYTICKET
 )"
-    if [[ -n "${BOOT_TICKET}" ]]; then
-        LAUNCH_URL="${URL%/}/?ticket=${BOOT_TICKET}"
+    if [[ -n "${BOOT_HTML}" && -f "${BOOT_HTML}" ]]; then
+        LAUNCH_URL="file://${BOOT_HTML}"
     fi
 fi
 

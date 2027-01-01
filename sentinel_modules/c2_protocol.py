@@ -73,6 +73,7 @@ CANONICAL_DOMAIN_QUORUM_REQ = b"FRITSHIELD_QUORUM_REQ_V1\x00"
 CANONICAL_DOMAIN_AI_ADVISORY = b"FRITSHIELD_AI_ADVISORY_V1\x00"
 CANONICAL_DOMAIN_SNIPER_RECEIPT = b"FRITSHIELD_SNIPER_RECEIPT_V1\x00"
 CANONICAL_DOMAIN_LAN_UPDATE = b"FRITSHIELD_LAN_UPDATE_V1\x00"
+CANONICAL_DOMAIN_BOOTSTRAP_SCRIPT = b"FRITSHIELD_BOOTSTRAP_SCRIPT_V1\x00"
 CANONICAL_DOMAIN_NODE_ROLLBACK = b"FRITSHIELD_NODE_ROLLBACK_V1\x00"
 HKDF_NODE_HMAC_INFO = b"FRITSHIELD_NODE_HMAC_ROTATE_V1"
 
@@ -1221,6 +1222,16 @@ class HostC2Signer:
         out.update(signed_fields)
         out["ed25519_signature"] = sig_b64
         return out
+
+    def sign_bootstrap_script(self, script_bytes: bytes) -> Dict[str, Any]:
+        """Signs the Host-served `/workstation/install.sh` bytes with domain-separated Ed25519."""
+        raw = bytes(script_bytes)
+        sig_raw = self._privkey.sign(CANONICAL_DOMAIN_BOOTSTRAP_SCRIPT + raw)
+        return {
+            "domain": "FRITSHIELD_BOOTSTRAP_SCRIPT_V1",
+            "script_sha256": hashlib.sha256(raw).hexdigest(),
+            "signature_b64": base64.b64encode(sig_raw).decode("ascii"),
+        }
 
     def sign_node_rollback_authorization(
         self,

@@ -4608,6 +4608,23 @@ class AIAdvisorEngine:
                                 self._maybe_escalate_knowledge_gaps(str(gap_path))
                             continue
                         norm_parts = cmd_parts[1:] if cmd_parts and cmd_parts[0] == "sudo" else cmd_parts
+                        from sentinel_modules.security_utils import AUTONOMOUS_DISALLOWED_REMEDIATION_BINS
+                        cmd_bin = os.path.basename(norm_parts[0]) if norm_parts else ""
+                        if cmd_bin in AUTONOMOUS_DISALLOWED_REMEDIATION_BINS:
+                            human_reason = (
+                                f"Autonomous execution of high-impact binary '{cmd_bin}' is disabled; "
+                                "queued for explicit human operator approval via apply-advice."
+                            )
+                            self.logger.warning(f"AI Advisor: {human_reason} ({cmd_str})")
+                            executed_results.append(
+                                {
+                                    "command": cmd_str,
+                                    "blocked": True,
+                                    "requires_human_approval": True,
+                                    "reason": human_reason,
+                                }
+                            )
+                            continue
                         if (
                             already_denied
                             and anom_port is not None
@@ -4644,15 +4661,18 @@ class AIAdvisorEngine:
                             did_act = True
 
                 if has_valid_rule:
-                    from sentinel_modules.security_utils import AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS
+                    from sentinel_modules.security_utils import (
+                        AUTONOMOUS_ALLOWED_CONFIG_RULES,
+                        AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS,
+                    )
 
                     sec = self._normalize_config_rule_section(str(rule.get("section")))
                     k = str(rule.get("key")).strip()
                     leaf_k = k.split(".")[-1]
                     val = rule.get("value")
-                    if leaf_k in AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS:
+                    if leaf_k in AUTONOMOUS_FORBIDDEN_CONFIG_ALLOWLIST_KEYS or (sec, k) not in AUTONOMOUS_ALLOWED_CONFIG_RULES:
                         block_msg = (
-                            f"Refused autonomous LLM modification of detection-relaxation allowlist key "
+                            f"Refused autonomous LLM modification of non-allowlisted config key "
                             f"'{sec}.{k}'; queued for explicit human operator review."
                         )
                         self.logger.warning(f"AI Advisor: {block_msg}")

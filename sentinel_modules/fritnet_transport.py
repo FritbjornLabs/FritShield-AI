@@ -502,6 +502,33 @@ class FritnetHiveServer:
                     return f"https://{host_only}:{int(server_self.tls_port)}"
                 return origin
 
+            def _resolve_workstation_ca_pem(self) -> Tuple[Optional[bytes], str]:
+                """Returns `(ca_pem_bytes, sha256_hex)` for the Host's local TLS CA if enabled."""
+                if gateway is not None and getattr(gateway, "tls", None) is not None:
+                    try:
+                        pem = gateway.tls.ca_pem()
+                        if pem:
+                            return pem, hashlib.sha256(pem).hexdigest()
+                    except Exception:
+                        pass
+                return None, ""
+
+            def _resolve_plain_origin(self) -> str:
+                """Returns the Host's HTTP :8790 origin (used strictly for initial CA download with out-of-band SHA-256 verification)."""
+                srv_addr = self.server.server_address
+                host_hdr = (self.headers.get("Host") or "").strip()
+                host_only = ""
+                if host_hdr:
+                    parsed = urllib.parse.urlsplit(f"http://{host_hdr}")
+                    host_only = parsed.hostname or ""
+                if not host_only and srv_addr and srv_addr[0] not in ("0.0.0.0", "::", ""):
+                    host_only = str(srv_addr[0])
+                if not host_only:
+                    host_only = "127.0.0.1"
+                if ":" in host_only and not host_only.startswith("["):
+                    host_only = f"[{host_only}]"
+                return f"http://{host_only}:{int(server_self.port)}"
+
             def _render_workstation_install_script(self) -> str:
                 origin = self._resolve_workstation_bootstrap_origin()
                 pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
@@ -510,6 +537,7 @@ class FritnetHiveServer:
                 has_local_deb = deb_file is not None
                 kr_file = self._find_apt_keyring()
                 kr_sha256 = hashlib.sha256(kr_file.read_bytes()).hexdigest() if kr_file is not None else ""
+                is_https_origin = origin.startswith("https://")
                 return f"""#!/usr/bin/env bash
 # FritShield Host-Served LAN Workstation Node Bootstrap (Verified, Zero Git Clone)
 set -euo pipefail
@@ -527,11 +555,17 @@ if [ -n "${{FRITSHIELD_HOST_CA:-}}" ] && [ -f "${{FRITSHIELD_HOST_CA}}" ]; then
     CURL_TLS_ARGS+=(--cacert "${{FRITSHIELD_HOST_CA}}")
 elif [ -f "/etc/fritshield/host-ca.pem" ]; then
     CURL_TLS_ARGS+=(--cacert "/etc/fritshield/host-ca.pem")
+elif [ "{1 if is_https_origin else 0}" = "1" ]; then
+    echo "[ERROR] Missing pinned Host CA at /etc/fritshield/host-ca.pem (or set FRITSHIELD_HOST_CA)." >&2
+    echo "        Download /workstation/host-ca.pem, verify its SHA-256 fingerprint out-of-band, and save it to /etc/fritshield/host-ca.pem." >&2
+    exit 1
 fi
 TMP_DEB="$(mktemp /tmp/fritshield-unity-node.XXXXXX.deb)"
 TMP_MANIFEST="$(mktemp /tmp/fritshield-manifest.XXXXXX.json)"
 trap 'rm -f "$TMP_DEB" "$TMP_MANIFEST"' EXIT
-if [ "{1 if has_local_deb else 0}" = "1" ] && curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/version" -o "$TMP_MANIFEST" && curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/fritshield-unity-node.deb" -o "$TMP_DEB"; then
+if [ "{1 if has_local_deb else 0}" = "1" ]; then
+    curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/version" -o "$TMP_MANIFEST"
+    curl -fsSL "${{CURL_TLS_ARGS[@]}}" "{origin}/workstation/fritshield-unity-node.deb" -o "$TMP_DEB"
     echo "[1/2] Verifying fritshield-unity-node.deb against signed Host manifest..."
     python3 - "$TMP_MANIFEST" "$TMP_DEB" "{pub_b64}" <<'PYVERIFY'
 import base64, hashlib, json, sys
@@ -692,11 +726,22 @@ exec /usr/bin/fritshield-workstation-setup "${{SETUP_ARGS[@]}}" "$@"
                     return
                 if req_path in ("/workstation", "/workstation/"):
                     origin = self._resolve_workstation_bootstrap_origin()
+                    plain_origin = self._resolve_plain_origin()
                     pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
                     fp = str(pub_info.get("host_pubkey_fingerprint") or "uninitialized")
                     pub_b64 = str(pub_info.get("host_pubkey_b64") or "")
+                    ca_pem, ca_sha256 = self._resolve_workstation_ca_pem()
                     deb_avail = self._find_staged_node_deb() is not None
                     ca_flag = "--cacert /etc/fritshield/host-ca.pem " if origin.startswith("https://") else ""
+                    ca_step = (
+                        f"# 1. Fetch Host CA and verify its SHA-256 matches the Host HUD out-of-band ({ca_sha256}):\n"
+                        f"sudo install -d -m 0755 /etc/fritshield\n"
+                        f"curl -fsSL {plain_origin}/workstation/host-ca.pem -o /tmp/host-ca.pem\n"
+                        f"echo \"{ca_sha256}  /tmp/host-ca.pem\" | sha256sum -c -\n"
+                        f"sudo install -m 0644 /tmp/host-ca.pem /etc/fritshield/host-ca.pem\n"
+                        if ca_pem is not None
+                        else f"# 1. Verify Host C2 key fingerprint ({fp}) out-of-band:\n"
+                    )
                     verify_cmd = (
                         "python3 -c 'import base64,json; from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey; "
                         f"s=json.load(open(\"/tmp/fritshield-install.sh.sig\")); "
@@ -714,15 +759,15 @@ pre{{padding:1rem;overflow-x:auto}}code{{padding:0.15rem 0.35rem}}
 .warn{{border-color:#b45309;background:#1c1508}}</style></head>
 <body>
 <h1>FritShield Workstation Node &mdash; Zero-Clone LAN Deployment</h1>
-<p>Host Hive: <code>{origin}</code> (<code>{hive.hostname}</code>) &bull; Ed25519 C2 Key Fingerprint: <code>{fp}</code> &bull; Local Node <code>.deb</code> Cached: <code>{'yes' if deb_avail else 'fallback to fritbjornlabs.com/apt'}</code></p>
+<p>Host Hive: <code>{origin}</code> (<code>{hive.hostname}</code>) &bull; Ed25519 C2 Key Fingerprint: <code>{fp}</code> &bull; TLS CA SHA-256: <code>{ca_sha256[:16] if ca_sha256 else 'tls-disabled'}</code> &bull; Local Node <code>.deb</code> Cached: <code>{'yes' if deb_avail else 'fallback to fritbjornlabs.com/apt'}</code></p>
 <div class="box">
-  <h3>Verified Workstation Install &amp; Pairing (Download &amp; Verify Ed25519 Signature Before Executing)</h3>
-  <pre># 1. Copy /etc/fritshield/host-ca.pem (or verify key fingerprint {fp} out-of-band), then download:
+  <h3>Verified Workstation Install &amp; Pairing (Pin Host CA + Verify Ed25519 Signature Before Executing)</h3>
+  <pre>{ca_step}# 2. Download installer &amp; detached Ed25519 signature over TLS:
 curl -fsSL {ca_flag}{origin}/workstation/install.sh -o /tmp/fritshield-install.sh
 curl -fsSL {ca_flag}{origin}/workstation/install.sh.sig -o /tmp/fritshield-install.sh.sig
-# 2. Verify Ed25519 signature against Host C2 key ({fp}) before running as root:
+# 3. Verify Ed25519 signature against Host C2 key ({fp}) before running as root:
 {verify_cmd}
-# 3. Run verified installer:
+# 4. Run verified installer:
 sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX</pre>
   <p>Choose your own AI model or run zero-AI mode anytime:</p>
   <pre># Auto-tiered defaults: qwen2.5:0.5b (~400 MB) on 4-6 GB laptops | qwen2.5:1.5b (~1 GB) on CPU PCs | gemma4-fast on GPU/16 GB+
@@ -746,6 +791,38 @@ sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX --no-ai</pre>
                     self.wfile.write(raw)
                     self.close_connection = True
                     return
+                if req_path in ("/workstation/host-ca.pem", "/workstation/ca.pem"):
+                    ca_pem, ca_sha256 = self._resolve_workstation_ca_pem()
+                    if ca_pem is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "host_ca_unavailable"})
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/x-pem-file")
+                    self.send_header("Content-Length", str(len(ca_pem)))
+                    self.send_header("X-CA-SHA256", ca_sha256)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(ca_pem)
+                    self.close_connection = True
+                    return
+                if req_path == "/workstation/host_pubkey.ed25519":
+                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
+                    pem_str = str(pub_info.get("host_pubkey_pem") or "")
+                    if not pem_str:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "host_pubkey_unavailable"})
+                        return
+                    raw_pub = pem_str.encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/x-pem-file")
+                    self.send_header("Content-Length", str(len(raw_pub)))
+                    self.send_header("X-Pubkey-Fingerprint", str(pub_info.get("host_pubkey_fingerprint") or ""))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(raw_pub)
+                    self.close_connection = True
+                    return
                 if req_path == "/workstation/install.sh":
                     script = self._render_workstation_install_script()
                     raw = script.encode("utf-8")
@@ -759,26 +836,24 @@ sudo bash /tmp/fritshield-install.sh --pair FRIT-XXXX-XXXX-XXXX --no-ai</pre>
                     self.close_connection = True
                     return
                 if req_path == "/workstation/install.sh.sig":
-                    import base64
                     script_bytes = self._render_workstation_install_script().encode("utf-8")
                     c2_signer = (
                         hive._get_c2_signer()
                         if hasattr(hive, "_get_c2_signer")
                         else (getattr(hive, "c2_signer", None) or getattr(hive, "_c2_signer", None))
                     )
-                    if c2_signer is None or not hasattr(c2_signer, "privkey"):
+                    if c2_signer is None or not hasattr(c2_signer, "sign_bootstrap_script"):
                         self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "c2_signer_unavailable"})
                         return
-                    sig_raw = c2_signer.privkey.sign(b"FRITSHIELD_BOOTSTRAP_SCRIPT_V1\x00" + script_bytes)
-                    sig_b64 = base64.b64encode(sig_raw).decode("ascii")
+                    signed_meta = c2_signer.sign_bootstrap_script(script_bytes)
+                    pub_info = hive.get_c2_pubkey_info() if hasattr(hive, "get_c2_pubkey_info") else {}
                     self._send_json(
                         HTTPStatus.OK,
                         {
                             "ok": True,
-                            "domain": "FRITSHIELD_BOOTSTRAP_SCRIPT_V1",
-                            "script_sha256": hashlib.sha256(script_bytes).hexdigest(),
-                            "signature_b64": sig_b64,
-                            "host_pubkey_fingerprint": hive.get_c2_pubkey_info().get("host_pubkey_fingerprint") if hasattr(hive, "get_c2_pubkey_info") else None,
+                            **signed_meta,
+                            "host_pubkey_fingerprint": pub_info.get("host_pubkey_fingerprint"),
+                            "host_pubkey_b64": pub_info.get("host_pubkey_b64"),
                         },
                     )
                     return
