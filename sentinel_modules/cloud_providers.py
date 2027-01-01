@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .security_utils import parse_strict_json_object, redact_secrets
+from .safe_http import safe_urlopen
 
 SUPPORTED_CLOUD_PROVIDERS: Tuple[str, ...] = ("gemini", "claude", "openai")
 
@@ -249,7 +250,7 @@ def _default_https_post(url: str, headers: Dict[str, str], body: Dict[str, Any],
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
+    with safe_urlopen(req, timeout=max(2.0, float(timeout_sec))) as resp:
         raw = resp.read(262144).decode("utf-8", errors="replace")
     parsed = json.loads(raw)
     if not isinstance(parsed, dict):

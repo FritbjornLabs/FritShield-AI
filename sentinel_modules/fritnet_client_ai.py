@@ -74,6 +74,7 @@ from .security_utils import (
     scan_and_sanitize_prompt_injection,
     wrap_untrusted_logs,
 )
+from .safe_http import safe_urlopen
 
 try:
     from .triage_skill import (
@@ -1714,7 +1715,7 @@ class FritnetClientAI:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=self.ollama_timeout_sec) as r:
+                with safe_urlopen(req, timeout=self.ollama_timeout_sec) as r:
                     resp = json.loads(r.read().decode("utf-8"))
         except (TimeoutError, socket.timeout, urllib.error.URLError, OSError):
             self._maybe_auto_downgrade(timed_out=True, available_ram_mb=available_ram_mb)
@@ -3180,7 +3181,7 @@ class FritnetClientAI:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=self.ollama_timeout_sec) as r:
+                with safe_urlopen(req, timeout=self.ollama_timeout_sec) as r:
                     resp = json.loads(r.read().decode("utf-8"))
             if isinstance(resp, dict):
                 content = ((resp.get("message") or {}).get("content")) if isinstance(resp.get("message"), dict) else resp.get("response")
@@ -3219,7 +3220,7 @@ class FritnetClientAI:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def current_posture(self) -> str:
@@ -3405,5 +3406,5 @@ class FritnetClientAI:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             return parse_json_payload_bounded(resp.read())

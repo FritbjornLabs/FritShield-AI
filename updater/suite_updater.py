@@ -41,6 +41,7 @@ from client.hardware_profiler import (
 )
 from sentinel_modules.ledger import ForensicLedger
 from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in_obj
+from sentinel_modules.safe_http import safe_urlopen
 
 DEFAULT_REPOS_MANIFEST = "/etc/fritnet/update_repos.json"
 DEFAULT_UPDATER_CONF = "/etc/fritnet/updater.conf"
@@ -652,7 +653,7 @@ def fetch_verified_lan_host_manifest(
     if not base.startswith(("http://", "https://")):
         return False, "no_lan_host_url", None
     try:
-        with urllib.request.urlopen(f"{base}/workstation/version", timeout=timeout) as resp:
+        with safe_urlopen(f"{base}/workstation/version", timeout=timeout) as resp:
             raw = resp.read(65536)
         manifest = json.loads(raw.decode("utf-8"))
         if not isinstance(manifest, dict) or not manifest.get("ok"):
@@ -2025,7 +2026,7 @@ def run_post_update_health_gate(
     # 3. Optional LAN Hive Host heartbeat reachability metadata (informational if LAN is offline)
     if lan_host_url:
         try:
-            with urllib.request.urlopen(f"{lan_host_url.rstrip('/')}/hive/v1/health", timeout=4) as resp:
+            with safe_urlopen(f"{lan_host_url.rstrip('/')}/hive/v1/health", timeout=4) as resp:
                 checks["lan_hive_reachable"] = resp.status == 200
         except Exception:
             checks["lan_hive_reachable"] = False
@@ -2401,7 +2402,7 @@ def check_and_upgrade_lan_host_deb(
     fd, tmp_deb = tempfile.mkstemp(prefix="fritshield-lan-node-", suffix=".deb")
     try:
         os.fchmod(fd, 0o600)
-        with urllib.request.urlopen(deb_url, timeout=30) as resp:
+        with safe_urlopen(deb_url, timeout=30) as resp:
             payload = resp.read(max(expected_size + 1024, 32 * 1024 * 1024))
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)

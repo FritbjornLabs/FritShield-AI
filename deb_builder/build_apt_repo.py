@@ -49,9 +49,11 @@ from deb_builder.build_debs import ARCH, PKG_VERSION, REPO_ROOT, build_all
 
 
 def _hash_bytes(data: bytes) -> Dict[str, str]:
+    # MD5/SHA1 are emitted only because the apt Release format lists them as
+    # legacy checksums; integrity/authenticity relies on SHA256 + GPG signing.
     return {
-        "md5": hashlib.md5(data).hexdigest(),
-        "sha1": hashlib.sha1(data).hexdigest(),
+        "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+        "sha1": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
 

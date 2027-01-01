@@ -37,6 +37,7 @@ from sentinel_modules.wan_adapter import (
     PushAlertCoalescer,
     validate_push_endpoint_url,
 )
+from .safe_http import safe_urlopen
 
 MAX_RELAY_BODY_BYTES = 65536
 
@@ -349,7 +350,7 @@ class HostWanRelayClient:
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             raw = resp.read(MAX_RELAY_BODY_BYTES + 1)
             if len(raw) > MAX_RELAY_BODY_BYTES:
                 raise ValueError("relay response exceeded MAX_RELAY_BODY_BYTES")

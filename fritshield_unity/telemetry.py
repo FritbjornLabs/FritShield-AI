@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .skillset import ALLOWED_RESTART_SERVICES_HOST, ALLOWED_RESTART_SERVICES_NODE
+from sentinel_modules.safe_http import safe_urlopen
 
 JOURNAL_NOISE_PATTERNS = (
     '"/api/tags"',
@@ -317,14 +318,14 @@ def _probe_ollama_loopback(base_url: str = "http://127.0.0.1:11434") -> Dict[str
     running: List[str] = []
     reachable = False
     try:
-        with urllib.request.urlopen(f"{base_url}/api/tags", timeout=1.2) as resp:
+        with safe_urlopen(f"{base_url}/api/tags", timeout=1.2) as resp:
             data = json.loads(resp.read(65536).decode("utf-8"))
             models = [str(m.get("name")) for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]
             reachable = True
     except Exception:
         return {"reachable": False, "models": [], "running": []}
     try:
-        with urllib.request.urlopen(f"{base_url}/api/ps", timeout=1.2) as resp:
+        with safe_urlopen(f"{base_url}/api/ps", timeout=1.2) as resp:
             data = json.loads(resp.read(32768).decode("utf-8"))
             running = [str(m.get("name")) for m in (data.get("models") or []) if isinstance(m, dict) and m.get("name")]
     except Exception:

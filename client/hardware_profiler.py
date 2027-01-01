@@ -22,6 +22,10 @@ import sys
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+from sentinel_modules.safe_http import safe_urlopen  # noqa: E402
 
 SUPPORTED_64BIT_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
 DEFAULT_TIER_CONFIG_PATH = "/etc/fritnet/client_tier.json"
@@ -463,7 +467,7 @@ def check_ollama_health(
                 api_reachable = False
         else:
             try:
-                with urllib.request.urlopen(tags_url, timeout=max(1, int(timeout_sec))) as resp:
+                with safe_urlopen(tags_url, timeout=max(1, int(timeout_sec))) as resp:
                     api_reachable = int(getattr(resp, "status", 200)) == 200
             except Exception:
                 api_reachable = False

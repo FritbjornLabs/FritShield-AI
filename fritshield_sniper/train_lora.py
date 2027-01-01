@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -61,6 +62,7 @@ def run_lora_train(
     lr: float = 2e-4,
     cpu_only: bool = False,
     dry_run: bool = False,
+    revision: str = "",
 ) -> Dict[str, Any]:
     if not dataset_path.is_file():
         raise FileNotFoundError(
@@ -85,6 +87,13 @@ def run_lora_train(
     if dry_run:
         return {"status": "dry_run_ok", "plan": plan}
 
+    revision = (revision or os.environ.get("FRITSHIELD_SNIPER_BASE_REVISION", "")).strip()
+    if not revision:
+        raise RuntimeError(
+            "A pinned Hugging Face revision (commit hash) is required for training. "
+            "Pass --revision <commit> or set FRITSHIELD_SNIPER_BASE_REVISION."
+        )
+
     missing = _check_training_deps()
     if missing:
         raise RuntimeError(
@@ -100,13 +109,14 @@ def run_lora_train(
     from transformers import AutoModelForCausalLM, AutoTokenizer, DataCollatorForLanguageModeling, Trainer, TrainingArguments
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(base_model, trust_remote_code=False)
+    tokenizer = AutoTokenizer.from_pretrained(base_model, revision=revision, trust_remote_code=False)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     dtype = torch.float32 if cpu_only else (torch.bfloat16 if torch.cuda.is_available() else torch.float32)
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
+        revision=revision,
         torch_dtype=dtype,
         device_map="cpu" if cpu_only else "auto",
         trust_remote_code=False,
@@ -178,6 +188,7 @@ def main() -> int:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lora-r", type=int, default=8)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--revision", default="", help="Pinned HuggingFace commit hash of the base model (or set FRITSHIELD_SNIPER_BASE_REVISION).")
     ap.add_argument("--cpu", action="store_true", help="Force CPU-only training.")
     ap.add_argument("--dry-run", action="store_true", help="Validate dataset & print training plan without loading torch.")
     args = ap.parse_args()
@@ -193,6 +204,7 @@ def main() -> int:
             lr=args.lr,
             cpu_only=args.cpu,
             dry_run=args.dry_run,
+            revision=args.revision,
         )
         print(json.dumps(res, indent=2))
         return 0

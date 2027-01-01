@@ -372,11 +372,11 @@ class OutboxStore:
         ids = [str(eid) for eid in event_ids if eid]
         if not ids:
             return 0
-        placeholders = ",".join("?" for _ in ids)
         with self._lock, closing(self._connect()) as conn:
             cur = conn.execute(
-                f"UPDATE forensic_events SET delivered = 1 WHERE event_id IN ({placeholders})",
-                ids,
+                "UPDATE forensic_events SET delivered = 1 "
+                "WHERE event_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),),
             )
             conn.commit()
             if self._containment_mode:

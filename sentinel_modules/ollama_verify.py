@@ -11,6 +11,7 @@ import os
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from .safe_http import safe_urlopen
 
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().parent.parent / "config" / "ollama_model_digests.json"
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -30,7 +31,7 @@ def fetch_ollama_tags(base_url: str = DEFAULT_OLLAMA_BASE_URL, timeout: float = 
     """Fetches `{model_name: digest}` from local Ollama `/api/tags`."""
     url = f"{base_url.rstrip('/')}/api/tags"
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     result: Dict[str, str] = {}
     for item in data.get("models", []) if isinstance(data, dict) else []:

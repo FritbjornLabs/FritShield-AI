@@ -102,6 +102,7 @@ from sentinel_modules.security_utils import (
 from sentinel_modules.triage_skill import build_local_advisor_skill_block
 from sentinel_modules.knowledge_gap import record_knowledge_gap
 from sentinel_modules.knowledge_trainer import check_escalation_threshold
+from sentinel_modules.safe_http import safe_urlopen
 
 # AI Advisor SDK imports (graceful fallback if SDK is absent)
 try:
@@ -4058,7 +4059,7 @@ class AIAdvisorEngine:
             tags_url = urllib.parse.urljoin(chat_url, "/api/tags")
             if not is_loopback_ollama_url(tags_url):
                 return None
-            with urllib.request.urlopen(tags_url, timeout=3) as resp:
+            with safe_urlopen(tags_url, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             installed = [
                 str(m.get("name") or "").strip()
@@ -4130,7 +4131,7 @@ class AIAdvisorEngine:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with safe_urlopen(req, timeout=self.timeout_seconds) as resp:
                 resp_bytes = resp.read()
                 data = json.loads(resp_bytes.decode("utf-8"))
                 done_reason = str(data.get("done_reason") or "").strip().lower()

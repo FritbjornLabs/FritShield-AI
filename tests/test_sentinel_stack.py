@@ -2459,7 +2459,7 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
                 return _FakeResp()
 
             big_framed = '<UNTRUSTED_REMOTE_DATA source="site/assets/app.js">\n' + ("a" * 28000) + "\n</UNTRUSTED_REMOTE_DATA>"
-            with mock.patch.object(ws.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            with mock.patch.object(ws.urllib.request.OpenerDirector, "open", side_effect=_fake_urlopen):
                 r_default = ws._triage_file_with_ollama("site/assets/app.js", big_framed)
                 self.assertIsNotNone(r_default)
                 self.assertEqual(r_default["verdict"], "BENIGN")
@@ -2467,7 +2467,7 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
                 self.assertNotIn("LOCAL TRIAGE TRUNCATED", captured_payloads[-1]["messages"][0]["content"])
 
             with mock.patch.object(ws, "OLLAMA_NUM_CTX", 4096), mock.patch.object(
-                ws.urllib.request, "urlopen", side_effect=_fake_urlopen
+                ws.urllib.request.OpenerDirector, "open", side_effect=_fake_urlopen
             ):
                 r_clamped = ws._triage_file_with_ollama("site/assets/app.js", big_framed)
                 self.assertIsNotNone(r_clamped)
@@ -2477,7 +2477,7 @@ class TestLocalFirstTriageAndLinuxAwareness(unittest.TestCase):
             http_err = ws.urllib.error.HTTPError(
                 "http://127.0.0.1:11434/api/chat", 400, "Bad Request", {}, io.BytesIO(b'{"error":"too long"}')
             )
-            with mock.patch.object(ws.urllib.request, "urlopen", side_effect=http_err):
+            with mock.patch.object(ws.urllib.request.OpenerDirector, "open", side_effect=http_err):
                 self.assertIsNone(ws._triage_file_with_ollama("site/assets/app.js", big_framed))
         finally:
             if injected:

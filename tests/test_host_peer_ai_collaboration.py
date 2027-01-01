@@ -1011,7 +1011,7 @@ class TestHostPeerAICollaborationAndCorrelation(unittest.TestCase):
             token=tok,
         )
 
-        with mock.patch("sentinel_modules.fritnet_host_hive.urllib.request.urlopen", side_effect=_fake_urlopen):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=_fake_urlopen):
             ok, msg, _ = hive.ingest_client_digest(digest)
 
         self.assertTrue(ok, msg)
