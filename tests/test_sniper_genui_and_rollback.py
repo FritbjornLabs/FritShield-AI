@@ -235,7 +235,7 @@ class TestNodeUpdateSnapshotHealthGateAndEd25519Rollback(unittest.TestCase):
             repo_dir = os.path.join(tmp, "demo-repo")
             os.makedirs(repo_dir)
             subprocess.run(["git", "-C", repo_dir, "init", "-q"], check=True)
-            subprocess.run(["git", "-C", repo_dir, "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", repo_dir, "config", "user.email", "fritbjorn@fritbjornlabs.com"], check=True)
             subprocess.run(["git", "-C", repo_dir, "config", "user.name", "Tester"], check=True)
             f_path = os.path.join(repo_dir, "app.py")
             Path(f_path).write_text("VERSION = '0.4.2'\n", encoding="utf-8")

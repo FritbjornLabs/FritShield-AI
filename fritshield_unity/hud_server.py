@@ -283,6 +283,30 @@ class UnityRuntime:
             if len(self.stage_transcript) > 40:
                 self.stage_transcript = self.stage_transcript[-40:]
 
+        # Automatically digest secret-redacted HUD chat command requests & executions for local Sniper SFT training
+        if not self.sandbox_mode:
+            try:
+                from sentinel_modules.sniper_digest import record_sniper_chat_interaction
+
+                crafted = res.get("crafted_proposal") if isinstance(res.get("crafted_proposal"), dict) else {}
+                apr = res.get("approval") if isinstance(res.get("approval"), dict) else {}
+                exec_info = res.get("execution") if isinstance(res.get("execution"), dict) else {}
+                record_sniper_chat_interaction(
+                    user_prompt=user_input,
+                    intent=entry["intent"],
+                    target_node=str(res.get("target_node") or crafted.get("target_node") or "local"),
+                    skill_id=str(apr.get("skill_id") or exec_info.get("skill_id") or ""),
+                    tool_id=str(crafted.get("tool_id") or res.get("operation") or ""),
+                    command_class=str(crafted.get("command_class") or ""),
+                    command_preview=str(crafted.get("command_preview") or apr.get("command_preview") or res.get("command_preview") or ""),
+                    explanation=str(crafted.get("explanation") or entry["reply"]),
+                    mutating=bool(crafted.get("mutating", bool(apr))),
+                    operator_approved=False,
+                    abstained=bool(res.get("abstained") or res.get("abstain") or entry["intent"] in ("abstain", "sniper_abstain")),
+                )
+            except Exception:
+                pass
+
     def _forward_system_alert_to_chat(self, ev: Dict[str, Any]) -> None:
         """Broadcast critical/alert System Reporting Log events into the shared Fleet Chat Room."""
         unit = str(ev.get("unit") or "system").strip()
@@ -1128,7 +1152,25 @@ def create_unity_server(
                     parts = path.strip("/").split("/")
                     approval_id = parts[3]
                     approve = parts[4] == "approve"
+                    pending_map = {a["approval_id"]: a for a in rt.executor.list_approvals()}
+                    pending_item = pending_map.get(approval_id) or {}
                     res = rt.executor.decide_approval(approval_id, approve=approve)
+                    if approve and not rt.sandbox_mode and pending_item:
+                        try:
+                            from sentinel_modules.sniper_digest import record_sniper_chat_interaction
+
+                            record_sniper_chat_interaction(
+                                user_prompt=str(pending_item.get("reason") or pending_item.get("title") or ""),
+                                intent="operator_approved_execution",
+                                target_node=str((pending_item.get("params") or {}).get("node_id") or "local"),
+                                skill_id=str(pending_item.get("skill_id") or ""),
+                                command_preview=str(pending_item.get("command_preview") or ""),
+                                explanation=str(pending_item.get("title") or ""),
+                                mutating=True,
+                                operator_approved=True,
+                            )
+                        except Exception:
+                            pass
                     rt.record_stage_entry(
                         user_input=f"{'approve' if approve else 'reject'}:{approval_id}",
                         res=res,
@@ -1253,10 +1295,22 @@ def create_unity_server(
                     return
 
                 if path == "/api/v1/bashcraft/craft":
-                    from sentinel_modules.bashcraft import craft_command_proposal
+                    from sentinel_modules.bashcraft import craft_command_proposal, sniper_ollama_command_crafter
                     intent = str(body.get("intent") or "").strip()
                     target_node = str(body.get("target_node") or "host").strip() or "host"
-                    crafted = craft_command_proposal(intent, target_node=target_node)
+                    use_ai = bool(body.get("use_ai", rt.ai_router.use_ollama))
+                    crafter_fn = (
+                        (lambda q, tgt, atl: sniper_ollama_command_crafter(
+                            q,
+                            tgt,
+                            atl,
+                            ollama_url=rt.ai_router.ollama_url,
+                            model=rt.ai_router.ollama_model,
+                        ))
+                        if use_ai
+                        else None
+                    )
+                    crafted = craft_command_proposal(intent, target_node=target_node, ai_crafter=crafter_fn)
                     rt.audit.append(
                         "bashcraft_command_crafted",
                         {"target_node": target_node, "ok": crafted.get("ok"), "tool_id": (crafted.get("proposal") or {}).get("tool_id")},

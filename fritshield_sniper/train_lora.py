@@ -27,6 +27,12 @@ from typing import Any, Dict, List
 DEFAULT_BASE_05B = "Qwen/Qwen2.5-0.5B-Instruct"
 DEFAULT_BASE_15B = "Qwen/Qwen2.5-1.5B-Instruct"
 
+# Immutable upstream Hugging Face commit hashes for supply-chain pinning
+PINNED_BASE_REVISIONS: Dict[str, str] = {
+    DEFAULT_BASE_05B: "7ae557604adf67be50417f59c2c2f167def9a775",
+    DEFAULT_BASE_15B: "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+}
+
 
 def _check_training_deps() -> List[str]:
     missing: List[str] = []
@@ -63,7 +69,12 @@ def run_lora_train(
     cpu_only: bool = False,
     dry_run: bool = False,
     revision: str = "",
+    max_steps: int = -1,
 ) -> Dict[str, Any]:
+    if not dataset_path.is_file():
+        from .dataset_builder import build_datasets
+
+        build_datasets(out_dir=dataset_path.parent)
     if not dataset_path.is_file():
         raise FileNotFoundError(
             f"Dataset not found at {dataset_path}. Run `python3 -m fritshield_sniper.dataset_builder` first."
@@ -74,11 +85,18 @@ def run_lora_train(
         for line in dataset_path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
+    resolved_rev = (
+        revision
+        or os.environ.get("FRITSHIELD_SNIPER_BASE_REVISION", "")
+        or PINNED_BASE_REVISIONS.get(base_model, "")
+    ).strip()
     plan = {
         "base_model": base_model,
+        "revision": resolved_rev,
         "dataset_path": str(dataset_path),
         "samples": len(rows),
         "epochs": epochs,
+        "max_steps": max_steps,
         "lora_r": lora_r,
         "learning_rate": lr,
         "cpu_only": cpu_only,
@@ -87,7 +105,7 @@ def run_lora_train(
     if dry_run:
         return {"status": "dry_run_ok", "plan": plan}
 
-    revision = (revision or os.environ.get("FRITSHIELD_SNIPER_BASE_REVISION", "")).strip()
+    revision = resolved_rev
     if not revision:
         raise RuntimeError(
             "A pinned Hugging Face revision (commit hash) is required for training. "
@@ -117,7 +135,7 @@ def run_lora_train(
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
         revision=revision,
-        torch_dtype=dtype,
+        dtype=dtype,
         device_map="cpu" if cpu_only else "auto",
         trust_remote_code=False,
     )
@@ -146,11 +164,12 @@ def run_lora_train(
     train_args = TrainingArguments(
         output_dir=str(out_dir / "checkpoints"),
         num_train_epochs=epochs,
+        max_steps=max_steps,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=4,
         learning_rate=lr,
         logging_steps=5,
-        save_strategy="epoch",
+        save_strategy="no" if max_steps > 0 else "epoch",
         use_cpu=cpu_only,
         report_to="none",
     )
@@ -160,7 +179,7 @@ def run_lora_train(
         train_dataset=ds,
         data_collator=DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False),
     )
-    trainer.train()
+    train_out = trainer.train()
 
     adapter_dir = out_dir / "lora_adapter"
     merged_dir = out_dir / "merged_hf"
@@ -169,14 +188,21 @@ def run_lora_train(
     merged.save_pretrained(str(merged_dir))
     tokenizer.save_pretrained(str(merged_dir))
 
-    tag = "fritshield-sniper-node" if "0.5B" in base_model else "fritshield-sniper"
-    print_gguf_export_instructions(merged_dir, tag)
-    return {
+    manifest_out = {
         "status": "trained_and_merged",
+        "base_model": base_model,
+        "revision": revision,
         "adapter_dir": str(adapter_dir),
         "merged_dir": str(merged_dir),
         "samples": len(rows),
+        "global_step": int(getattr(train_out, "global_step", 0)),
+        "training_loss": round(float(getattr(train_out, "training_loss", 0.0)), 5),
     }
+    (out_dir / "training_manifest.json").write_text(json.dumps(manifest_out, indent=2) + "\n", encoding="utf-8")
+
+    tag = "fritshield-sniper-node" if "0.5B" in base_model else "fritshield-sniper"
+    print_gguf_export_instructions(merged_dir, tag)
+    return manifest_out
 
 
 def main() -> int:
@@ -186,9 +212,10 @@ def main() -> int:
     ap.add_argument("--dataset", default=str(Path(__file__).resolve().parent / "data" / "sniper_train.jsonl"))
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "artifacts"))
     ap.add_argument("--epochs", type=int, default=3)
+    ap.add_argument("--max-steps", type=int, default=-1, help="Optional cap on optimizer steps (e.g. 20 for quick daily incremental or CPU smoke run).")
     ap.add_argument("--lora-r", type=int, default=8)
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--revision", default="", help="Pinned HuggingFace commit hash of the base model (or set FRITSHIELD_SNIPER_BASE_REVISION).")
+    ap.add_argument("--revision", default="", help="Pinned HuggingFace commit hash of the base model (defaults to PINNED_BASE_REVISIONS).")
     ap.add_argument("--cpu", action="store_true", help="Force CPU-only training.")
     ap.add_argument("--dry-run", action="store_true", help="Validate dataset & print training plan without loading torch.")
     args = ap.parse_args()
@@ -205,6 +232,7 @@ def main() -> int:
             cpu_only=args.cpu,
             dry_run=args.dry_run,
             revision=args.revision,
+            max_steps=args.max_steps,
         )
         print(json.dumps(res, indent=2))
         return 0

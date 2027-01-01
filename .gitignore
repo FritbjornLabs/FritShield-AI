@@ -44,9 +44,11 @@ venv/
 .DS_Store
 .screenshot*.png
 
-# Local workspace / sandbox directories
+# Local workspace / sandbox directories & generated local Sniper training outputs
 .agents/*
 !.agents/rules/
 !.agents/rules/privacy.md
 <LIVE_WEB_FOLDER>/
 sentinel-stack-sandbox/
+fritshield_sniper/data/
+fritshield_sniper/artifacts/

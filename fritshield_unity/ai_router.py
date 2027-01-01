@@ -573,6 +573,22 @@ class UnityAIRouter:
         if active_provider not in VALID_PROVIDERS:
             active_provider = self.provider
 
+        # 0.5 Fast deterministic non-IT / off-topic cyber guardrail (denies trivia/poems/recipes, NEVER blocks Linux IT ops)
+        from fritshield_sniper.scope import is_out_of_scope_request
+
+        is_oos, oos_reason = is_out_of_scope_request(text)
+        if is_oos and oos_reason.startswith("Out of scope:"):
+            return {
+                "ok": True,
+                "provider": "sniper_scope_guard",
+                "intent": "abstain",
+                "abstained": True,
+                "reply": (
+                    f"{oos_reason} Ask for any FritShield, hybrid, or Linux sysadmin command "
+                    "and I will run or stage it directly in the HUD."
+                ),
+            }
+
         # 1. Plan structured JSON intent using selected engine chain
         intent: Optional[Dict[str, Any]] = None
         used_provider = "deterministic"
@@ -590,14 +606,22 @@ class UnityAIRouter:
             else:
                 intent, used_provider = self._try_cloud_plan(text, provider_mode="hybrid_auto")
 
-        if intent is None:
-            intent = self._deterministic_plan(text, current_blueprint=current_blueprint)
-            if active_provider in ("cloud_gemini", "cloud_claude", "cloud_openai") and not (
-                self.cloud_keys and self.cloud_keys.all_status().get("any_configured")
-            ):
-                used_provider = "deterministic (cloud key not configured)"
-            else:
-                used_provider = "deterministic_router"
+        if intent is None or intent.get("intent") == "chat" and not intent.get("reply"):
+            det_intent = self._deterministic_plan(
+                text,
+                current_blueprint=current_blueprint,
+                allow_llm_crafter=active_provider in ("local_ollama", "hybrid_auto"),
+            )
+            if intent is None or det_intent.get("intent") != "chat" or det_intent.get("reply"):
+                intent = det_intent
+                if active_provider in ("cloud_gemini", "cloud_claude", "cloud_openai") and not (
+                    self.cloud_keys and self.cloud_keys.all_status().get("any_configured")
+                ):
+                    used_provider = "deterministic (cloud key not configured)"
+                elif det_intent.get("crafted_provider"):
+                    used_provider = str(det_intent["crafted_provider"])
+                else:
+                    used_provider = "deterministic_router"
 
         return self._dispatch_intent(self._normalize_intent(intent), text=text, provider=used_provider)
 
@@ -613,12 +637,22 @@ class UnityAIRouter:
                 "intent": "chat",
                 "reply": (
                     "Embedded Unity CLI-in-UI commands: "
-                    "/skills | /run <skill_id> [k=v] | /status | /disk | /fleet | /doctor | "
+                    "/craft <request> | /skills | /run <skill_id> [k=v] | /status | /disk | /fleet | /doctor | "
                     "/advice | /ledger | /gaps | /drills | /webscan | /scan <path> | /pair [CODE] | "
                     "/c2 <attest|elevated|containment|normal> [node] | /layout <preset> | /ui <prompt> "
                     "(Or open the top-bar CLI Console dropdown for full tab-complete, man pages, pipes & runbooks!)"
                 ),
             }
+        if cmd == "/craft" and rest:
+            crafted_intent = self._plan_3class_it_command(
+                " ".join(rest),
+                allow_llm_crafter=self.use_ollama,
+                force_match=True,
+            )
+            if crafted_intent is not None:
+                prov = str(crafted_intent.get("crafted_provider") or "cli_in_ui")
+                return self._dispatch_intent(self._normalize_intent(crafted_intent), text=raw, provider=prov)
+            return {"ok": False, "provider": "cli_in_ui", "error": "Could not craft a safe command for that request."}
         if cmd == "/skills":
             skills = self.executor.list_skills()
             lines = [f"{s['id']:26} [{s['risk']:10}] {s['title']}" for s in skills]
@@ -747,12 +781,13 @@ class UnityAIRouter:
         if kind == "run_skill":
             skill_id = str(intent["skill_id"])
             params = dict(intent.get("params") or {})
+            crafted_prop = intent.get("crafted_proposal") if isinstance(intent.get("crafted_proposal"), dict) else None
             try:
                 outcome = self.executor.request_skill(
                     skill_id,
                     params,
                     requested_by=f"unity_ai ({provider})",
-                    reason=f"Requested: {text[:160]}",
+                    reason=str(params.get("reason") or f"Requested: {text[:160]}"),
                 )
             except SkillSecurityError as exc:
                 return {
@@ -775,29 +810,53 @@ class UnityAIRouter:
                     suggested.append(
                         {"type": "cli", "label": "View Remote Leases", "tone": "cyan", "command": "bashcraft sessions"}
                     )
-                return {
+                reply_txt = (
+                    f"Prepared '{apr['title']}' ({apr['risk']}). "
+                    "Review the exact command preview and click Approve & Run in the HUD."
+                )
+                if crafted_prop:
+                    c_cls = str(crafted_prop.get("command_class") or "linux").upper()
+                    c_cmd = str(crafted_prop.get("command_preview") or apr.get("command_preview") or "")
+                    c_exp = str(crafted_prop.get("explanation") or "")
+                    c_rb = str(crafted_prop.get("rollback_plan") or "Review before approving.")
+                    flags_map = crafted_prop.get("flags_explained") if isinstance(crafted_prop.get("flags_explained"), dict) else {}
+                    flags_txt = (
+                        " | Flags: " + ", ".join(f"{k}={v}" for k, v in flags_map.items())
+                        if flags_map
+                        else ""
+                    )
+                    reply_txt = (
+                        f"[{c_cls} COMMAND] `{c_cmd}` — {c_exp}{flags_txt} | "
+                        f"Rollback: {c_rb}. Click Approve & Run in the HUD."
+                    )
+                res_apr: Dict[str, Any] = {
                     "ok": True,
                     "provider": provider,
                     "intent": "approval_required",
-                    "reply": (
-                        f"Prepared '{apr['title']}' ({apr['risk']}). "
-                        "Review the exact command preview and click Approve & Run in the HUD."
-                    ),
+                    "reply": reply_txt,
                     "approval": apr,
                     "suggested_actions": suggested,
                 }
+                if crafted_prop:
+                    res_apr["crafted_proposal"] = crafted_prop
+                return res_apr
 
             first_line = (outcome.get("output") or "").splitlines()[0] if outcome.get("output") else "completed"
             suggested = self._build_contextual_suggested_actions(skill_id, params, outcome)
             reply_msg = f"Ran '{outcome['title']}' ({outcome['duration_ms']} ms): {first_line[:180]}"
-            if skill_id == "suggest_node_next_steps":
+            if crafted_prop:
+                c_cls = str(crafted_prop.get("command_class") or "linux").upper()
+                c_cmd = str(crafted_prop.get("command_preview") or first_line)
+                c_exp = str(crafted_prop.get("explanation") or outcome["title"])
+                reply_msg = f"[{c_cls}] Ran `{c_cmd}` ({outcome['duration_ms']} ms) — {c_exp}"
+            elif skill_id == "suggest_node_next_steps":
                 try:
                     parsed_sug = json.loads(outcome.get("output") or "{}")
                     if isinstance(parsed_sug, dict) and parsed_sug.get("summary"):
                         reply_msg = str(parsed_sug["summary"])
                 except Exception:
                     pass
-            return {
+            res_exec: Dict[str, Any] = {
                 "ok": True,
                 "provider": provider,
                 "intent": "skill_executed",
@@ -805,6 +864,9 @@ class UnityAIRouter:
                 "execution": outcome,
                 "suggested_actions": suggested,
             }
+            if crafted_prop:
+                res_exec["crafted_proposal"] = crafted_prop
+            return res_exec
 
         custom_reply = intent.get("reply")
         return {
@@ -818,7 +880,78 @@ class UnityAIRouter:
             ),
         }
 
-    def _deterministic_plan(self, text: str, *, current_blueprint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _plan_3class_it_command(
+        self,
+        text: str,
+        *,
+        allow_llm_crafter: bool = False,
+        force_match: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Matches or crafts a 3-Class IT command (`specialized` FritShield, `hybrid`, or `linux` sysadmin).
+        - Verified read-only diagnostics (`mutating=False`) auto-run immediately via `bashcraft_readonly_diag`.
+        - Mutating, privileged, or custom AI-crafted commands stage a 1-click HUD Approval Card via `bashcraft_exec`.
+        """
+        from sentinel_modules.bashcraft import craft_command_proposal, sniper_ollama_command_crafter
+
+        crafted = craft_command_proposal(text, target_node=self.executor.role)
+        if not crafted.get("ok") and allow_llm_crafter:
+            crafted = craft_command_proposal(
+                text,
+                target_node=self.executor.role,
+                ai_crafter=lambda q, tgt, atl: sniper_ollama_command_crafter(
+                    q,
+                    tgt,
+                    atl,
+                    ollama_url=self.ollama_url,
+                    model=self.ollama_model,
+                ),
+            )
+        if not crafted.get("ok") or not isinstance(crafted.get("proposal"), dict):
+            return None
+
+        prop = crafted["proposal"]
+        tool_id = str(prop.get("tool_id") or "").strip()
+        cmd_prev = str(prop.get("command_preview") or "").strip()
+        mutating = bool(prop.get("mutating", True))
+        if self.executor.role == "node" and not bool(prop.get("allowed_on_node", True)):
+            # On a workstation HUD, Host-only commands stage explicit pkexec preview rather than failing silently
+            mutating = True
+
+        if not mutating and tool_id:
+            return {
+                "intent": "run_skill",
+                "skill_id": "bashcraft_readonly_diag",
+                "params": {"tool_id": tool_id},
+                "crafted_proposal": prop,
+                "crafted_provider": str(prop.get("provider") or "bashcraft_atlas_deterministic"),
+            }
+
+        flags_map = prop.get("flags_explained") if isinstance(prop.get("flags_explained"), dict) else {}
+        flags_str = ", ".join(f"{k}: {v}" for k, v in flags_map.items())
+        reason_parts = [f"[{str(prop.get('command_class') or 'linux').upper()}] {prop.get('explanation') or text[:120]}"]
+        if flags_str:
+            reason_parts.append(f"Flags: {flags_str}")
+        if prop.get("rollback_plan"):
+            reason_parts.append(f"Rollback: {prop['rollback_plan']}")
+        return {
+            "intent": "run_skill",
+            "skill_id": "bashcraft_exec",
+            "params": {
+                "cmd": cmd_prev,
+                "reason": " | ".join(reason_parts)[:360],
+            },
+            "crafted_proposal": prop,
+            "crafted_provider": str(prop.get("provider") or "bashcraft_atlas_deterministic"),
+        }
+
+    def _deterministic_plan(
+        self,
+        text: str,
+        *,
+        current_blueprint: Optional[Dict[str, Any]] = None,
+        allow_llm_crafter: bool = False,
+    ) -> Dict[str, Any]:
         low = text.lower()
         allowed_ids = self._allowed_skill_ids()
 
@@ -1057,6 +1190,32 @@ class UnityAIRouter:
             if nid.lower() in low:
                 return {"intent": "run_skill", "skill_id": "node_query_status", "params": {"node_id": nid}}
 
+        # Explicit command-crafting or specific Linux/IT sysadmin & hybrid diagnostics
+        _explicit_cmd_ask = bool(
+            re.search(
+                r"\b(?:give\s+me\s+(?:a|the)\s+command|what\s+command|command\s+(?:to|for)|cli\s+(?:to|for|command)|how\s+do\s+i\b)",
+                low,
+            )
+            or any(
+                kw in low
+                for kw in (
+                    "lsblk", "findmnt", "inode", "/var/log", "large file", "big file", "eating space",
+                    "lsof", "resolvectl", "nameserver", "dns", "neighbor", "arp ", "ip neigh",
+                    "routing table", "default gateway", "ip route", "established", "listening",
+                    "sockets", "ss -", "dmesg", "oom", "journalctl", "previous boot", "last boot",
+                    "systemd-analyze", "slow boot", "failed systemd", "failed service", "failed unit",
+                    "timers", "vacuum", "upgradable", "apt-get", "apt list", "dpkg", "lsusb",
+                    "lspci", "pci ", "nvidia-smi", "vram", "uname", "kernel version", "login history",
+                    "last 15", "who is logged", "logged in", "cron", "sudoers", "nft ", "nftables",
+                    "ollama ps", "executable files in /tmp", "staged executable",
+                )
+            )
+        )
+        if _explicit_cmd_ask:
+            it_plan = self._plan_3class_it_command(text, allow_llm_crafter=allow_llm_crafter)
+            if it_plan is not None:
+                return it_plan
+
         if "discover" in low and "host" in low:
             return {"intent": "run_skill", "skill_id": "discover_host", "params": {}}
         if any(w in low for w in ("fleet", "workstation", "nodes", "checking in", "hive")):
@@ -1083,6 +1242,11 @@ class UnityAIRouter:
             return {"intent": "run_skill", "skill_id": "updater_status", "params": {}}
         if any(w in low for w in ("health", "uptime", "cpu", "load", "memory", "ram", "status")):
             return {"intent": "run_skill", "skill_id": "system_health", "params": {}}
+
+        # Final 3-Class IT Command Atlas + local Sniper LLM command-crafter fallback before generic chat
+        it_fallback = self._plan_3class_it_command(text, allow_llm_crafter=allow_llm_crafter)
+        if it_fallback is not None:
+            return it_fallback
 
         return {"intent": "chat"}
 
@@ -1174,10 +1338,10 @@ class UnityAIRouter:
         except Exception:
             bashcraft_brief = []
         return (
-            "You are FritShield Unity AI control-center & Generative UI v2 architect. Output ONLY valid JSON (no markdown).\n"
-            "Never suggest arbitrary shell commands or internal git push/release scripts.\n"
+            "You are FritShield Unity AI control-center, Sniper command co-pilot & Generative UI v2 architect. Output ONLY valid JSON (no markdown).\n"
+            "Never suggest internal git push/release scripts or destructive disk wipes. DO support IT professionals with specialized FritShield, hybrid, and standard Linux sysadmin commands — NEVER refuse legitimate Linux administration as 'not security related'. Refuse only non-IT off-topic trivia/creative writing.\n"
             "Choose one intent:\n"
-            '1) {"intent":"run_skill","skill_id":"<id from catalog>","params":{...}}\n'
+            '1) {"intent":"run_skill","skill_id":"<id from catalog>","params":{...}} (use bashcraft_readonly_diag for verified read-only Atlas tool_ids; use bashcraft_exec with {"cmd":"<exact command>","reason":"..."} to stage a 1-click Approval Card for mutating or custom Linux sysadmin commands)\n'
             '2) {"intent":"genui","blueprint":{"name":"...","description":"...","widgets":[...]}}\n'
             '3) {"intent":"fleet_message","to_node":"<node_id or BROADCAST>","message":"..."}\n'
             '4) {"intent":"chat","reply":"<concise helpful answer>"}\n'
