@@ -1,0 +1,19 @@
+# Bandit config for scripts/pre_deploy_sec_scan.sh (dev-only; never packaged).
+# Every skip must carry a written justification. Reviewed and approved by the maintainer.
+skips:
+  # B108 hardcoded_tmp_directory: the EDR, ClamAV, quarantine and hive modules use
+  # /tmp, /var/tmp and /dev/shm as *scan targets and allowlists* (detecting malware
+  # staged there). None of these literals is used to create insecure temp files.
+  - B108
+  # B104 hardcoded_bind_all_interfaces: matches are comparisons against "0.0.0.0"
+  # and the intentional LAN-facing default bind of the Host hive (firewalled by
+  # nftables); a loopback-only default would break fleet operation.
+  - B104
+exclude_dirs:
+  # Test fixtures deliberately use /tmp, permissive chmod and local test servers.
+  - tests
+  - .git
+  - .venv
+  - venv
+  - __pycache__
+  - node_modules

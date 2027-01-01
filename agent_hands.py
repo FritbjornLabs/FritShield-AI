@@ -42,6 +42,7 @@ from sentinel_modules.telegram_admin_tool import (
     run_watch_cycle,
     safe_read_text_file,
 )
+from sentinel_modules.safe_http import safe_urlopen
 
 # Failsafe: slam mouse into any screen corner to abort immediately.
 pyautogui.FAILSAFE = True
@@ -1629,7 +1630,7 @@ def _query_ollama_step(
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT_SECONDS) as resp:
+    with safe_urlopen(req, timeout=OLLAMA_TIMEOUT_SECONDS) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
 
     if not isinstance(raw, dict):

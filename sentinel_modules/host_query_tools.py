@@ -19,6 +19,7 @@ import subprocess
 import time
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from .safe_http import safe_urlopen
 
 MAX_TOOL_OUTPUT = 1800
 _SECRET_RE = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|private)[\"'\s:=]+[^\s\"',}]+")
@@ -221,9 +222,9 @@ def tool_updates(_ctx: Dict[str, Any]) -> str:
 
 def tool_ollama(_ctx: Dict[str, Any]) -> str:
     try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/ps", timeout=2) as r:
+        with safe_urlopen("http://127.0.0.1:11434/api/ps", timeout=2) as r:
             ps = json.loads(r.read().decode())
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as r:
+        with safe_urlopen("http://127.0.0.1:11434/api/tags", timeout=2) as r:
             tags = json.loads(r.read().decode())
         loaded = [m.get("name") for m in ps.get("models", [])]
         avail = [m.get("name") for m in tags.get("models", [])]
@@ -464,7 +465,7 @@ def _ollama_chat(messages: List[Dict[str, Any]], *, model: str, ctx_size: int, t
     if tools:
         body["tools"] = tools
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
-    return urllib.request.urlopen(req, timeout=timeout)
+    return safe_urlopen(req, timeout=timeout)
 
 
 def _models_from_env() -> Tuple[Tuple[str, int], ...]:

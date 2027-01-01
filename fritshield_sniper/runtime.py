@@ -39,6 +39,7 @@ from .scope import (
     is_out_of_scope_request,
     validate_sniper_plan_json,
 )
+from sentinel_modules.safe_http import safe_urlopen
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -60,7 +61,7 @@ def _http_get_json(url: str, timeout: float = 1.5) -> Optional[Dict[str, Any]]:
         return None
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
             data = json.loads(raw) if raw.strip() else {}
             return data if isinstance(data, dict) else {"raw": data}
@@ -78,7 +79,7 @@ def _http_post_json(url: str, payload: Dict[str, Any], timeout: float = 20.0) ->
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="ignore")
         data = json.loads(raw)
         if not isinstance(data, dict):

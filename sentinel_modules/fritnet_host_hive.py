@@ -95,6 +95,7 @@ from .hive_protocol import (
 from .knowledge_gap import record_knowledge_gap
 from .ledger import ForensicLedger
 from .security_utils import atomic_write_json, parse_strict_json_object, redact_secrets, redact_secrets_in_obj, wrap_untrusted_logs
+from .safe_http import safe_urlopen
 
 try:
     from .triage_skill import (
@@ -641,10 +642,16 @@ class FritnetHostHive:
                 if not has_tbl:
                     return 0
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(pairing_codes)").fetchall()}
-                role_sel = "role" if "role" in cols else "'node' AS role"
-                rows = conn.execute(
-                    f"SELECT id, code, node_id, expires_epoch, {role_sel} FROM pairing_codes WHERE processed = 0 ORDER BY id ASC"
-                ).fetchall()
+                if "role" in cols:
+                    rows = conn.execute(
+                        "SELECT id, code, node_id, expires_epoch, role FROM pairing_codes "
+                        "WHERE processed = 0 ORDER BY id ASC"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id, code, node_id, expires_epoch, 'node' AS role FROM pairing_codes "
+                        "WHERE processed = 0 ORDER BY id ASC"
+                    ).fetchall()
                 with self._state_lock:
                     for row in rows:
                         code = str(row["code"]).strip().upper()
@@ -1276,7 +1283,7 @@ class FritnetHostHive:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=self.host_ai_timeout_sec) as resp:
+            with safe_urlopen(req, timeout=self.host_ai_timeout_sec) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
             if isinstance(content, dict):
@@ -2361,7 +2368,7 @@ class FritnetHostHive:
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=min(6.0, float(self.host_ai_timeout_sec))) as resp:
+                with safe_urlopen(req, timeout=min(6.0, float(self.host_ai_timeout_sec))) as resp:
                     raw = json.loads(resp.read().decode("utf-8"))
                 content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
                 parsed = content if isinstance(content, dict) else parse_strict_json_object(str(content or ""))
@@ -3096,7 +3103,7 @@ class FritnetHostHive:
                             headers={"Content-Type": "application/json"},
                             method="POST",
                         )
-                        with urllib.request.urlopen(req, timeout=min(10.0, self.host_ai_timeout_sec)) as resp:
+                        with safe_urlopen(req, timeout=min(10.0, self.host_ai_timeout_sec)) as resp:
                             raw = json.loads(resp.read().decode("utf-8"))
                         content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else raw.get("response")
                         parsed = content if isinstance(content, dict) else parse_strict_json_object(str(content or ""))
@@ -3606,7 +3613,7 @@ class FritnetHostHive:
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
+            with safe_urlopen(req, timeout=max(1.0, float(timeout_sec))) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             content = ((raw.get("message") or {}).get("content")) if isinstance(raw.get("message"), dict) else ""
             parsed = parse_strict_json_object(content) if isinstance(content, str) else None

@@ -13,8 +13,7 @@ echo "=== Security Scan Target: $TARGET ==="
 # 1. Bandit (Python AST security checks: Medium/High severity, Medium/High confidence)
 if command -v bandit >/dev/null 2>&1; then
   echo "--- [1/3] Bandit ---"
-  if ! bandit -r "$TARGET" -ll -ii \
-    -x "*/.git/*,*/.venv/*,*/venv/*,*/__pycache__/*,*/node_modules/*"; then
+  if ! bandit -r "$TARGET" -ll -ii -c "$SCRIPT_DIR/bandit.yaml"; then
     FAILED=1
   fi
 else
@@ -22,10 +21,10 @@ else
   FAILED=1
 fi
 
-# 2. Semgrep (multi-language SAST, telemetry off; add --config .semgrep.yml for custom rules)
+# 2. Semgrep (multi-language SAST, telemetry off; explicit registry pack (auto needs metrics); custom rules via .semgrep.yml)
 if command -v semgrep >/dev/null 2>&1; then
   echo "--- [2/3] Semgrep ---"
-  SEMGREP_ARGS=(--config auto --metrics=off --error --severity ERROR
+  SEMGREP_ARGS=(--config p/default --metrics=off --error --severity ERROR
     --exclude ".git" --exclude ".venv" --exclude "venv" --exclude "node_modules")
   [[ -f "$SCRIPT_DIR/.semgrep.yml" ]] && SEMGREP_ARGS+=(--config "$SCRIPT_DIR/.semgrep.yml")
   [[ -f "$TARGET/.semgrep.yml" ]] && SEMGREP_ARGS+=(--config "$TARGET/.semgrep.yml")

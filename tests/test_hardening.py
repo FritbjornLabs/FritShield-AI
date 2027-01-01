@@ -300,7 +300,7 @@ class TestSecurityUtilsAlertingLedgerConfigHardening(unittest.TestCase):
             captured.append(req.data)
             return _fake_http_response({"ok": True})
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=fake_urlopen):
             res = disp.dispatch(
                 "high",
                 "TEST_SECRET",
@@ -446,13 +446,13 @@ class TestSelfHealerHardening(unittest.TestCase):
 
             # _consult_ollama strips markdown fences
             valid_json = '```json\n{"root_cause":"ok","confidence":0.9,"risk_level":"low","verdict":"benign_os_activity","diagnostic_commands":[],"remediation_commands":[],"escalate_to_cloud":false}\n```'
-            with mock.patch("urllib.request.urlopen", return_value=_fake_http_response({"done_reason": "stop", "message": {"content": valid_json}})):
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=_fake_http_response({"done_reason": "stop", "message": {"content": valid_json}})):
                 res_ok = adv._consult_ollama("prompt")
             self.assertIsNotNone(res_ok)
             self.assertEqual(res_ok["root_cause"], "ok")
 
             # _consult_ollama abstains safely on done_reason == "length"
-            with mock.patch("urllib.request.urlopen", return_value=_fake_http_response({"done_reason": "length", "message": {"content": "{truncated"}})):
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=_fake_http_response({"done_reason": "length", "message": {"content": "{truncated"}})):
                 res_len = adv._consult_ollama("prompt")
             self.assertIsNotNone(res_len)
             self.assertEqual(res_len["confidence"], 0.0)
@@ -655,7 +655,7 @@ class TestAgentHandsAndTelegramAdminHardening(unittest.TestCase):
             {"done_reason": "length", "message": {"content": ""}},
             {"done_reason": "stop", "message": {"tool_calls": [{"function": {"name": "click_screen", "arguments": "{bad"}}]}},
         ):
-            with mock.patch("urllib.request.urlopen", return_value=_fake_http_response(payload)):
+            with mock.patch("urllib.request.OpenerDirector.open", return_value=_fake_http_response(payload)):
                 dec = agent_hands._query_ollama_step("m", b"jpg", [], ollama_url="http://127.0.0.1:11434")
             self.assertEqual(dec.calls, [])
             self.assertTrue(dec.parse_error)
@@ -864,12 +864,12 @@ class TestWebsiteSentinelAndMirrorHardening(unittest.TestCase):
             }
         )
         with mock.patch.object(ws, "OLLAMA_URL", "http://127.0.0.1:11434/api/chat"), \
-             mock.patch("urllib.request.urlopen", return_value=raw_nan_resp):
+             mock.patch("urllib.request.OpenerDirector.open", return_value=raw_nan_resp):
             self.assertIsNone(ws._triage_file_with_ollama("site/a.php", "<?php echo 1; ?>"))
             esc_nan, _ = ws._should_escalate_web_triage(None, "site/a.php")
             self.assertTrue(esc_nan)
         with mock.patch.object(ws, "OLLAMA_URL", "http://127.0.0.1:11434/api/chat"), \
-             mock.patch("urllib.request.urlopen", return_value=str_nan_resp):
+             mock.patch("urllib.request.OpenerDirector.open", return_value=str_nan_resp):
             nan_res = ws._triage_file_with_ollama("site/a.php", "<?php echo 1; ?>")
         self.assertIsNotNone(nan_res)
         self.assertEqual(nan_res["verdict"], "SUSPICIOUS")

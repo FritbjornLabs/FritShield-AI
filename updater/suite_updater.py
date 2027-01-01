@@ -41,6 +41,7 @@ from client.hardware_profiler import (
 )
 from sentinel_modules.ledger import ForensicLedger
 from sentinel_modules.security_utils import atomic_write_json, redact_secrets_in_obj
+from sentinel_modules.safe_http import safe_urlopen
 
 DEFAULT_REPOS_MANIFEST = "/etc/fritnet/update_repos.json"
 DEFAULT_UPDATER_CONF = "/etc/fritnet/updater.conf"
@@ -652,7 +653,7 @@ def fetch_verified_lan_host_manifest(
     if not base.startswith(("http://", "https://")):
         return False, "no_lan_host_url", None
     try:
-        with urllib.request.urlopen(f"{base}/workstation/version", timeout=timeout) as resp:
+        with safe_urlopen(f"{base}/workstation/version", timeout=timeout) as resp:
             raw = resp.read(65536)
         manifest = json.loads(raw.decode("utf-8"))
         if not isinstance(manifest, dict) or not manifest.get("ok"):
@@ -1086,12 +1087,12 @@ def _stage_copy_tree(src_dir: str, dst_dir: str) -> None:
     shutil.rmtree(stage_dir, ignore_errors=True)
     shutil.rmtree(backup_dir, ignore_errors=True)
     shutil.copytree(src_dir, stage_dir)
-    os.chmod(stage_dir, 0o755)
+    os.chmod(stage_dir, 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
     for walk_root, dir_names, file_names in os.walk(stage_dir):
         for dname in dir_names:
             dp = os.path.join(walk_root, dname)
             if not os.path.islink(dp):
-                os.chmod(dp, 0o755)
+                os.chmod(dp, 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
         for fname in file_names:
             fp = os.path.join(walk_root, fname)
             if os.path.isfile(fp) and not os.path.islink(fp):
@@ -1198,7 +1199,7 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
         hive_src = os.path.join(repo_path, "fritnet_hive.py")
         if os.path.isfile(hive_src):
             shutil.copy2(hive_src, "/opt/sentinel-healer/fritnet_hive.py")
-            os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)
+            os.chmod("/opt/sentinel-healer/fritnet_hive.py", 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
         sub_pkgs: List[str] = ["sentinel_modules", "client", "updater", "knowledgebank", "ollama"]
         if not unity_opted_out:
             sub_pkgs.append("fritshield_unity")
@@ -1214,7 +1215,7 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 if os.path.isfile(s_src):
                     s_dst = os.path.join("/opt/sentinel-healer/scripts", helper_script)
                     shutil.copy2(s_src, s_dst)
-                    os.chmod(s_dst, 0o755)
+                    os.chmod(s_dst, 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
 
         unity_monorepo_inst = os.path.join(repo_path, "scripts", "install-unity-hud.sh")
         if not unity_opted_out and os.path.isfile(unity_monorepo_inst):
@@ -1259,7 +1260,7 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                     tmp_bin = f"/usr/local/bin/sentinel-healer.tmp.{os.getpid()}"
                     with open(tmp_bin, "w", encoding="utf-8") as tf:
                         tf.write(body)
-                    os.chmod(tmp_bin, 0o755)
+                    os.chmod(tmp_bin, 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
                     os.replace(tmp_bin, "/usr/local/bin/sentinel-healer")
                 finally:
                     subprocess.run(
@@ -1272,7 +1273,7 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
             hands_src = os.path.join(repo_path, "agent_hands.py")
             if os.path.isfile(hands_src):
                 shutil.copy2(hands_src, "/opt/sentinel-healer/agent_hands.py")
-                os.chmod("/opt/sentinel-healer/agent_hands.py", 0o755)
+                os.chmod("/opt/sentinel-healer/agent_hands.py", 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
 
         if is_workstation and not needs_installer:
             os.makedirs("/usr/local/libexec", mode=0o755, exist_ok=True)
@@ -1281,7 +1282,7 @@ def _default_reconciler(repo: Dict[str, Any]) -> None:
                 if os.path.isfile(hsrc):
                     hdst = os.path.join("/usr/local/libexec", helper_name)
                     shutil.copy2(hsrc, hdst)
-                    os.chmod(hdst, 0o755)
+                    os.chmod(hdst, 0o755)  # nosec B103 - root-owned installed executable/dir; world read+exec is required, no write bits
             sud_src = os.path.join(repo_path, "config", "sudoers.d", "fritshield-c2")
             if os.path.isfile(sud_src):
                 visudo_bin = shutil.which("visudo")
@@ -2025,7 +2026,7 @@ def run_post_update_health_gate(
     # 3. Optional LAN Hive Host heartbeat reachability metadata (informational if LAN is offline)
     if lan_host_url:
         try:
-            with urllib.request.urlopen(f"{lan_host_url.rstrip('/')}/hive/v1/health", timeout=4) as resp:
+            with safe_urlopen(f"{lan_host_url.rstrip('/')}/hive/v1/health", timeout=4) as resp:
                 checks["lan_hive_reachable"] = resp.status == 200
         except Exception:
             checks["lan_hive_reachable"] = False
@@ -2401,7 +2402,7 @@ def check_and_upgrade_lan_host_deb(
     fd, tmp_deb = tempfile.mkstemp(prefix="fritshield-lan-node-", suffix=".deb")
     try:
         os.fchmod(fd, 0o600)
-        with urllib.request.urlopen(deb_url, timeout=30) as resp:
+        with safe_urlopen(deb_url, timeout=30) as resp:
             payload = resp.read(max(expected_size + 1024, 32 * 1024 * 1024))
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)

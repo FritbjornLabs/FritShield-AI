@@ -33,6 +33,7 @@ from .skillset import (
     FORBIDDEN_PUBLISH_TOKENS,
     SkillSecurityError,
 )
+from sentinel_modules.safe_http import safe_urlopen
 
 SNIPER_SCHEMA_VERSION = "fritshield_sniper_v1"
 
@@ -414,7 +415,7 @@ class SniperEngine:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with safe_urlopen(req, timeout=8) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             parsed = json.loads(str(body.get("response") or "").strip())
             if not isinstance(parsed, dict):

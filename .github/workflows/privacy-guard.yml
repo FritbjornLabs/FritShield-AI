@@ -59,22 +59,28 @@ jobs:
           fi
 
       - name: Scan current tree and pushed commits with Gitleaks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           GITLEAKS_VER="8.24.2"
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tgz
           tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
           chmod +x /tmp/gitleaks
           /tmp/gitleaks detect --source . --no-git --redact --no-banner
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            /tmp/gitleaks detect --source . --redact --no-banner --log-opts="origin/${{ github.base_ref }}..HEAD"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            /tmp/gitleaks detect --source . --redact --no-banner --log-opts="origin/${BASE_REF}..HEAD"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             /tmp/gitleaks detect --source . --redact --no-banner --log-opts="HEAD~1..HEAD"
           fi
 
       - name: Scan pushed diff for non-documentation IPv4 addresses
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            RANGE="origin/${{ github.base_ref }}..HEAD"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            RANGE="origin/${BASE_REF}..HEAD"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             RANGE="HEAD~1..HEAD"
           else

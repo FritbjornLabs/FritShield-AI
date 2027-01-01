@@ -48,6 +48,7 @@ from .hive_protocol import (
 )
 from .nftables_containment import validate_host_ip
 from .security_utils import redact_secrets
+from .safe_http import safe_urlopen
 
 DEFAULT_HIVE_PORT = 8790
 MAX_HIVE_BODY_BYTES = 512 * 1024
@@ -159,7 +160,7 @@ def _probe_hive_endpoint(host: str, port: int, timeout: float = 0.4) -> Optional
     url = f"http://{host}:{int(port)}/hive/v1/discover"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             data = json.loads(resp.read(8192).decode("utf-8"), parse_constant=_reject_non_finite_json)
@@ -1114,7 +1115,7 @@ def _post_hive_json(url: str, payload: Dict[str, Any], timeout: int = 10) -> Dic
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"), parse_constant=_reject_non_finite_json)
 
 

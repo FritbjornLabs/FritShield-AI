@@ -39,6 +39,7 @@ from sentinel_modules.triage_skill import (
     build_web_forensic_skill_block,
     resolve_knowledgebank_dir,
 )
+from sentinel_modules.safe_http import safe_urlopen
 
 SENTINEL_TRIAGE_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -142,7 +143,7 @@ def call_ollama(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         content = data.get("message", {}).get("content", "")
         return content, time.monotonic() - t0, None

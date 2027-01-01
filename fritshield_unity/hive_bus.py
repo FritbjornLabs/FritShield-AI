@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from sentinel_modules.safe_http import safe_urlopen
 
 
 class HubAndSpokeHiveBus:
@@ -478,7 +479,7 @@ class HubAndSpokeHiveBus:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with safe_urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw) if raw else {}
                 return parsed if isinstance(parsed, dict) else None

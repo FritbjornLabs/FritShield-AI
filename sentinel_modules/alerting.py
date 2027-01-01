@@ -26,6 +26,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from .security_utils import redact_secrets, redact_secrets_in_obj
+from .safe_http import safe_urlopen
 
 
 SEVERITY_RANK: Dict[str, int] = {
@@ -151,7 +152,7 @@ class OffBoxAlertDispatcher:
             req_headers.update(headers)
         req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with safe_urlopen(req, timeout=self.timeout_seconds) as resp:
                 return (200 <= resp.status < 300), f"HTTP {resp.status}"
         except urllib.error.HTTPError as exc:
             return False, f"HTTP {exc.code}: {exc.reason}"
@@ -210,7 +211,7 @@ class OffBoxAlertDispatcher:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with safe_urlopen(req, timeout=self.timeout_seconds) as resp:
                 return (200 <= resp.status < 300), f"HTTP {resp.status}"
         except Exception as exc:
             return False, self._redact_secrets(str(exc))

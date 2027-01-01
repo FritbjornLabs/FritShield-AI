@@ -42,6 +42,7 @@ from .genui_engine import (
 )
 from .hive_bus import HubAndSpokeHiveBus
 from .skillset import ALLOWED_NODE_C2_ACTIONS, ALLOWED_POSTURES, SkillExecutor, SkillSecurityError
+from sentinel_modules.safe_http import safe_urlopen
 
 VALID_PROVIDERS = (
     "deterministic",
@@ -315,7 +316,7 @@ class UnityAIRouter:
         tags_url = self.ollama_url.rsplit("/api/", 1)[0] + "/api/tags" if "/api/" in self.ollama_url else "http://127.0.0.1:11434/api/tags"
         reachable = False
         try:
-            with urllib.request.urlopen(tags_url, timeout=1.5) as resp:
+            with safe_urlopen(tags_url, timeout=1.5) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
                 reachable = True
             for item in (raw.get("models") or []) if isinstance(raw, dict) else []:
@@ -1207,7 +1208,7 @@ class UnityAIRouter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with safe_urlopen(req, timeout=12) as resp:
                 body = json.loads(resp.read(131072).decode("utf-8"))
             content = ((body.get("message") or {}).get("content") or "").strip()
             parsed = json.loads(content)

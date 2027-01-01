@@ -55,6 +55,23 @@ except Exception:
         )
 
 try:
+    from sentinel_modules.safe_http import safe_urlopen
+except Exception:
+    import urllib.parse as _urlparse
+
+    def safe_urlopen(url_or_request, timeout=None):  # type: ignore[misc]
+        """Fallback http/https-only opener when sentinel_modules is unavailable."""
+        full = getattr(url_or_request, "full_url", url_or_request)
+        if _urlparse.urlsplit(str(full)).scheme.lower() not in ("http", "https"):
+            raise ValueError("Refusing non-HTTP(S) URL scheme")
+        opener = urllib.request.OpenerDirector()
+        for h in (urllib.request.ProxyHandler(), urllib.request.HTTPHandler(),
+                  urllib.request.HTTPSHandler(), urllib.request.HTTPRedirectHandler(),
+                  urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+            opener.add_handler(h)
+        return opener.open(url_or_request, timeout=timeout) if timeout is not None else opener.open(url_or_request)
+
+try:
     from sentinel_modules.security_utils import (
         is_loopback_ollama_url,
         parse_strict_json_object,
@@ -794,10 +811,9 @@ def check_remote_persistence() -> str:
                 ssh.load_host_keys(candidate)
             except Exception:
                 pass
-    if ALLOW_UNVERIFIED_HOST_KEY:
-        ssh.set_missing_host_key_policy(paramiko.WarningPolicy())
-    else:
-        ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
+    # Always reject unknown host keys for the shell channel (MITM protection);
+    # pin the key first with ssh-keyscan. No unverified-key opt-in here.
+    ssh.set_missing_host_key_policy(paramiko.RejectPolicy())
     try:
         connect_kwargs = {
             "hostname": HOST_ADDR,
@@ -813,7 +829,7 @@ def check_remote_persistence() -> str:
             connect_kwargs["password"] = HOST_PASSWORD
         ssh.connect(**connect_kwargs)
         cmd = "echo '=== CRONTAB ==='; crontab -l 2>&1; echo '=== PHP PROCESSES ==='; ps aux | grep -i php"
-        _, stdout, stderr = ssh.exec_command(cmd, timeout=SFTP_TIMEOUT)
+        _, stdout, stderr = ssh.exec_command(cmd, timeout=SFTP_TIMEOUT)  # nosec B601 - command is a fixed constant string; no external input
         out = stdout.read().decode("utf-8", errors="replace").strip()
         err = stderr.read().decode("utf-8", errors="replace").strip()
         if "rssh" in err.lower() or "allowed commands: sftp" in err.lower():
@@ -954,7 +970,7 @@ def _triage_file_with_ollama(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
+        with safe_urlopen(req, timeout=OLLAMA_TIMEOUT) as resp:
             body = json.loads(resp.read().decode("utf-8"))
         if isinstance(body, dict) and body.get("done_reason") == "length":
             print(f"[WARN] Local Ollama ({OLLAMA_MODEL}) output truncated (done_reason='length') for '{norm_path}'.")
